@@ -355,6 +355,14 @@ int CmiRescaleCoordBootstrap(const char *coordHost, int coordPort,
 extern "C" {
 void (*CmiRescaleDoomedFlushFn)(void) = nullptr;
 
+// Set by Charm++ at init: this node's share of a quantity that must be
+// conserved across the cut (quiescence detection's created-minus-processed
+// count). Summed over the old world by the exit flush; see
+// CmiRescaleFlushCarried.
+long (*CmiRescaleFlushCountFn)(void) = nullptr;
+static long g_flushCarried = 0;
+long CmiRescaleFlushCarried(void) { return g_flushCarried; }
+
 // Old-world PE -> new-world PE across the most recent committed rescale,
 // computed from the availability vector that drove it (which survives the
 // longjmp until the next request overwrites it). Identity when no rescale
@@ -425,8 +433,14 @@ void ConverseCleanup(void) {
   // process. The equality must hold in two consecutive rounds with nothing
   // pumped anywhere, guarding the window between a node sampling its counters
   // and the reduction reading them.
+  //
+  // The same reduction carries the layer above's conserved count
+  // (CmiRescaleFlushCountFn), sampled after this round's pump. Its converged
+  // sum is taken over the old world -- departing nodes included -- at the
+  // one moment nothing is in flight and nothing is being delivered, which is
+  // what lets a survivor restore it after the cut (CmiRescaleFlushCarried).
   {
-    long prev[2] = {-1, -1};
+    long prev[3] = {-1, -1, -1};
     const int maxRounds = 4000;
     int round = 0;
     for (;; ++round) {
@@ -440,12 +454,16 @@ void ConverseCleanup(void) {
       if (departing) pumped = (long)CmiRescalePumpQueuesOnce();
       comm_backend::drain();
       comm_backend::barrier();
-      long v[3] = {CmiRescaleAmSent(), CmiRescaleAmRecv(), pumped};
-      comm_backend::allreduceSumLong(v, 3);
-      if (v[0] == v[1] && v[2] == 0 && v[0] == prev[0] && v[1] == prev[1])
+      long v[4] = {CmiRescaleAmSent(), CmiRescaleAmRecv(), pumped,
+                   CmiRescaleFlushCountFn ? CmiRescaleFlushCountFn() : 0};
+      comm_backend::allreduceSumLong(v, 4);
+      g_flushCarried = v[3];
+      if (v[0] == v[1] && v[2] == 0 && v[0] == prev[0] && v[1] == prev[1] &&
+          v[3] == prev[2])
         break;
       prev[0] = v[0];
       prev[1] = v[1];
+      prev[2] = v[3];
     }
     if (myNode == 0 && round > 1)
       CmiPrintf("Charm> Rescale flush: %d rounds to quiesce the old world.\n",

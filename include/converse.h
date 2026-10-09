@@ -1431,6 +1431,15 @@ void CmiRegisterRescaleFanoutHandler(void);
    survivors before the exit flush. Called once, only on departing nodes. */
 extern void (*CmiRescaleDoomedFlushFn)(void);
 
+/* Conserved-count hook: set by the layer above to return this node's share of
+   a count that must survive the cut (Charm++ uses quiescence detection's
+   created-minus-processed total). Called on every node in every round of the
+   exit flush; the cluster-wide sum from the round the flush converged on --
+   old world, departing nodes included, nothing in flight -- is what
+   CmiRescaleFlushCarried() returns on a survivor after the longjmp. */
+extern long (*CmiRescaleFlushCountFn)(void);
+long CmiRescaleFlushCarried(void);
+
 /* Old-world PE -> new-world PE across the most recent rescale (identity if
    none; -1 for a departed PE). Valid for one generation. */
 int CmiRescaleOldPeToNew(int oldPe);
