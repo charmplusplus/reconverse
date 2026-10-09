@@ -111,6 +111,32 @@ static void CmiNodeBcastForward(void *msg, int size) {
 
 #endif
 
+/* Rescale exit flush: if msg is a spanning-tree broadcast copy this PE has not
+ * relayed yet, perform its relay step now -- in the membership it was
+ * addressed in -- and turn it into a plain local delivery, so processing it
+ * later (after the restore, in a renumbered world) only delivers it. Returns 1
+ * if it relayed. A survivor stops scheduling for the cut, so a copy reaching
+ * it then would otherwise stay unrelayed across the cut and its subtree would
+ * never receive the broadcast. */
+int CmiRescaleRelayBroadcast(void *msg) {
+#if SPANTREE
+  CmiMessageHeader *header = static_cast<CmiMessageHeader *>(msg);
+  if (header->handlerId == Cmi_bcastHandler) {
+    CmiBcastForward(msg, header->messageSize);
+    header->handlerId = header->bcastSwapHandlerId;
+    return 1;
+  }
+  if (header->handlerId == Cmi_nodeBcastHandler) {
+    CmiNodeBcastForward(msg, header->messageSize);
+    header->handlerId = header->bcastSwapHandlerId;
+    return 1;
+  }
+#else
+  (void)msg;
+#endif
+  return 0;
+}
+
 /* Broadcast to everyone but the source pe. Source does not free. */
 void CmiSyncBroadcast(int size, void *msg) {
   DEBUGF("[%d] CmiSyncBroadcast\n", CmiMyPe());

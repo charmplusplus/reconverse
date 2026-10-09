@@ -281,6 +281,46 @@ int CmiRescalePumpQueuesOnce(void) {
   return delivered;
 }
 
+// The survivor's counterpart of the pump. A survivor's queues are delivered
+// after the restore, not now, but a spanning-tree broadcast copy among them
+// still owes its subtree a relay in the world it was addressed in; done after
+// the restore, the relay would run on renumbered nodes and part of the old
+// subtree would never receive it. Relay every such copy now and put it back
+// as a plain local delivery. Order within the queue is kept; the randomized
+// window's held messages go back behind it, which that window permits.
+int CmiRescaleRelayBroadcast(void *msg);  // collectives.cpp
+int CmiRescaleRelayQueuedBroadcasts(void) {
+#if SPANTREE
+  int relayed = 0;
+  std::vector<void *> held;
+  ConverseQueue<void *> *queue = CmiGetQueue(CmiMyRank());
+  while (queue && !queue->empty()) {
+    auto r = queue->pop();
+    if (!r) break;
+    held.push_back(r.value());
+  }
+  while (void *m = CmiRandomizedQueueTake()) held.push_back(m);
+  for (void *m : held) {
+    relayed += CmiRescaleRelayBroadcast(m);
+    queue->push(m);
+  }
+  held.clear();
+  ConverseNodeQueue<void *> *nodeQueue = CmiGetNodeQueue();
+  while (nodeQueue && !nodeQueue->empty()) {
+    auto r = nodeQueue->pop();
+    if (!r) break;
+    held.push_back(r.value());
+  }
+  for (void *m : held) {
+    relayed += CmiRescaleRelayBroadcast(m);
+    nodeQueue->push(m);
+  }
+  return relayed;
+#else
+  return 0;
+#endif
+}
+
 long CmiRescaleAmSent(void) {
   return se_amSent.load(std::memory_order_relaxed);
 }

@@ -52,6 +52,7 @@ extern double rescale_wall_now();
 
 // Defined in convcore.cpp; the pre-teardown flush below uses them.
 int CmiRescalePumpQueuesOnce(void);
+int CmiRescaleRelayQueuedBroadcasts(void);
 long CmiRescaleAmSent(void);
 long CmiRescaleAmRecv(void);
 void CmiRescaleResetAmCounters(void);
@@ -441,6 +442,7 @@ void ConverseCleanup(void) {
   // what lets a survivor restore it after the cut (CmiRescaleFlushCarried).
   {
     long prev[3] = {-1, -1, -1};
+    long relayedTotal = 0;
     const int maxRounds = 4000;
     int round = 0;
     for (;; ++round) {
@@ -450,8 +452,14 @@ void ConverseCleanup(void) {
                   round, prev[0], prev[1]);
         break;
       }
-      long pumped = 0;
-      if (departing) pumped = (long)CmiRescalePumpQueuesOnce();
+      // A departing node delivers what it holds (relaying broadcasts as it
+      // goes); a survivor keeps its queue for after the restore but relays
+      // any spanning-tree broadcast copy in it now, while the tree it was
+      // addressed to still exists. Either counts as activity, so the flush
+      // cannot converge in a round that still created copies.
+      long pumped = departing ? (long)CmiRescalePumpQueuesOnce()
+                              : (long)CmiRescaleRelayQueuedBroadcasts();
+      relayedTotal += departing ? 0 : pumped;
       comm_backend::drain();
       comm_backend::barrier();
       long v[4] = {CmiRescaleAmSent(), CmiRescaleAmRecv(), pumped,
@@ -468,6 +476,9 @@ void ConverseCleanup(void) {
     if (myNode == 0 && round > 1)
       CmiPrintf("Charm> Rescale flush: %d rounds to quiesce the old world.\n",
                 round + 1);
+    if (relayedTotal > 0 && getenv("CHARM_RESCALE_TRACE"))
+      fprintf(stderr, "[%d] Rescale flush: relayed %ld queued broadcast "
+              "copies in the old tree\n", myNode, relayedTotal);
     // Counters restart each epoch: a departing process takes its share of
     // both sums with it, and nothing is in flight right now, so zero is the
     // one value every survivor and every future newcomer can agree on.
