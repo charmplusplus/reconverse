@@ -96,6 +96,13 @@ void CmiRdmaPutRaw(int destPe, const void *src, size_t bytes, const void *srcLay
 void CmiDeregisterMem(const void *ptr, void *info, int pe,
                       unsigned short int mode);
 
+// Zero-copy buffers this process has registered (CmiSetRdmaBufferInfo) and
+// not yet deregistered (CmiDeregisterMem). Not counted: persistent channels'
+// and the backend's message pool's registrations, which go to the backend
+// directly. 0 when transfers are copy-based. For tests and diagnostics, e.g.
+// to find registrations a program never releases.
+long CmiRegisteredBuffers(void);
+
 // Ask the PE that owns the other side's buffer to deregister it and invoke its
 // callback: Charm++ calls this from its Direct API acknowledgement handler for
 // the buffer whose deregMode is CMK_BUFFER_DEREG. If ncpyOpInfo->freeMe is

@@ -4,6 +4,7 @@
 #include "conv-rdma.h"
 #include "converse_internal.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -679,6 +680,15 @@ void CmiRdmaPutRaw(int destPe, const void *src, size_t bytes, const void *srcLay
                           rawPutNoop, nullptr);
 }
 
+// Registrations made by CmiSetRdmaBufferInfo and not yet released by
+// CmiDeregisterMem, in this process: a buffer may be registered on one PE and
+// released on another.
+static std::atomic<long> registeredBuffers{0};
+
+long CmiRegisteredBuffers(void) {
+  return registeredBuffers.load(std::memory_order_relaxed);
+}
+
 /* De-register registered memory for pointer */
 void CmiDeregisterMem(const void *ptr, void *info, int pe,
                       unsigned short int mode) {
@@ -687,6 +697,7 @@ void CmiDeregisterMem(const void *ptr, void *info, int pe,
 // #endif
   if (!CmiUseCopyBasedRDMA) {
     comm_backend::deregisterMemory(*(comm_backend::mr_t *)info);
+    registeredBuffers.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
@@ -738,6 +749,7 @@ void CmiSetRdmaBufferInfo(void *info, const void *ptr, int size,
     // We need to write both the local memory region (mr_t) and the remote
     // memory region (rmr) into the info
     auto mr = comm_backend::registerMemory((void *)ptr, size);
+    registeredBuffers.fetch_add(1, std::memory_order_relaxed);
     CmiAssert(CMK_NOCOPY_DIRECT_BYTES >= sizeof(mr));
     memcpy(info, &mr, sizeof(mr));
     info = (char *)info + sizeof(mr);
