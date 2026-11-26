@@ -486,6 +486,7 @@ void CmiAttachTargets(const CmiTarget *t, int n, CmiAttachment *out) {
     a->target = t[i];
     a->rec = rec;
     a->contributions.store(0, std::memory_order_relaxed);
+    attachSameHost(a);
     rec->handles.push_back(a);
     out[i] = a;
   }

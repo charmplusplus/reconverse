@@ -224,5 +224,12 @@ void RDMAInit(char **argv);
 // before the PE threads start, the PE part on each PE before the user's code.
 void CmiRegionNodeInit(char **argv);
 void CmiRegionPeInit(void);
+// The heads of this process's fired lists (conv-region-shm.cpp), one cache
+// line per rank in its shared counter area; null in a process without the
+// area. A host peer pushes a counter it completed there, and
+// CmiSchedulerPollIpc hands the owner PE's to CmiRegionTakeFired, which
+// queues their messages (persistent-family design 5.3).
+extern std::atomic<char *> CmiRegionFiredHeads;
+int CmiRegionTakeFired(void);
 
 #endif

@@ -76,7 +76,16 @@ bool CmiSchedulerPollIpc() {
   if (manager == nullptr) return false;
   // every block waiting for this PE: one at a time per pass left messages
   // queued for hundreds of microseconds under heavy traffic
-  return CmiDeliverIpcInbox(manager) > 0;
+  bool got = CmiDeliverIpcInbox(manager) > 0;
+  // this PE's counters that a host peer completed through shared memory
+  // (conv-region-shm.cpp): one load when there are none
+  char *heads = CmiRegionFiredHeads.load(std::memory_order_acquire);
+  if (heads != nullptr &&
+      reinterpret_cast<std::atomic<uint32_t> *>(
+          heads + (size_t)CmiMyRank() * CMI_CACHE_LINE_SIZE)
+              ->load(std::memory_order_relaxed) != 0)
+    got = CmiRegionTakeFired() > 0 || got;
+  return got;
 }
 
 /**

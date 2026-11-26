@@ -44,7 +44,16 @@ size_t g_putMessageMax = 0;   // a put of at most this many bytes is a message
 int g_signalAm = -1;          // the active message of CmiSignal
 bool g_verbose = false;       // +region_verbose
 double g_destroyReportS = 30; // +region_destroy_report_s
-std::atomic<bool> g_pathShown[2] = {{false}, {false}};
+// The ways a transfer to another process goes, each said once per process
+// under +region_verbose (showPath).
+enum Path {
+  kPathPutSignal,    // a put with signal
+  kPathPutMessage,   // one message with the data and the signal
+  kPathSignalMessage,
+  kPathSignalShared, // a host peer's decrement through the shared area
+  kNumPaths
+};
+std::atomic<bool> g_pathShown[kNumPaths] = {};
 #if CMI_REGION_CHECKS
 int g_completionDelayUs = 0;   // +region_test_completion_delay
 int g_registrationDelayMs = 0; // +region_test_registration_delay
@@ -206,48 +215,82 @@ RegionSlot *allocSlot(PeState *ps, uint32_t slot) {
   return chunk + slot % g_slotsPerChunk;
 }
 
-#if CMI_REGION_CHECKS
-int ownerPeOfLine(const CounterLine *L) {
-  return CmiNodeFirst(CmiMyNode()) + L->ownerRank;
-}
+// A line of this process's table names its owner PE by rank; a host peer's
+// line is named by the target's PE.
+constexpr int kOwnerHere = -1;
 
+#if CMI_REGION_CHECKS
 [[noreturn]] void abortReadiness(const char *call, const CounterLine *L,
-                                 const char *fmt, ...) {
+                                 int ownerPe, const char *fmt, ...) {
   char what[512];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(what, sizeof(what), fmt, ap);
   va_end(ap);
+  if (ownerPe == kOwnerHere) ownerPe = CmiNodeFirst(CmiMyNode()) + L->ownerRank;
   CmiAbort("%s: counter %u (generation %u) of PE %d, round %u: %s. %s\n", call,
-           L->index, L->generation.load(std::memory_order_relaxed),
-           ownerPeOfLine(L), L->armedRounds.load(std::memory_order_relaxed),
-           what, kReadinessAdvice);
+           L->index, L->generation.load(std::memory_order_relaxed), ownerPe,
+           L->armedRounds.load(std::memory_order_relaxed), what,
+           kReadinessAdvice);
 }
 #endif
 
-// A contribution of weight k (design 4.2, 5.3): the one that takes the word
-// to zero queues the counter's message on the owner PE. The message is read
-// before the decrement, so a destroy that completes right after the
-// decrement cannot hand this thread another counter's message. The count
-// check is for a target's counter; a local counter's completion that comes
-// before its re-arm is no readiness error, and counts toward the next round.
-inline void contribute(CounterLine *L, int32_t k, const char *call,
-                       bool checked = true) {
-  void *fire = L->fireMsg.load(std::memory_order_relaxed);
+// The decrement of a contribution of weight k (design 4.2, 5.4), the same
+// whether the line is in this process or in a host peer's area: an atomic
+// read-modify-write on one word, address-free (5.2). Returns whether it
+// completed the round. The count check is for a target's counter; a local
+// counter's completion that comes before its re-arm is no readiness error,
+// and counts toward the next round.
+inline bool decrement(CounterLine *L, int32_t k, const char *call,
+                      bool checked, int ownerPe) {
   int32_t old = L->word.fetch_sub(k, std::memory_order_acq_rel);
 #if CMI_REGION_CHECKS
   if (checked && old < k)
-    abortReadiness(call, L,
+    abortReadiness(call, L, ownerPe,
                    "a contribution arrived after the round fired and before "
                    "the owner re-armed it (count %d, contribution %d)",
                    old, k);
 #else
   (void)call;
   (void)checked;
+  (void)ownerPe;
 #endif
   // the word went from above zero to zero or below: this contribution
   // completed the round (with k > 1 it may also start the next)
-  if (old > 0 && old <= k && fire != nullptr) CmiPushPE(L->ownerRank, fire);
+  return old > 0 && old <= k;
+}
+
+// A contribution within the owner's process (design 5.3 (a), (c)): the one
+// that takes the word to zero queues the counter's message on the owner PE.
+// The message is read before the decrement, so a destroy that completes
+// right after the decrement cannot hand this thread another counter's
+// message.
+inline void contribute(CounterLine *L, int32_t k, const char *call,
+                       bool checked = true) {
+  void *fire = L->fireMsg.load(std::memory_order_relaxed);
+  if (decrement(L, k, call, checked, kOwnerHere) && fire != nullptr)
+    CmiPushPE(L->ownerRank, fire);
+}
+
+// A host peer's contribution, through its mapping of the owner's area
+// (design 5.2 (b)). The one that takes the word to zero pushes the line onto
+// the owner PE's fired list, which the owner PE takes whole from its
+// scheduler and queues the counter's message for each line on it
+// (CmiRegionTakeFired). The push releases and the take acquires, so the
+// owner sees every contribution of the round (5.4). The action flag is read
+// before the decrement, for the reason contribute reads the message first.
+// A line is on the list at most once: it fires again only after a re-arm,
+// which is legal only once the round's handler has started, after the take.
+inline void contributePeer(CounterLine *L, std::atomic<uint32_t> *fired,
+                           const CmiTarget &t, const char *call) {
+  bool action = (L->flags.load(std::memory_order_relaxed) & kLineHasAction) != 0;
+  if (!decrement(L, 1, call, true, t.ownerPe) || !action) return;
+  uint32_t prev = fired->load(std::memory_order_relaxed);
+  do {
+    L->firedNext.store(prev, std::memory_order_relaxed);
+  } while (!fired->compare_exchange_weak(prev, t.counterIndex + 1,
+                                         std::memory_order_release,
+                                         std::memory_order_relaxed));
 }
 
 // A local (source-completion) counter's contribution.
@@ -1311,12 +1354,12 @@ uint64_t counted(CmiAttachmentRec *a) {
   return a->contributions.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-// The target's counter, in this process, checked against the target's
-// generation in every build: the check reads the line the contribution
-// writes next. k is this contribution's number through the attachment.
-CounterLine *liveLine(CmiAttachmentRec *a, uint64_t k, const char *call) {
-  const CmiTarget &t = a->target;
-  CounterLine *L = lineOf(CmiRankOf(t.ownerPe), t.counterIndex);
+// The target's counter, in this process or through a host peer's mapping
+// of the owner's area, checked against the target's generation in every
+// build: the check reads the line the contribution writes next. k is this
+// contribution's number through the attachment.
+CounterLine *checkLine(CounterLine *L, const CmiTarget &t, uint64_t k,
+                       const char *call) {
   if (L == nullptr ||
       !(L->flags.load(std::memory_order_acquire) & kLineLive) ||
       L->generation.load(std::memory_order_relaxed) != t.counterGen)
@@ -1328,7 +1371,7 @@ CounterLine *liveLine(CmiAttachmentRec *a, uint64_t k, const char *call) {
   if (L->flags.load(std::memory_order_relaxed) & kLineCheckRounds) {
     uint32_t armed = L->armedRounds.load(std::memory_order_acquire);
     if (k > armed)
-      abortReadiness(call, L,
+      abortReadiness(call, L, t.ownerPe,
                      "this attachment's contribution %llu arrived while the "
                      "owner had armed %u rounds, so it would count in place "
                      "of another origin's", (unsigned long long)k, armed);
@@ -1337,6 +1380,11 @@ CounterLine *liveLine(CmiAttachmentRec *a, uint64_t k, const char *call) {
   (void)k;
 #endif
   return L;
+}
+
+CounterLine *liveLine(CmiAttachmentRec *a, uint64_t k, const char *call) {
+  const CmiTarget &t = a->target;
+  return checkLine(lineOf(CmiRankOf(t.ownerPe), t.counterIndex), t, k, call);
 }
 
 // The target's region, in this process, checked against the target's
@@ -1355,35 +1403,52 @@ void liveRegionHere(const CmiTarget &t, const char *call) {
 // QD (design 4.8), created when issued: a contribution to a counter with an
 // action is processed with its round; one to another process, into a
 // counter with no action or a put without a counter, where it lands. Within
-// a process a contribution with no round to wait for has landed when the
-// call returns, and is not counted.
-void qdIssued(const CmiTarget &t, bool contributes, CmiCounter local) {
-  if (contributes && (!isLocal(t) || (t.flags & kTargetQdCounted) != 0))
+// a process, and from a host peer through shared memory (sameHost), a
+// contribution with no round to wait for has landed when the call returns,
+// and is not counted.
+void qdIssued(const CmiTarget &t, bool contributes, CmiCounter local,
+              bool sameHost = false) {
+  if (contributes &&
+      ((!isLocal(t) && !sameHost) || (t.flags & kTargetQdCounted) != 0))
     qdCount(1, 0);
   if (local != nullptr && local->action.kind != CMI_ACTION_NONE) qdCount(1, 0);
 }
 
-void showPath(int path, size_t bytes, const CmiTarget &t) {
+void showPath(Path path, size_t bytes, const CmiTarget &t) {
   if (!g_verbose || g_pathShown[path].exchange(true)) return;
-  if (path == 0) {
+  switch (path) {
+  case kPathPutSignal:
     CmiPrintf("Reconverse> regions: a %zu-byte CmiPut to process %d travels "
               "as a put with signal\n", bytes, t.ownerNode);
-    return;
+    break;
+  case kPathPutMessage: {
+    // the comparison the backend makes (issueAm) with the same limit
+    size_t message = sizeof(PutDataMsg) + bytes;
+    CmiPrintf("Reconverse> regions: a %zu-byte CmiPut to process %d travels "
+              "in one message with its signal (%zu bytes, %s)\n", bytes,
+              t.ownerNode, message,
+              message <= comm_backend::getMaxEagerBytes() ? "eager"
+                                                          : "rendezvous");
+    break;
   }
-  // the comparison the backend makes (issueAm) with the same limit
-  size_t message = sizeof(PutDataMsg) + bytes;
-  CmiPrintf("Reconverse> regions: a %zu-byte CmiPut to process %d travels in "
-            "one message with its signal (%zu bytes, %s)\n", bytes,
-            t.ownerNode, message,
-            message <= comm_backend::getMaxEagerBytes() ? "eager"
-                                                        : "rendezvous");
+  case kPathSignalMessage:
+    CmiPrintf("Reconverse> regions: a CmiSignal to process %d travels in an "
+              "active message\n", t.ownerNode);
+    break;
+  case kPathSignalShared:
+    CmiPrintf("Reconverse> regions: a CmiSignal to process %d decrements the "
+              "counter through shared memory\n", t.ownerNode);
+    break;
+  default:
+    break;
+  }
 }
 
 void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
                const void *src, size_t bytes, CmiCounter local) {
   const CmiTarget &t = a->target;
   if (g_usePutSignal && (t.flags & kTargetHasRkey) && bytes > g_putMessageMax) {
-    showPath(0, bytes, t);
+    showPath(kPathPutSignal, bytes, t);
     comm_backend::issueRputSignal(
         CmiNodeToGlobal(t.ownerNode), src, bytes, comm_backend::MR_NULL,
         (uintptr_t)(t.pieceDisp + offset), const_cast<uint8_t *>(t.rkey),
@@ -1395,7 +1460,7 @@ void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
     CmiAbort("CmiPut: a put of %zu bytes to another process travels in one "
              "message here, and a message holds at most %zu bytes of data; "
              "split the put\n", bytes, (size_t)INT_MAX - sizeof(PutDataMsg));
-  showPath(1, bytes, t);
+  showPath(kPathPutMessage, bytes, t);
   int size = (int)(sizeof(PutDataMsg) + bytes);
   auto *m = static_cast<PutDataMsg *>(CmiAlloc(size));
   m->pieceAddr = t.pieceAddr;
@@ -1503,8 +1568,22 @@ CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a) {
   checkHandle(a, "CmiSignal");
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasCounter)) return CMI_REGION_ENOCOUNTER;
+  if (!isLocal(tg) && a->peerLine != nullptr) {
+    // a host peer: the decrement through the owner's area (design 5.2 (b)),
+    // in flight from beginRemote to operationDone, as any transfer to
+    // another process is, so that the owner's detach request either waits
+    // for it or makes it abort
+    CmiAttachRec *rec = beginRemote(a, "CmiSignal");
+    showPath(kPathSignalShared, 0, tg);
+    CounterLine *L = checkLine(a->peerLine, tg, counted(a), "CmiSignal");
+    qdIssued(tg, true, nullptr, true);
+    contributePeer(L, a->peerFired, tg, "CmiSignal");
+    operationDone(rec);
+    return CMI_REGION_OK;
+  }
   if (!isLocal(tg)) {
     CmiAttachRec *rec = beginRemote(a, "CmiSignal");
+    showPath(kPathSignalMessage, 0, tg);
     counted(a);
     qdIssued(tg, true, nullptr);
     auto *m = static_cast<SignalMsg *>(CmiAlloc(sizeof(SignalMsg)));
@@ -1528,4 +1607,37 @@ CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a) {
   qdIssued(tg, true, nullptr);
   contribute(L, 1, "CmiSignal");
   return CMI_REGION_OK;
+}
+
+// The owner PE's counters that host peers completed (design 5.3): takes the
+// PE's whole fired list in one exchange, and queues each line's message, as
+// a firing within the process does. Called from CmiSchedulerPollIpc when
+// the list is not empty. Each index's message is PeState::messages[index],
+// never freed, and its handler (fireHandler) makes the same checks as for a
+// firing within the process: a message whose counter was destroyed in the
+// meantime gives its withheld index back (completeCounter), and one whose
+// counter's destroy was called but has not completed consumes the round and
+// runs no action.
+int CmiRegionTakeFired(void) {
+  PeState *ps = peState();
+  std::atomic<uint32_t> *head = firedHeadOf(ps->rank);
+  if (head == nullptr) return 0;
+  uint32_t v = head->exchange(0, std::memory_order_acquire);
+  int n = 0;
+  // the whole list is read before any of its messages can run, so no line
+  // on it is pushed again meanwhile
+  while (v != 0) {
+    uint32_t index = v - 1;
+    CounterLine *L = lineOf(ps->rank, index);
+    if (L == nullptr)
+      CmiAbort("regions: PE %d's fired list names counter %u, which never "
+               "existed\n", CmiMyPe(), index);
+    v = L->firedNext.load(std::memory_order_relaxed);
+    FireMsg *m = index < ps->messages.size() ? ps->messages[index] : nullptr;
+    if (m != nullptr) {
+      CmiPushPE(ps->rank, m);
+      n++;
+    }
+  }
+  return n;
 }

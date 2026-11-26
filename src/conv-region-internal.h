@@ -243,6 +243,13 @@ bool ensureCounterArea();
 CounterLine *areaLines(int rank, uint32_t chunk);
 RegionSlot *areaSlots(int rank, uint32_t chunk);
 bool inCounterArea(const void *p);
+// The head of a rank's fired list in this process's area (design 5.3): the
+// index + 1 of the line a host peer pushed last, 0 when empty.
+std::atomic<uint32_t> *firedHeadOf(int rank);
+// At attach, in a host peer of the target's owner: where this process
+// reaches the target's counter (and, from the arena or xpmem, its piece)
+// through its mappings; each stays null where the network is used.
+void attachSameHost(CmiAttachmentRec *a);
 
 // A transfer to another process through a registration has completed
 // locally (origin side), or, for one a message carries, has been sent; the
@@ -348,6 +355,14 @@ struct alignas(CMI_CACHE_LINE_SIZE) CmiAttachmentRec {
   CmiAttachRec *rec;
   // contributions through this handle; also the round check's k
   std::atomic<uint64_t> contributions;
+  // A host peer's view of the target (design 5.2 (b), 6), set at attach;
+  // null where this process uses the network. In the owner's shared
+  // counter area: the counter's line and the owner PE's fired list, and the
+  // region's slot (its generation, and, for a target with no counter, its
+  // landed count).
+  CounterLine *peerLine;
+  std::atomic<uint32_t> *peerFired;
+  cmi_region::RegionSlot *peerSlot;
 };
 
 #endif // CONV_REGION_INTERNAL_H

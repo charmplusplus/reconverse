@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <vector>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -79,6 +80,19 @@ char g_areaName[32];
 
 bool g_atExit = false;
 
+// A host peer's area, as this process maps it; opened the first time this
+// process attaches to a target that names it, and kept until exit.
+struct PeerArea {
+  bool tried = false;
+  uint32_t pid = 0;
+  char *base = nullptr;
+  size_t bytes = 0;
+  const AreaHeader *header() const {
+    return reinterpret_cast<const AreaHeader *>(base);
+  }
+};
+std::vector<PeerArea> *g_peerAreas = nullptr; // by process, under g_lock
+
 void areaName(char *out, size_t n, uint32_t pid, char kind) {
   snprintf(out, n, "/cmi%u%c", pid, kind);
 }
@@ -141,16 +155,108 @@ void atExit() {
     munmap(a, g_areaBytes);
     shm_unlink(g_areaName);
   }
+  for (PeerArea &pa : *g_peerAreas)
+    if (pa.base != nullptr) munmap(pa.base, pa.bytes);
 #endif
 }
 
+#ifndef _WIN32
+// Maps a host peer's object by name, for reading and writing, without
+// creating it; null, with errno, if it cannot.
+char *openObject(const char *name, size_t *bytes) {
+  int fd = shm_open(name, O_RDWR, 0);
+  if (fd < 0) return nullptr;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    int e = errno;
+    close(fd);
+    errno = e != 0 ? e : EINVAL;
+    return nullptr;
+  }
+  void *p = mmap(nullptr, (size_t)st.st_size, PROT_READ | PROT_WRITE,
+                 MAP_SHARED, fd, 0);
+  int e = errno;
+  close(fd);
+  if (p == MAP_FAILED) {
+    errno = e;
+    return nullptr;
+  }
+  *bytes = (size_t)st.st_size;
+  return static_cast<char *>(p);
+}
+#endif
+
+// The area of process node, whose pid is pid, mapped on first use; null if
+// it cannot be, with a notice the first time. Under g_lock.
+PeerArea *peerArea(int node, uint32_t pid) {
+  PeerArea &pa = (*g_peerAreas)[node];
+  if (pa.tried) return pa.pid == pid && pa.base != nullptr ? &pa : nullptr;
+  pa.tried = true;
+  pa.pid = pid;
+#ifdef _WIN32
+  return nullptr;
+#else
+  char name[32];
+  areaName(name, sizeof(name), pid, 'c');
+  size_t bytes = 0;
+  char *p = openObject(name, &bytes);
+  if (p == nullptr) {
+    notice("process %d's shared counter area %s could not be opened (%s); "
+           "this process reaches its counters through the network", node,
+           name, strerror(errno));
+    return nullptr;
+  }
+  auto *h = reinterpret_cast<const AreaHeader *>(p);
+  if (bytes < sizeof(AreaHeader) ||
+      h->magic.load(std::memory_order_acquire) != kAreaMagic ||
+      h->totalBytes != bytes || h->lineBytes != sizeof(CounterLine) ||
+      h->slotBytes != sizeof(RegionSlot)) {
+    munmap(p, bytes);
+    notice("process %d's shared counter area %s is not one this build "
+           "made; this process reaches its counters through the network",
+           node, name);
+    return nullptr;
+  }
+  pa.base = p;
+  pa.bytes = bytes;
+  registerAtExit();
+  return &pa;
+#endif
+}
+
+CounterLine *peerLineOf(const PeerArea &pa, int rank, uint32_t index) {
+  const AreaHeader *h = pa.header();
+  if (rank < 0 || (uint32_t)rank >= h->nRanks || index >= h->linesPerRank)
+    return nullptr;
+  return reinterpret_cast<CounterLine *>(pa.base + h->linesOffset +
+                                         (size_t)rank * h->sliceBytes +
+                                         (size_t)index * h->lineBytes);
+}
+
+std::atomic<uint32_t> *peerFiredOf(const PeerArea &pa, int rank) {
+  return reinterpret_cast<std::atomic<uint32_t> *>(
+      pa.base + pa.header()->firedOffset + (size_t)rank * CMI_CACHE_LINE_SIZE);
+}
+
+RegionSlot *peerSlotOf(const PeerArea &pa, int rank, uint32_t slot) {
+  const AreaHeader *h = pa.header();
+  if (rank < 0 || (uint32_t)rank >= h->nRanks || slot >= h->slotsPerRank)
+    return nullptr;
+  return reinterpret_cast<RegionSlot *>(pa.base + h->slotsOffset +
+                                        (size_t)rank * h->slotsBytes +
+                                        (size_t)slot * h->slotBytes);
+}
+
 } // namespace
+
+std::atomic<char *> CmiRegionFiredHeads{nullptr};
 
 namespace cmi_region {
 
 void shmNodeInit(char **argv, uint32_t linesPerRank, bool verbose) {
   (void)argv;
   g_lock = CmiCreateLock();
+  g_peerAreas = new std::vector<PeerArea>(CmiNumNodes());
   g_verbose = verbose;
   g_linesPerRank = linesPerRank;
 #ifndef _WIN32
@@ -198,6 +304,7 @@ bool ensureCounterArea() {
       g_areaBytes = h.totalBytes;
       registerAtExit();
       g_area.store(a, std::memory_order_release);
+      CmiRegionFiredHeads.store(a + h.firedOffset, std::memory_order_release);
     }
   }
   CmiUnlock(g_lock);
@@ -230,6 +337,40 @@ RegionSlot *areaSlots(int rank, uint32_t chunk) {
 bool inCounterArea(const void *p) {
   const char *a = g_area.load(std::memory_order_acquire);
   return a != nullptr && (const char *)p >= a && (const char *)p < a + g_areaBytes;
+}
+
+} // namespace cmi_region
+
+namespace cmi_region {
+
+std::atomic<uint32_t> *firedHeadOf(int rank) {
+  char *heads = CmiRegionFiredHeads.load(std::memory_order_acquire);
+  return heads == nullptr ? nullptr
+                          : reinterpret_cast<std::atomic<uint32_t> *>(
+                                heads + (size_t)rank * CMI_CACHE_LINE_SIZE);
+}
+
+void attachSameHost(CmiAttachmentRec *a) {
+  a->peerLine = nullptr;
+  a->peerFired = nullptr;
+  a->peerSlot = nullptr;
+  const CmiTarget &t = a->target;
+  if (t.ownerNode == CmiMyNode() || t.ownerPid == 0 ||
+      !CmiIpcReaches(t.ownerNode))
+    return;
+  int rank = CmiRankOf(t.ownerPe);
+  CmiLock(g_lock);
+  if (t.flags & kTargetCountShared) {
+    if (PeerArea *pa = peerArea(t.ownerNode, t.ownerPid)) {
+      if (t.flags & kTargetHasCounter) {
+        a->peerLine = peerLineOf(*pa, rank, t.counterIndex);
+        if (a->peerLine != nullptr) a->peerFired = peerFiredOf(*pa, rank);
+      }
+      if (t.flags & kTargetHasRegion)
+        a->peerSlot = peerSlotOf(*pa, rank, t.regionSlot);
+    }
+  }
+  CmiUnlock(g_lock);
 }
 
 } // namespace cmi_region
