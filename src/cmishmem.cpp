@@ -587,6 +587,50 @@ CLINKAGE void CmiIpcEndNetworkOnly(void) {
   CpvAccess(ipcNetworkOnly_)--;
 }
 
+bool CmiIpcUsesXpmem(void) {
+#if CMK_HAS_XPMEM
+  return CmiIpcEnabled() && CsvAccess(ipcMode_) == CMI_IPC_MODE_XPMEM;
+#else
+  return false;
+#endif
+}
+
+void* CmiIpcXpmemAttach(int node, std::uintptr_t addr, std::size_t bytes,
+                        void** attachment) {
+  *attachment = nullptr;
+#if CMK_HAS_XPMEM
+  if (!CmiIpcUsesXpmem() || bytes == 0 || !CmiIpcReaches(node)) return nullptr;
+  auto* meta = static_cast<ipcManagerXpmem_*>(CsvAccess(coreIpcManager_));
+  // The segment the pool exported exports the whole address space
+  // (xpmem_make(0, XPMEM_MAXADDR_SIZE)), so its access id reaches any
+  // address of the peer.
+  auto apid = meta->get_instance(node);
+  if (apid < 0) return nullptr;
+  const std::uintptr_t page = (std::uintptr_t)getpagesize();
+  const std::uintptr_t base = addr & ~(page - 1);
+  const std::uintptr_t bound = (addr + bytes + page - 1) & ~(page - 1);
+  using offset_type = decltype(xpmem_addr::offset);
+  xpmem_addr xa{.apid = apid, .offset = (offset_type)base};
+  void* ctx = xpmem_attach(xa, bound - base, NULL);
+  if (ctx == (void*)-1) return nullptr;
+  *attachment = ctx;
+  return (char*)ctx + (addr - base);
+#else
+  (void)node;
+  (void)addr;
+  (void)bytes;
+  return nullptr;
+#endif
+}
+
+void CmiIpcXpmemDetach(void* attachment) {
+#if CMK_HAS_XPMEM
+  if (attachment != nullptr) xpmem_detach(attachment);
+#else
+  (void)attachment;
+#endif
+}
+
 bool CmiIpcReaches(int destNode) {
   auto* manager = CsvAccess(coreIpcManager_);
   if (manager == nullptr) return false;

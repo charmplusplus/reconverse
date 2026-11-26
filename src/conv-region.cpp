@@ -53,6 +53,8 @@ enum Path {
   kPathSignalShared, // a host peer's decrement through the shared area
   kPathPutArena,     // a host peer's copy into the region arena
   kPathGetArena,
+  kPathPutXpmem,     // a host peer's copy through an xpmem attachment
+  kPathGetXpmem,
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
@@ -1468,6 +1470,14 @@ void showPath(Path path, size_t bytes, const CmiTarget &t) {
     CmiPrintf("Reconverse> regions: a %zu-byte CmiGet from process %d reads "
               "through shared memory (region arena)\n", bytes, t.ownerNode);
     break;
+  case kPathPutXpmem:
+    CmiPrintf("Reconverse> regions: a %zu-byte CmiPut to process %d travels "
+              "through xpmem\n", bytes, t.ownerNode);
+    break;
+  case kPathGetXpmem:
+    CmiPrintf("Reconverse> regions: a %zu-byte CmiGet from process %d reads "
+              "through xpmem\n", bytes, t.ownerNode);
+    break;
   default:
     break;
   }
@@ -1523,7 +1533,7 @@ void putSameHost(CmiAttachmentRec *a, size_t offset, const void *src,
   const CmiTarget &t = a->target;
   bool hasCounter = (t.flags & kTargetHasCounter) != 0;
   CmiAttachRec *rec = beginRemote(a, "CmiPut");
-  showPath(kPathPutArena, bytes, t);
+  showPath(a->peerData == kDataXpmem ? kPathPutXpmem : kPathPutArena, bytes, t);
   uint64_t k = counted(a);
   checkRegionSlot(a->peerSlot, t, "CmiPut");
   CounterLine *L = hasCounter ? checkLine(a->peerLine, t, k, "CmiPut") : nullptr;
@@ -1542,7 +1552,9 @@ bool sameHostData(const CmiAttachmentRec *a) {
 }
 
 // Whether a host peer's put goes through shared memory: the piece, the
-// region's slot and the counter, if the target has one, all mapped.
+// region's slot and the counter, if the target has one, all mapped. An
+// xpmem attachment the owner's detach request removed is not used: the
+// put aborts in beginRemote.
 bool sameHostPut(const CmiAttachmentRec *a) {
   return sameHostData(a) &&
          (!(a->target.flags & kTargetHasCounter) || a->peerLine != nullptr);
@@ -1605,7 +1617,8 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
     // when it returns; checked and in flight as a put through shared memory
     // is (putSameHost)
     CmiAttachRec *rec = beginRemote(a, "CmiGet");
-    showPath(kPathGetArena, bytes, tg);
+    showPath(a->peerData == kDataXpmem ? kPathGetXpmem : kPathGetArena, bytes,
+             tg);
     checkRegionSlot(a->peerSlot, tg, "CmiGet");
     memcpy(dst, a->peerPiece + offset, bytes);
     operationDone(rec);

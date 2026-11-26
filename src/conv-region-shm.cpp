@@ -102,6 +102,7 @@ char g_arenaName[32];
 std::map<size_t, size_t> *g_arenaFree = nullptr; // offset to length
 
 bool g_atExit = false;
+bool g_xpmemNoticed = false;
 
 // A host peer's counter area or region arena, as this process maps it;
 // opened the first time this process attaches to a target that names it,
@@ -518,6 +519,7 @@ void attachSameHost(CmiAttachmentRec *a) {
   a->peerFired = nullptr;
   a->peerSlot = nullptr;
   a->peerPiece = nullptr;
+  a->xpmem = nullptr;
   a->peerData = kDataNetwork;
   const CmiTarget &t = a->target;
   if (t.ownerNode == CmiMyNode() || t.ownerPid == 0 ||
@@ -544,8 +546,33 @@ void attachSameHost(CmiAttachmentRec *a) {
         a->peerData = kDataArena;
       }
     }
+  } else if (a->peerSlot != nullptr && CmiIpcUsesXpmem()) {
+    // user memory, in xpmem mode: this handle's own attachment of the
+    // piece's pages of the owner's address space, which the pool's xpmem
+    // segment exports whole (design 6); only where the region's slot is
+    // mapped too, since a copy checks its generation first
+    void *att = nullptr;
+    char *p = static_cast<char *>(CmiIpcXpmemAttach(
+        t.ownerNode, (uintptr_t)t.pieceAddr, t.pieceBytes, &att));
+    if (p != nullptr) {
+      a->peerPiece = p;
+      a->xpmem = att;
+      a->peerData = kDataXpmem;
+    } else if (!g_xpmemNoticed) {
+      g_xpmemNoticed = true;
+      notice("xpmem could not attach %llu bytes of process %d's memory (%s); "
+             "this process reaches such regions through the network",
+             (unsigned long long)t.pieceBytes, t.ownerNode, strerror(errno));
+    }
   }
   CmiUnlock(g_lock);
+}
+
+void releaseSameHost(CmiAttachmentRec *a) {
+  if (a->xpmem == nullptr) return;
+  CmiIpcXpmemDetach(a->xpmem);
+  a->xpmem = nullptr;
+  a->peerPiece = nullptr;
 }
 
 } // namespace cmi_region

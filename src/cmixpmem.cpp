@@ -20,6 +20,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 extern "C" {
@@ -92,6 +93,11 @@ struct ipcManagerXpmem_ : public CmiIpcManager {
   std::map<int, xpmem_segid_t> segments;
   // maps segments to xpmem apids
   std::map<xpmem_segid_t, xpmem_apid_t> instances;
+  // Guards the two maps. At start-up only the first PE of the process uses
+  // them; afterwards any PE may, through CmiIpcXpmemAttach (regions'
+  // attachments of user memory). Recursive, since get_instance calls
+  // get_segment, which may call put_segment.
+  std::recursive_mutex lock;
   // size of this process's own pool, sent to peers so they attach all of it
   std::size_t span;
   // create our local shared data
@@ -102,11 +108,13 @@ struct ipcManagerXpmem_ : public CmiIpcManager {
   }
 
   void put_segment(int proc, const xpmem_segid_t& segid) {
+    std::lock_guard<std::recursive_mutex> guard(this->lock);
     auto ins = this->segments.emplace(proc, segid);
     CmiAssert(ins.second);
   }
 
   xpmem_segid_t get_segment(int proc) {
+    std::lock_guard<std::recursive_mutex> guard(this->lock);
     auto search = this->segments.find(proc);
     if (search == std::end(this->segments)) {
       if (mine == proc) {
@@ -126,6 +134,7 @@ struct ipcManagerXpmem_ : public CmiIpcManager {
   }
 
   xpmem_apid_t get_instance(int proc) {
+    std::lock_guard<std::recursive_mutex> guard(this->lock);
     auto segid = this->get_segment(proc);
     if (segid >= 0) {
       auto search = this->instances.find(segid);

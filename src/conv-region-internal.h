@@ -116,7 +116,7 @@ struct FireMsg {
 enum class ObjState : int { Live, Destroying };
 
 // How a host peer reaches a target's piece (CmiAttachmentRec::peerData).
-enum PeerData : uint8_t { kDataNetwork = 0, kDataArena = 1 };
+enum PeerData : uint8_t { kDataNetwork = 0, kDataArena = 1, kDataXpmem = 2 };
 
 // Attach-protocol message: registrations or detach notices for objects of
 // one owner process, from one origin process (design 10.1). A notice says
@@ -257,9 +257,12 @@ void arenaFree(void *p, size_t bytes);
 // index + 1 of the line a host peer pushed last, 0 when empty.
 std::atomic<uint32_t> *firedHeadOf(int rank);
 // At attach, in a host peer of the target's owner: where this process
-// reaches the target's counter (and, from the region arena, its piece)
+// reaches the target's counter (and, from the arena or xpmem, its piece)
 // through its mappings; each stays null where the network is used.
 void attachSameHost(CmiAttachmentRec *a);
+// Detaches a handle's xpmem attachment; it keeps peerData, so that a put or
+// get through it aborts rather than use the network. Under the table lock.
+void releaseSameHost(CmiAttachmentRec *a);
 
 // A transfer to another process through a registration has completed
 // locally (origin side), or, for one a message carries, has been sent; the
@@ -332,8 +335,10 @@ struct CmiAttachRec {
   bool noticeSent;
   std::atomic<int> state; // AttachState
   // transfers to another process issued and not yet locally complete (one
-  // that a message carries: until just after its send), plus
-  // kNoticePending once the notice waits for them to reach zero
+  // that a message carries: until just after its send; a host peer's copy
+  // or decrement through shared memory, an xpmem attachment's included:
+  // while it is under way), plus kNoticePending once the notice waits for
+  // them to reach zero
   std::atomic<uint64_t> outstanding;
   // the PE that sends the notice that waited, and the message that tells it
   // to: set before kNoticePending, and read only by the completion that sees
@@ -375,8 +380,11 @@ struct alignas(CMI_CACHE_LINE_SIZE) CmiAttachmentRec {
   std::atomic<uint32_t> *peerFired;
   cmi_region::RegionSlot *peerSlot;
   // the piece's first byte through this process's mapping of the owner's
-  // region arena (peerData kDataArena); null where the network carries data
+  // region arena (peerData kDataArena) or through this handle's own xpmem
+  // attachment of the piece's pages (kDataXpmem, `xpmem`); null where the
+  // network carries data, and once an xpmem attachment has been detached
   char *peerPiece;
+  void *xpmem;
   uint8_t peerData; // cmi_region::PeerData
 };
 

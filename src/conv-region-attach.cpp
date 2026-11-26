@@ -299,6 +299,15 @@ struct NoticeMsg {
 
 CpvStaticDeclare(int, regionNoticeHandlerIdx);
 
+// The notice goes now: the handles' xpmem attachments go first, so that the
+// owner hears of the detach only once this process can no longer write its
+// memory (design 10.2, step 2). Handles detached by the origin have
+// detached theirs already; these are those the owner's detach request ended.
+// Under the table lock.
+void releaseMappings(CmiAttachRec *rec) {
+  for (CmiAttachmentRec *a : rec->handles) releaseSameHost(a);
+}
+
 // A registration owes its notice (it is out of the table): send it now if no
 // transfer through it is in flight, else leave it to the last one to
 // complete (operationDone). Under the table lock; returns true and fills p
@@ -315,6 +324,7 @@ bool oweNotice(CmiAttachRec *rec, Pending &p) {
   // seq_cst, against a transfer's count and state check (beginRemote)
   uint64_t v = rec->outstanding.fetch_or(kNoticePending, std::memory_order_seq_cst);
   if ((v & ~kNoticePending) != 0) return false; // the last completion sends it
+  releaseMappings(rec);
   p.entry = rec->entry;
   p.entry.replyToken = takeWaits(rec);
   p.counts = countsOf(rec);
@@ -334,6 +344,7 @@ void noticeHandler(void *vmsg) {
   std::vector<Pending> items(1);
   bool del;
   CmiLock(g_lock);
+  releaseMappings(rec);
   items[0].entry = rec->entry;
   items[0].entry.replyToken = takeWaits(rec);
   items[0].counts = countsOf(rec);
@@ -521,6 +532,8 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg) {
       wait->remaining++;
     }
     retire(rec, a[i]);
+    // its xpmem attachment goes before any notice this detach sends
+    releaseSameHost(a[i]);
     a[i]->magic.store(kAttachmentDetached, std::memory_order_relaxed);
     g_freeHandles->push_back(a[i]);
     a[i] = nullptr;
