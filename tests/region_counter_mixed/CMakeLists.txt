@@ -104,6 +104,61 @@ add_test(NAME region_counter_mixed_ipc
 set_tests_properties(region_counter_mixed_ipc PROPERTIES TIMEOUT 120
   PASS_REGULAR_EXPRESSION
   "mixed PASS: .*; [1-9][0-9]* messages through the IPC pool")
+# Regions of both kinds sharing one counter (mem=both), in one process and
+# between two processes without +ipc, where CmiRegionAlloc's memory is
+# ordinary memory.
+foreach(_case mixed get nocounter reuse)
+  add_test(NAME region_counter_mixed_${_case}_both_1proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 1
+            $<TARGET_FILE:region_counter_mixed> ${_case} mem=both +pe 4)
+  add_test(NAME region_counter_mixed_${_case}_both_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_counter_mixed> ${_case} mem=both +pe 4
+            +region_verbose)
+  set_tests_properties(region_counter_mixed_${_case}_both_1proc
+    region_counter_mixed_${_case}_both_2proc PROPERTIES
+    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120
+    FAIL_REGULAR_EXPRESSION "through shared memory|through xpmem")
+endforeach()
+
+# Two processes on one host with +ipc (design 5.2 (b), 6). Every counter is
+# in its owner's shared counter area, which the other process decrements
+# directly; CmiRegionAlloc's regions are in the owner's region arena, which
+# it copies into and out of; CmiRegionCreate's are user memory, reached
+# through the network in shm mode. With mem=both one counter receives, in
+# one round, contributions from its own PE, another PE of its process,
+# shared memory and the network. The verbose lines say which way went.
+set(_arena "travels through shared memory \\(region arena\\)")
+set(_net "travels (as a put with signal|in one message with its signal)")
+set(_shsig "a CmiSignal to process 0 decrements the counter through shared memory")
+function(region_counter_samehost_test name case pattern)
+  add_test(NAME region_counter_mixed_${name}
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_counter_mixed> ${case} +pe 4 +ipc
+            +region_verbose ${ARGN})
+  set_tests_properties(region_counter_mixed_${name} PROPERTIES TIMEOUT 120
+    PASS_REGULAR_EXPRESSION "${pattern}.*${case} PASS")
+endfunction()
+if(NOT WIN32)
+  region_counter_samehost_test(mixed_samehost mixed
+    "(${_arena}.*${_net}|${_net}.*${_arena})" mem=both)
+  region_counter_samehost_test(mixed_samehost_alloc mixed "${_arena}" mem=alloc)
+  region_counter_samehost_test(mixed_samehost_create mixed "${_net}")
+  set_tests_properties(region_counter_mixed_mixed_samehost_alloc PROPERTIES
+    FAIL_REGULAR_EXPRESSION "${_net}")
+  set_tests_properties(region_counter_mixed_mixed_samehost_create PROPERTIES
+    FAIL_REGULAR_EXPRESSION "through shared memory|through xpmem")
+  region_counter_samehost_test(signal_samehost signal "${_shsig}")
+  set_tests_properties(region_counter_mixed_signal_samehost PROPERTIES
+    FAIL_REGULAR_EXPRESSION "travels in an active message")
+  region_counter_samehost_test(get_samehost get
+    "reads through shared memory \\(region arena\\)" mem=both)
+  region_counter_samehost_test(nocounter_samehost nocounter
+    "(${_arena}.*${_net}|${_net}.*${_arena})" mem=both)
+  region_counter_samehost_test(reuse_samehost reuse
+    "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=both)
+endif()
+
 if(RECONVERSE_ENABLE_COMM_LCI2)
   # Two devices, ranks 0-1 of each process on device 0 and ranks 2-3 on
   # device 1: a one-sided transfer goes on the device its region was
@@ -172,6 +227,14 @@ if(RECONVERSE_ENABLE_COMM_LCI2)
     PASS_REGULAR_EXPRESSION
     "puts of ([0-9]+) and [0-9]+ bytes.*CmiPut to process 0 travels in one message with its signal \\([0-9]+ bytes, eager\\).*CmiPut to process 0 travels as a put with signal.*threshold PASS"
     FAIL_REGULAR_EXPRESSION "a 0-byte CmiPut|rendezvous")
+  # The same with +ipc and a region of each kind: the threshold is the
+  # network's, and the arena region's puts go through shared memory at
+  # either size.
+  if(NOT WIN32)
+    region_counter_samehost_test(threshold_samehost threshold
+      "(${_arena}.*${_net}|${_net}.*${_arena})" mem=both
+      +lci_put_signal_emulate rounds=200)
+  endif()
 endif()
 
 if(RECONVERSE_ENABLE_COMM_LCW)
@@ -202,12 +265,27 @@ function(region_counter_early_test name pattern)
     PASS_REGULAR_EXPRESSION "${pattern}"
     FAIL_REGULAR_EXPRESSION "region_counter_mixed [a-z_]+ FAIL" TIMEOUT 60)
 endfunction()
+# The same with arguments, under its own name.
+function(region_counter_early_args_test name case pattern)
+  string(REPLACE ";" " " _args "${ARGN}")
+  add_test(NAME region_counter_early_${name}
+    COMMAND sh -c "${_region_launcher} -n 2 $<TARGET_FILE:region_counter_mixed> ${case} +pe 2 ${_args} 2>&1; true")
+  set_tests_properties(region_counter_early_${name} PROPERTIES
+    PASS_REGULAR_EXPRESSION "${pattern}"
+    FAIL_REGULAR_EXPRESSION "region_counter_mixed [a-z_]+ FAIL" TIMEOUT 60)
+endfunction()
 if(NOT WIN32)
   # a signal through a target of a destroyed counter, from another process:
   # the origin's process refuses it once the detach request has run, and
   # the owner's process otherwise
   region_counter_early_test(stale_remote
     "the target is stale|destroyed this target's counter and detached this process")
+  # the same from a host peer, which checks the line itself through the
+  # shared counter area, in every build (only the check of a line, in this
+  # process or through the area, prints this)
+  region_counter_early_args_test(stale_peer stale_peer
+    "CmiSignal: counter [0-9]+ \\(generation [0-9]+\\) of PE 0 was destroyed; this target is stale"
+    +ipc)
   # an origin that keeps putting after the owner's CMI_DESTROY_DETACH_ALL;
   # refused in every build
   region_counter_early_test(detach_all_remote
@@ -216,6 +294,11 @@ if(NOT WIN32)
     # a remote origin's second put before the owner re-armed
     region_counter_early_test(count_remote
       "a contribution arrived after the round fired and before the owner re-armed it")
+    # the same from a host peer, into the region arena: the peer's own
+    # decrement through the shared area finds the round fired
+    region_counter_early_args_test(count_peer count_remote
+      "travels through shared memory \\(region arena\\).*a contribution arrived after the round fired and before the owner re-armed it"
+      mem=alloc +ipc +region_verbose)
   endif()
 endif()
 
