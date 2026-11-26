@@ -323,4 +323,18 @@ if(NOT WIN32)
             mmap iters=5 max=262144 +pe 2)
   set_tests_properties(region_put_bench_mmap PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "mmap 262144 B: .*fill.*region_put_bench PASS")
+  # The same-host ping-pong (development numbers only on this kind of run):
+  # a CmiPut through the region arena, and the same bytes in a message
+  # through the IPC pool.
+  add_test(NAME region_put_bench_samehost
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
+            fixed iters=5 min=8 max=65536 factor=8 +pe 2 +ipc +region_verbose)
+  set_tests_properties(region_put_bench_samehost PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION
+    "travels through shared memory \\(region arena\\).*65536 B: .*region_put_bench PASS")
+  add_test(NAME region_put_bench_msg
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
+            msg iters=5 min=8 max=65536 factor=8 +pe 2 +ipc)
+  set_tests_properties(region_put_bench_msg PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "msg 65536 B: .*region_put_bench PASS")
 endif()

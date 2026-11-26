@@ -24,12 +24,24 @@
            that sees the munmap must register again. PE 0 also times its
            own mmap, fill (page faults and writes) and munmap per put; a
            round trip holds two of each, one on either side.
+    msg    no put: A sends the S bytes with CmiSyncSend (which copies them
+           into a message) and B's handler copies them into its region,
+           which is where a message's data goes in a program today; B
+           answers the same way
   Run with LCI_ATTR_USE_REG_CACHE=0 (ibv) or FI_MR_CACHE_MAX_COUNT=0 (OFI)
   for registration on every put, and with +put_message_max_bytes <large>
   for the message path at the same sizes.
 
-  usage: region_put_bench <fixed|fresh|rotate|mmap> [count=K] [iters=N]
-         [max=BYTES]
+  Same host (two processes on one host): with +ipc, CmiRegionAlloc's region
+  is in the owner's region arena and a CmiPut is one copy through the
+  peer's mapping and a decrement of the counter in shared memory; msg mode
+  then goes through the IPC pool (up to ++ipccutoff, 32 KiB by default);
+  with +noipc both go through the network. For example:
+    lcrun -n 2 region_put_bench fixed min=8 max=65536 factor=8 +pe 2 +ipc
+
+  usage: region_put_bench <fixed|fresh|rotate|mmap|msg> [count=K] [iters=N]
+         [min=BYTES] [max=BYTES] [factor=F]
+  sizes from min (16384) by factor (4) to max (4 MiB), and max itself;
   prints one line per size: "region_put_bench <mode> <bytes> B: <us> us
   per round trip (min <us>)", the mode as rotate<K> for rotate; fresh and
   mmap add how many timed puts had a source address other than the last
@@ -49,11 +61,13 @@
 #include "converse.h"
 #include "conv-region.h"
 
-enum Mode { kFixed, kFresh, kRotate, kMmap };
+enum Mode { kFixed, kFresh, kRotate, kMmap, kMsg };
 static Mode g_mode = kFixed;
 static int g_count = 64; // rotate: how many buffers
 static int g_iters = 200;
+static size_t g_min = 16384;
 static size_t g_max = 4u << 20;
+static size_t g_factor = 4;
 static const int kWarmup = 20;
 static int g_warmup = kWarmup; // rotate: max(kWarmup, g_count)
 static char g_name[32];
@@ -65,6 +79,14 @@ struct TargetMsg {
 
 CpvDeclare(int, targetIdx);
 CpvDeclare(int, startIdx);
+CpvDeclare(int, dataIdx);
+
+// msg mode: the message, its payload after the header
+struct DataMsg {
+  char core[CmiMsgHeaderSizeBytes];
+  int iter;
+  int pad;
+};
 
 struct PeState {
   CmiRegion region = nullptr;
@@ -85,6 +107,7 @@ struct PeState {
   int timedPuts = 0, newAddr = 0, overlaps = 0;
   const unsigned char *lastSrc = nullptr;
   double mapSum = 0, fillSum = 0, unmapSum = 0;
+  DataMsg *msg = nullptr; // msg: the message CmiSyncSend copies
   size_t size = 0;
   int iter = 0, total = 0;
   double t0 = 0, best = 1e30, sum = 0;
@@ -100,6 +123,14 @@ static int partner() { return CmiMyPe() == 0 ? second() : 0; }
 static void putOnce(PeState *s) {
   // PE 0 starts round trip s->iter here; the others answer with theirs
   bool timed = CmiMyPe() == 0 && s->iter >= g_warmup;
+  if (g_mode == kMsg) {
+    unsigned char *payload = (unsigned char *)(s->msg + 1);
+    payload[0] = (unsigned char)s->iter;
+    payload[s->size - 1] = (unsigned char)(s->iter + 1);
+    CmiSetHandler(s->msg, CpvAccess(dataIdx));
+    CmiSyncSend(partner(), (int)(sizeof(DataMsg) + s->size), s->msg);
+    return;
+  }
   unsigned char *src = s->fixed;
   if (!s->pending.empty() && timed) s->overlaps++;
   if (g_mode == kFresh) {
@@ -202,6 +233,15 @@ static void onArrive(void *, CmiCounter) {
   putOnce(s);
 }
 
+// msg mode: the data arrived in a message; it goes where a put would have
+// put it, and the round trip goes on as for a put.
+static void dataHandler(void *vmsg) {
+  PeState *s = CpvAccess(st);
+  memcpy(s->mem, (DataMsg *)vmsg + 1, s->size);
+  CmiFree(vmsg);
+  onArrive(nullptr, nullptr);
+}
+
 struct StartMsg {
   char core[CmiMsgHeaderSizeBytes];
   size_t size;
@@ -257,11 +297,18 @@ CmiStartFn mymain(int argc, char **argv) {
   CpvAccess(targetIdx) = CmiRegisterHandler(targetHandler);
   CpvInitialize(int, startIdx);
   CpvAccess(startIdx) = CmiRegisterHandler(startHandler);
+  CpvInitialize(int, dataIdx);
+  CpvAccess(dataIdx) = CmiRegisterHandler(dataHandler);
   CpvInitialize(PeState *, st);
   PeState *s = CpvAccess(st) = new PeState();
   if (CmiNumPes() < 2) CmiAbort("region_put_bench: needs two PEs\n");
   if (CmiMyPe() != 0 && CmiMyPe() != second()) return 0;
-  for (size_t n = 16384; n <= g_max; n *= 4) s->sizes.push_back(n);
+  for (size_t n = g_min; n <= g_max; n *= g_factor) s->sizes.push_back(n);
+  if (s->sizes.empty() || s->sizes.back() != g_max) s->sizes.push_back(g_max);
+  if (g_mode == kMsg) {
+    s->msg = (DataMsg *)CmiAlloc((int)(sizeof(DataMsg) + g_max));
+    memset(s->msg + 1, 1, g_max);
+  }
   s->mem = (unsigned char *)CmiRegionAlloc(g_max, CMI_MEM_HOST, 0, 0, &s->region);
   s->fixed = (unsigned char *)malloc(g_max);
   memset(s->fixed, 1, g_max);
@@ -287,8 +334,17 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[i], "rotate") == 0) g_mode = kRotate;
     else if (strcmp(argv[i], "mmap") == 0) g_mode = kMmap;
     else if (strncmp(argv[i], "count=", 6) == 0) g_count = atoi(argv[i] + 6);
+    else if (strcmp(argv[i], "msg") == 0) g_mode = kMsg;
     else if (strncmp(argv[i], "iters=", 6) == 0) g_iters = atoi(argv[i] + 6);
+    else if (strncmp(argv[i], "min=", 4) == 0) g_min = (size_t)atoll(argv[i] + 4);
     else if (strncmp(argv[i], "max=", 4) == 0) g_max = (size_t)atoll(argv[i] + 4);
+    else if (strncmp(argv[i], "factor=", 7) == 0)
+      g_factor = (size_t)atoll(argv[i] + 7);
+  }
+  if (g_min < 2 || g_min > g_max || g_factor < 2) {
+    fprintf(stderr, "region_put_bench: sizes need 2 <= min <= max and "
+                    "factor >= 2\n");
+    return 1;
   }
 #ifdef _WIN32
   if (g_mode == kMmap) {
@@ -297,7 +353,7 @@ int main(int argc, char **argv) {
   }
 #endif
   if (g_count < 1) g_count = 1;
-  static const char *names[] = {"fixed", "fresh", "rotate", "mmap"};
+  static const char *names[] = {"fixed", "fresh", "rotate", "mmap", "msg"};
   if (g_mode == kRotate) {
     g_warmup = std::max(kWarmup, g_count);
     snprintf(g_name, sizeof g_name, "rotate%d", g_count);
