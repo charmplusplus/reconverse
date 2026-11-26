@@ -211,7 +211,8 @@ typedef struct CmiTarget {
   uint32_t regionSlot, regionGen;
   uint32_t counterIndex, counterGen;
   uint16_t sigKind, sigValue; /* how a put with signal names the counter */
-  uint32_t reserved0;
+  uint32_t ownerPid; /* the owner process's id, which names its shared
+                        memory on its host */
   uint64_t pieceAddr;  /* the owner's address of the piece's first byte */
   uint64_t pieceDisp;  /* the same, as an offset from the region's base */
   uint64_t pieceBytes; /* the piece's capacity */

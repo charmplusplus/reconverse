@@ -167,9 +167,14 @@ CounterLine *allocLine(PeState *ps, uint32_t index) {
       g_slices[ps->rank].chunks[index / g_linesPerChunk];
   CounterLine *chunk = slot.load(std::memory_order_relaxed);
   if (chunk == nullptr) {
-    size_t page = std::max<size_t>(CmiGetPageSize(), CMI_CACHE_LINE_SIZE);
-    chunk = static_cast<CounterLine *>(alignedAlloc(
-        page, g_linesPerChunk * sizeof(CounterLine), "CmiCounterCreate"));
+    // a page of the shared counter area where the process has one (design
+    // 5.1), at a place fixed by (rank, index), so that host peers find it
+    chunk = areaLines(ps->rank, index / g_linesPerChunk);
+    if (chunk == nullptr) {
+      size_t page = std::max<size_t>(CmiGetPageSize(), CMI_CACHE_LINE_SIZE);
+      chunk = static_cast<CounterLine *>(alignedAlloc(
+          page, g_linesPerChunk * sizeof(CounterLine), "CmiCounterCreate"));
+    }
     uint32_t first = index / g_linesPerChunk * g_linesPerChunk;
     for (uint32_t i = 0; i < g_linesPerChunk; i++) {
       new (&chunk[i]) CounterLine();
@@ -187,7 +192,10 @@ RegionSlot *allocSlot(PeState *ps, uint32_t slot) {
       g_slices[ps->rank].slotChunks[slot / g_slotsPerChunk];
   RegionSlot *chunk = entry.load(std::memory_order_relaxed);
   if (chunk == nullptr) {
-    chunk = new RegionSlot[g_slotsPerChunk];
+    // in the shared counter area too, for host peers: their puts without a
+    // counter count there, and they check the generation
+    chunk = areaSlots(ps->rank, slot / g_slotsPerChunk);
+    if (chunk == nullptr) chunk = new RegionSlot[g_slotsPerChunk];
     for (uint32_t i = 0; i < g_slotsPerChunk; i++) {
       chunk[i].landed.store(0, std::memory_order_relaxed);
       chunk[i].generation.store(0, std::memory_order_relaxed);
@@ -903,6 +911,7 @@ void CmiRegionNodeInit(char **argv) {
                                     "+region_test_registration_delay, notices "
                                     "do not wait behind registrations");
 #endif
+  shmNodeInit(argv, g_counterLimit, g_verbose);
 }
 
 void CmiRegionPeInit(void) {
@@ -961,6 +970,8 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
     CmiAbort("CmiCounterCreate: unknown action kind %d\n", (int)action.kind);
   }
   PeState *ps = peState();
+  // host peers decrement this process's counters through the area (5.1)
+  ensureCounterArea();
   uint32_t index;
   if (!ps->freeCounters.empty()) {
     index = ps->freeCounters.front();
@@ -1010,7 +1021,8 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
   L->armedRounds.store(1, std::memory_order_relaxed);
   L->fireMsg.store(fire, std::memory_order_relaxed);
   L->flags.store(kLineLive |
-                     ((flags & CMI_COUNTER_CHECK_ROUNDS) ? kLineCheckRounds : 0),
+                     ((flags & CMI_COUNTER_CHECK_ROUNDS) ? kLineCheckRounds : 0) |
+                     (fire != nullptr ? kLineHasAction : 0),
                  std::memory_order_release);
   if (ps->counters.size() <= index) ps->counters.resize(index + 1, nullptr);
   ps->counters[index] = c;
@@ -1080,6 +1092,9 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
     CmiAbort("CmiRegionCreate: a region needs memory (base %p, %zu bytes)\n",
              base, bytes);
   PeState *ps = peState();
+  // the region slots, with the landed counts of puts without a counter, are
+  // in the area (5.1)
+  ensureCounterArea();
   uint32_t slot;
   if (!ps->freeRegions.empty()) {
     slot = ps->freeRegions.front();
@@ -1196,6 +1211,7 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
   t.magic = CMI_TARGET_MAGIC;
   t.ownerNode = CmiMyNode();
   t.ownerPe = CmiMyPe();
+  t.ownerPid = processId();
   if (r != nullptr) {
     size_t offset = 0, bytes = r->bytes;
     if (piece != CMI_PIECE_ALL) {
@@ -1227,6 +1243,11 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
     t.sigKind = kSignalCounter;
     t.sigValue = (uint16_t)c->index;
   }
+  // a line or region slot made before the area existed stays private: host
+  // peers then use the network
+  if ((r == nullptr || inCounterArea(regionSlotOf(peState()->rank, r->slot))) &&
+      (c == nullptr || inCounterArea(c->line)))
+    t.flags |= kTargetCountShared;
   if (r != nullptr && c != nullptr &&
       std::find(r->pairedCounters.begin(), r->pairedCounters.end(), c) ==
           r->pairedCounters.end()) {

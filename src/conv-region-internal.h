@@ -37,6 +37,10 @@ enum TargetFlags : uint16_t {
   kTargetHasCounter = 2,
   kTargetQdCounted = 4, // the counter has an action, so QD counts its rounds
   kTargetHasRkey = 8,   // the region is registered with the network
+  // the counter's line and the region's slot (its landed count and
+  // generation), whichever the target has, are in the owner process's
+  // shared counter area, which its host peers map (design 5.1)
+  kTargetCountShared = 16,
 };
 
 // CmiTarget::sigKind: what a put with signal's 16-bit signal names.
@@ -48,11 +52,14 @@ enum SignalKind : uint16_t {
 enum LineFlags : uint32_t {
   kLineLive = 1,        // a counter owns the line
   kLineCheckRounds = 2, // CMI_COUNTER_CHECK_ROUNDS
+  kLineHasAction = 4,   // the counter has an action (a host peer cannot read
+                        // fireMsg, a pointer of the owner's process)
 };
 
 // One counter. Everything a contributing thread reads or writes is on this
-// line and nothing else is: in phase 3 the line moves into memory that other
-// processes map (design 5.1, 5.2).
+// line and nothing else is, so that the line can sit in the shared counter
+// area, where host peers in other processes write it through their own
+// mappings (design 5.1, 5.2).
 struct alignas(CMI_CACHE_LINE_SIZE) CounterLine {
   std::atomic<int32_t> word;         // contributions still expected this round
   std::atomic<uint32_t> generation;  // incremented when a destroy completes
@@ -60,26 +67,37 @@ struct alignas(CMI_CACHE_LINE_SIZE) CounterLine {
   std::atomic<uint32_t> flags;       // LineFlags
   int32_t ownerRank; // set when the chunk is allocated, never changed
   uint32_t index;    // likewise
-  std::atomic<void *> fireMsg; // the counter's message; null for no action
+  // the counter's message, in the owner's process; null for no action. Only
+  // the owner's process reads it.
+  std::atomic<void *> fireMsg;
+  // the next line on the owner PE's fired list, as index + 1; 0 ends it
+  std::atomic<uint32_t> firedNext;
 };
+// address-free, so that two mappings of one page work (design 5.2)
 static_assert(std::atomic<int32_t>::is_always_lock_free,
               "the counter word must be lock-free");
+static_assert(std::atomic<uint32_t>::is_always_lock_free &&
+                  std::atomic<uint64_t>::is_always_lock_free,
+              "the shared area's atomics must be lock-free");
 static_assert(sizeof(CounterLine) == CMI_CACHE_LINE_SIZE,
               "one counter per cache line");
 
 // What threads other than the owner read of a region slot: the puts without
 // a counter that have landed in it, and its generation (the live region's,
 // or the next region's once the destroy has completed), which an in-process
-// put or get checks against its target's.
+// put or get checks against its target's. Where the process has the shared
+// counter area, the slots are there too, for host peers (design 5.1).
 struct RegionSlot {
   std::atomic<uint64_t> landed;
   std::atomic<uint32_t> generation;
   uint32_t pad;
 };
+static_assert(sizeof(RegionSlot) == 16, "a region slot is 16 bytes");
 
 // A PE's counters, in chunks of a page of lines, allocated by the owner PE
-// on first use and never freed. A lookup goes through the chunk table, so
-// that phase 3 can place the chunks in a shared area.
+// on first use and never freed. A lookup goes through the chunk table; where
+// the process has the shared counter area, the chunks are pages of the area
+// at fixed places (conv-region-shm.cpp).
 struct CounterSlice {
   std::atomic<CounterLine *> *chunks; // kMaxCountersPerPe / linesPerChunk
   // the region slots, in chunks of the same kind
@@ -210,6 +228,21 @@ void sendDetachReply(int toNode, uint64_t token);
 // Init, called from conv-region-attach.cpp's module init.
 void attachNodeInit();
 void attachPeInit();
+
+// conv-region-shm.cpp: memory shared with the processes on this host
+// (design 5.1, 6).
+void shmNodeInit(char **argv, uint32_t linesPerRank, bool verbose);
+uint32_t processId(); // names this process's shared objects
+// whether this process shares memory with other processes on its host (+ipc)
+bool hostPeers();
+// This process's shared counter area, made on first use where it has host
+// peers; false where it has none or the area could not be made.
+bool ensureCounterArea();
+// The area's page for one chunk of a rank's lines, or of its region slots;
+// null without the area.
+CounterLine *areaLines(int rank, uint32_t chunk);
+RegionSlot *areaSlots(int rank, uint32_t chunk);
+bool inCounterArea(const void *p);
 
 // A transfer to another process through a registration has completed
 // locally (origin side), or, for one a message carries, has been sent; the

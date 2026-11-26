@@ -1,0 +1,235 @@
+// Regions and counters between processes on one host: the shared counter
+// area of a process with host peers (design 5.1), and its host peers'
+// mappings of it. See doc/internals/persistent-family.md, "The shared
+// counter area".
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "conv-region-internal.h"
+
+using namespace cmi_region;
+
+namespace {
+
+// The area's header. The owner fills it before any target names the area,
+// and stores magic last.
+constexpr uint64_t kAreaMagic = 0x31415243494d43ull; // "CMICRA1"
+struct AreaHeader {
+  std::atomic<uint64_t> magic;
+  uint32_t nRanks, lineBytes;
+  uint32_t linesPerRank, slotsPerRank;
+  uint32_t slotBytes, pad;
+  uint64_t firedOffset;  // per rank, one cache line: the fired list's head
+  uint64_t linesOffset;  // per rank, sliceBytes of lines
+  uint64_t sliceBytes;
+  uint64_t slotsOffset;  // per rank, slotsBytes of region slots
+  uint64_t slotsBytes;
+  uint64_t totalBytes;
+};
+
+size_t pageBytes() {
+  return std::max<size_t>(CmiGetPageSize(), CMI_CACHE_LINE_SIZE);
+}
+
+size_t roundUp(size_t n, size_t to) { return (n + to - 1) / to * to; }
+
+// The area's layout for this process: the same arithmetic in the owner and in
+// every peer, since the header records it.
+void layout(AreaHeader &h, uint32_t nRanks, uint32_t linesPerRank) {
+  size_t page = pageBytes();
+  h.nRanks = nRanks;
+  h.lineBytes = (uint32_t)sizeof(CounterLine);
+  h.linesPerRank = linesPerRank;
+  h.slotsPerRank = kMaxRegionsPerPe;
+  h.slotBytes = (uint32_t)sizeof(RegionSlot);
+  h.pad = 0;
+  h.firedOffset = roundUp(sizeof(AreaHeader), CMI_CACHE_LINE_SIZE);
+  h.linesOffset =
+      roundUp(h.firedOffset + (size_t)nRanks * CMI_CACHE_LINE_SIZE, page);
+  h.sliceBytes = roundUp((size_t)linesPerRank * sizeof(CounterLine), page);
+  h.slotsOffset = h.linesOffset + (size_t)nRanks * h.sliceBytes;
+  h.slotsBytes = roundUp((size_t)kMaxRegionsPerPe * sizeof(RegionSlot), page);
+  h.totalBytes = h.slotsOffset + (size_t)nRanks * h.slotsBytes;
+}
+
+bool g_verbose = false;
+CmiNodeLock g_lock;
+uint32_t g_pid = 0;
+uint32_t g_linesPerRank = kMaxCountersPerPe;
+
+// This process's area, once made; null before, and for good if it could not
+// be made.
+std::atomic<char *> g_area{nullptr};
+size_t g_areaBytes = 0;
+bool g_areaTried = false;
+char g_areaName[32];
+
+bool g_atExit = false;
+
+void areaName(char *out, size_t n, uint32_t pid, char kind) {
+  snprintf(out, n, "/cmi%u%c", pid, kind);
+}
+
+void notice(const char *fmt, ...) {
+  if (!g_verbose) return;
+  char s[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(s, sizeof(s), fmt, ap);
+  va_end(ap);
+  CmiPrintf("Reconverse> regions: %s\n", s);
+}
+
+void atExit();
+
+void registerAtExit() {
+  if (g_atExit) return;
+  g_atExit = true;
+  atexit(atExit);
+}
+
+#ifndef _WIN32
+// Creates and maps this process's object of the given name and size; null,
+// with errno, if it cannot. A name left by an earlier process with this pid
+// (an aborted run) is removed first: no live process can own it.
+char *createObject(const char *name, size_t bytes) {
+  int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (fd < 0 && errno == EEXIST) {
+    shm_unlink(name);
+    fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+  }
+  if (fd < 0) return nullptr;
+  // pages are allocated when first written, so the size is address space
+  if (ftruncate(fd, (off_t)bytes) != 0) {
+    int e = errno;
+    close(fd);
+    shm_unlink(name);
+    errno = e;
+    return nullptr;
+  }
+  void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  int e = errno;
+  close(fd);
+  if (p == MAP_FAILED) {
+    shm_unlink(name);
+    errno = e;
+    return nullptr;
+  }
+  return static_cast<char *>(p);
+}
+#endif
+
+// At exit: the owner removes its names, the way the IPC pool does
+// (cmishm.cpp), and every mapping goes. An aborted run leaves its names
+// behind, as it leaves the pool's segments.
+void atExit() {
+#ifndef _WIN32
+  if (char *a = g_area.load(std::memory_order_acquire)) {
+    munmap(a, g_areaBytes);
+    shm_unlink(g_areaName);
+  }
+#endif
+}
+
+} // namespace
+
+namespace cmi_region {
+
+void shmNodeInit(char **argv, uint32_t linesPerRank, bool verbose) {
+  (void)argv;
+  g_lock = CmiCreateLock();
+  g_verbose = verbose;
+  g_linesPerRank = linesPerRank;
+#ifndef _WIN32
+  g_pid = (uint32_t)getpid();
+#endif
+}
+
+uint32_t processId() { return g_pid; }
+
+bool hostPeers() { return CmiIpcEnabled() && CmiIpcNumPeers() > 1; }
+
+bool ensureCounterArea() {
+  if (g_area.load(std::memory_order_acquire) != nullptr) return true;
+#ifdef _WIN32
+  return false;
+#else
+  if (!hostPeers()) return false;
+  CmiLock(g_lock);
+  if (!g_areaTried) {
+    g_areaTried = true;
+    AreaHeader h;
+    layout(h, (uint32_t)CmiMyNodeSize(), g_linesPerRank);
+    areaName(g_areaName, sizeof(g_areaName), g_pid, 'c');
+    char *a = createObject(g_areaName, h.totalBytes);
+    if (a == nullptr) {
+      notice("the shared counter area %s (%zu bytes of address space) could "
+             "not be made (%s); host peers reach this process's counters "
+             "through the network", g_areaName, (size_t)h.totalBytes,
+             strerror(errno));
+    } else {
+      auto *hdr = new (a) AreaHeader();
+      hdr->nRanks = h.nRanks;
+      hdr->lineBytes = h.lineBytes;
+      hdr->linesPerRank = h.linesPerRank;
+      hdr->slotsPerRank = h.slotsPerRank;
+      hdr->slotBytes = h.slotBytes;
+      hdr->firedOffset = h.firedOffset;
+      hdr->linesOffset = h.linesOffset;
+      hdr->sliceBytes = h.sliceBytes;
+      hdr->slotsOffset = h.slotsOffset;
+      hdr->slotsBytes = h.slotsBytes;
+      hdr->totalBytes = h.totalBytes;
+      // the fired lists' heads are 0, empty, as the pages start
+      hdr->magic.store(kAreaMagic, std::memory_order_release);
+      g_areaBytes = h.totalBytes;
+      registerAtExit();
+      g_area.store(a, std::memory_order_release);
+    }
+  }
+  CmiUnlock(g_lock);
+  return g_area.load(std::memory_order_acquire) != nullptr;
+#endif
+}
+
+CounterLine *areaLines(int rank, uint32_t chunk) {
+  char *a = g_area.load(std::memory_order_acquire);
+  if (a == nullptr) return nullptr;
+  auto *h = reinterpret_cast<AreaHeader *>(a);
+  size_t off = (size_t)chunk * pageBytes();
+  if (rank < 0 || (uint32_t)rank >= h->nRanks || off >= h->sliceBytes)
+    return nullptr;
+  return reinterpret_cast<CounterLine *>(a + h->linesOffset +
+                                         (size_t)rank * h->sliceBytes + off);
+}
+
+RegionSlot *areaSlots(int rank, uint32_t chunk) {
+  char *a = g_area.load(std::memory_order_acquire);
+  if (a == nullptr) return nullptr;
+  auto *h = reinterpret_cast<AreaHeader *>(a);
+  size_t off = (size_t)chunk * pageBytes();
+  if (rank < 0 || (uint32_t)rank >= h->nRanks || off >= h->slotsBytes)
+    return nullptr;
+  return reinterpret_cast<RegionSlot *>(a + h->slotsOffset +
+                                        (size_t)rank * h->slotsBytes + off);
+}
+
+bool inCounterArea(const void *p) {
+  const char *a = g_area.load(std::memory_order_acquire);
+  return a != nullptr && (const char *)p >= a && (const char *)p < a + g_areaBytes;
+}
+
+} // namespace cmi_region
