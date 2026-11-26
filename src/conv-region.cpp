@@ -51,6 +51,8 @@ enum Path {
   kPathPutMessage,   // one message with the data and the signal
   kPathSignalMessage,
   kPathSignalShared, // a host peer's decrement through the shared area
+  kPathPutArena,     // a host peer's copy into the region arena
+  kPathGetArena,
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
@@ -425,7 +427,10 @@ void completeRegion(CmiRegionRec *r) {
   ps->regions[r->slot] = nullptr;
   ps->freeRegions.push_back(r->slot);
   if (r->mr != comm_backend::MR_NULL) comm_backend::deregisterMemory(r->mr);
-  if (r->runtimeAllocated) alignedFree(r->base);
+  if (r->runtimeAllocated) {
+    if (r->inArena) arenaFree(r->base, r->bytes);
+    else alignedFree(r->base);
+  }
   postDone(r->done, r->doneArg);
   // a counter's destroy waits for the regions it was paired with
   std::vector<CmiCounterRec *> paired;
@@ -1160,6 +1165,7 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   r->bytes = bytes;
   r->kind = kind;
   r->runtimeAllocated = false;
+  r->inArena = false;
   r->ownerPe = CmiMyPe();
   r->slot = slot;
   r->generation = ps->regionGen[slot];
@@ -1188,9 +1194,16 @@ void *CmiRegionAlloc(size_t bytes, CmiMemKind kind, int devId, int flags,
     CmiAbort("CmiRegionAlloc: out is NULL, so the region would have no "
              "handle to destroy it with\n");
   if (bytes == 0) CmiAbort("CmiRegionAlloc: a region of 0 bytes\n");
-  void *base = alignedAlloc(CMI_CACHE_LINE_SIZE, bytes, "CmiRegionAlloc");
+  // where the process has host peers, from the region arena, which they
+  // map: they copy into it directly (design 6). Ordinary memory otherwise,
+  // or when the arena is full.
+  void *base = arenaAlloc(bytes);
+  bool inArena = base != nullptr;
+  if (base == nullptr)
+    base = alignedAlloc(CMI_CACHE_LINE_SIZE, bytes, "CmiRegionAlloc");
   CmiRegion r = CmiRegionCreate(base, bytes, kind, devId, flags);
   r->runtimeAllocated = true;
+  r->inArena = inArena;
   *out = r;
   return base;
 }
@@ -1275,6 +1288,7 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
       t.flags |= kTargetHasRkey;
       memcpy(t.rkey, r->rkey, sizeof(t.rkey));
     }
+    if (r->inArena) t.flags |= kTargetInArena;
     t.sigKind = kSignalRegion;
     t.sigValue = (uint16_t)r->slot;
   }
@@ -1387,17 +1401,24 @@ CounterLine *liveLine(CmiAttachmentRec *a, uint64_t k, const char *call) {
   return checkLine(lineOf(CmiRankOf(t.ownerPe), t.counterIndex), t, k, call);
 }
 
-// The target's region, in this process, checked against the target's
-// generation in every build: one load of the slot's generation, which the
-// destroy changes before it deregisters or frees the memory. A destroy that
-// completes between this check and the copy is the application's error.
-void liveRegionHere(const CmiTarget &t, const char *call) {
-  RegionSlot *rs = regionSlotOf(CmiRankOf(t.ownerPe), t.regionSlot);
+// The target's region checked against the target's generation in every
+// build: one load of the slot's generation, which the destroy changes before
+// it deregisters or frees the memory. A destroy that completes between this
+// check and the copy is the application's error. rs is the slot in this
+// process (liveRegionHere), or a host peer's mapping of it in the owner's
+// area.
+void checkRegionSlot(const RegionSlot *rs, const CmiTarget &t,
+                     const char *call) {
   if (rs == nullptr ||
       rs->generation.load(std::memory_order_acquire) != t.regionGen)
     CmiAbort("%s: region slot %u (generation %u) of PE %d was destroyed; "
              "this target is stale. %s\n", call, t.regionSlot, t.regionGen,
              t.ownerPe, kReadinessAdvice);
+}
+
+// The target's region, in this process.
+void liveRegionHere(const CmiTarget &t, const char *call) {
+  checkRegionSlot(regionSlotOf(CmiRankOf(t.ownerPe), t.regionSlot), t, call);
 }
 
 // QD (design 4.8), created when issued: a contribution to a counter with an
@@ -1438,6 +1459,14 @@ void showPath(Path path, size_t bytes, const CmiTarget &t) {
   case kPathSignalShared:
     CmiPrintf("Reconverse> regions: a CmiSignal to process %d decrements the "
               "counter through shared memory\n", t.ownerNode);
+    break;
+  case kPathPutArena:
+    CmiPrintf("Reconverse> regions: a %zu-byte CmiPut to process %d travels "
+              "through shared memory (region arena)\n", bytes, t.ownerNode);
+    break;
+  case kPathGetArena:
+    CmiPrintf("Reconverse> regions: a %zu-byte CmiGet from process %d reads "
+              "through shared memory (region arena)\n", bytes, t.ownerNode);
     break;
   default:
     break;
@@ -1480,6 +1509,45 @@ void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
   operationDone(rec);
 }
 
+// A host peer's put (design 5.2 (b), 6): one copy into the piece through
+// this process's mapping, then the decrement of the counter's line in the
+// owner's area, or, with no counter, the region slot's landed count there.
+// It is complete when it returns, as within a process, so QD counts it as
+// within a process, and the source may be reused at once. Before the copy,
+// the region's generation in the owner's area is checked, as within the
+// owner's process (liveRegionHere). For the owner's detach request it is a
+// transfer to another process, in flight from beginRemote to operationDone:
+// the request either waits for it or makes it abort.
+void putSameHost(CmiAttachmentRec *a, size_t offset, const void *src,
+                 size_t bytes, CmiCounter local) {
+  const CmiTarget &t = a->target;
+  bool hasCounter = (t.flags & kTargetHasCounter) != 0;
+  CmiAttachRec *rec = beginRemote(a, "CmiPut");
+  showPath(kPathPutArena, bytes, t);
+  uint64_t k = counted(a);
+  checkRegionSlot(a->peerSlot, t, "CmiPut");
+  CounterLine *L = hasCounter ? checkLine(a->peerLine, t, k, "CmiPut") : nullptr;
+  qdIssued(t, hasCounter, local, true);
+  memcpy(a->peerPiece + offset, src, bytes);
+  if (L != nullptr) contributePeer(L, a->peerFired, t, "CmiPut");
+  else a->peerSlot->landed.fetch_add(1, std::memory_order_release);
+  operationDone(rec);
+  if (local != nullptr) contributeLocal(local, "CmiPut");
+}
+
+// Whether a host peer reaches the target's piece through shared memory: the
+// piece and the region's slot mapped.
+bool sameHostData(const CmiAttachmentRec *a) {
+  return a->peerData != kDataNetwork && a->peerSlot != nullptr;
+}
+
+// Whether a host peer's put goes through shared memory: the piece, the
+// region's slot and the counter, if the target has one, all mapped.
+bool sameHostPut(const CmiAttachmentRec *a) {
+  return sameHostData(a) &&
+         (!(a->target.flags & kTargetHasCounter) || a->peerLine != nullptr);
+}
+
 } // namespace
 
 CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
@@ -1493,6 +1561,10 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
   bool hasCounter = (tg.flags & kTargetHasCounter) != 0;
+  if (!isLocal(tg) && sameHostPut(a)) {
+    putSameHost(a, offset, src, bytes, local);
+    return CMI_REGION_OK;
+  }
   if (!isLocal(tg)) {
     CmiAttachRec *rec = beginRemote(a, "CmiPut");
     counted(a);
@@ -1524,6 +1596,19 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
     checkLocalState(a, "CmiGet");
     liveRegionHere(tg, "CmiGet");
     memcpy(dst, (const char *)(uintptr_t)tg.pieceAddr + offset, bytes);
+    qdIssued(tg, false, local);
+    if (local != nullptr) contributeLocal(local, "CmiGet");
+    return CMI_REGION_OK;
+  }
+  if (sameHostData(a)) {
+    // a host peer: one copy from the piece through its mapping, complete
+    // when it returns; checked and in flight as a put through shared memory
+    // is (putSameHost)
+    CmiAttachRec *rec = beginRemote(a, "CmiGet");
+    showPath(kPathGetArena, bytes, tg);
+    checkRegionSlot(a->peerSlot, tg, "CmiGet");
+    memcpy(dst, a->peerPiece + offset, bytes);
+    operationDone(rec);
     qdIssued(tg, false, local);
     if (local != nullptr) contributeLocal(local, "CmiGet");
     return CMI_REGION_OK;

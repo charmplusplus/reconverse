@@ -41,6 +41,7 @@ enum TargetFlags : uint16_t {
   // generation), whichever the target has, are in the owner process's
   // shared counter area, which its host peers map (design 5.1)
   kTargetCountShared = 16,
+  kTargetInArena = 32, // the region is in the owner process's region arena
 };
 
 // CmiTarget::sigKind: what a put with signal's 16-bit signal names.
@@ -113,6 +114,9 @@ struct FireMsg {
 };
 
 enum class ObjState : int { Live, Destroying };
+
+// How a host peer reaches a target's piece (CmiAttachmentRec::peerData).
+enum PeerData : uint8_t { kDataNetwork = 0, kDataArena = 1 };
 
 // Attach-protocol message: registrations or detach notices for objects of
 // one owner process, from one origin process (design 10.1). A notice says
@@ -232,6 +236,7 @@ void attachPeInit();
 // conv-region-shm.cpp: memory shared with the processes on this host
 // (design 5.1, 6).
 void shmNodeInit(char **argv, uint32_t linesPerRank, bool verbose);
+size_t arenaLimit(); // +region_arena_bytes
 uint32_t processId(); // names this process's shared objects
 // whether this process shares memory with other processes on its host (+ipc)
 bool hostPeers();
@@ -243,11 +248,16 @@ bool ensureCounterArea();
 CounterLine *areaLines(int rank, uint32_t chunk);
 RegionSlot *areaSlots(int rank, uint32_t chunk);
 bool inCounterArea(const void *p);
+// This process's region arena (CmiRegionAlloc where it has host peers):
+// page-aligned memory for bytes, or null if there is no arena or it does not
+// fit; arenaFree returns it.
+void *arenaAlloc(size_t bytes);
+void arenaFree(void *p, size_t bytes);
 // The head of a rank's fired list in this process's area (design 5.3): the
 // index + 1 of the line a host peer pushed last, 0 when empty.
 std::atomic<uint32_t> *firedHeadOf(int rank);
 // At attach, in a host peer of the target's owner: where this process
-// reaches the target's counter (and, from the arena or xpmem, its piece)
+// reaches the target's counter (and, from the region arena, its piece)
 // through its mappings; each stays null where the network is used.
 void attachSameHost(CmiAttachmentRec *a);
 
@@ -273,6 +283,7 @@ struct CmiRegionRec {
   size_t bytes;
   CmiMemKind kind;
   bool runtimeAllocated;
+  bool inArena; // from the region arena (CmiRegionAlloc with host peers)
   int32_t ownerPe;
   uint32_t slot, generation;
   std::vector<Piece> pieces;
@@ -363,6 +374,10 @@ struct alignas(CMI_CACHE_LINE_SIZE) CmiAttachmentRec {
   CounterLine *peerLine;
   std::atomic<uint32_t> *peerFired;
   cmi_region::RegionSlot *peerSlot;
+  // the piece's first byte through this process's mapping of the owner's
+  // region arena (peerData kDataArena); null where the network carries data
+  char *peerPiece;
+  uint8_t peerData; // cmi_region::PeerData
 };
 
 #endif // CONV_REGION_INTERNAL_H
