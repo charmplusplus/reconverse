@@ -379,8 +379,18 @@ void completeCounter(CmiCounterRec *c) {
     int64_t unconsumed = landed - (int64_t)c->sumStarted;
     if (unconsumed > 0) qdCount(0, (int)unconsumed);
   }
-  // fired and queued (or about to be): the index waits for the message's
-  // handler, so that no later counter there queues it a second time
+  // Fired and queued (or about to be): the index waits for the message's
+  // handler, so that no later counter there queues it a second time.
+  // This covers a host peer's firing from its decrement on: before its push
+  // onto the fired list (contributePeer), while the index is on the list,
+  // and once this PE has taken it and queued the message
+  // (CmiRegionTakeFired). After that decrement the word stays at or below 0,
+  // and roundsStarted stays below roundsArmed, until the message's handler
+  // starts: a re-arm is legal only from then on, and the handler runs only
+  // once this PE has taken the index from the list. So queued holds
+  // throughout, the handler, finding the counter gone, gives the index back,
+  // and a new counter takes it only after the push has been taken and
+  // handled; no reused index is ever on a fired list.
   bool queued = hasAction && word <= 0 && c->roundsStarted < c->roundsArmed;
   L->flags.store(0, std::memory_order_release);
   L->fireMsg.store(nullptr, std::memory_order_relaxed);
