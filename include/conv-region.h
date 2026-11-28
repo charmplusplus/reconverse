@@ -328,16 +328,17 @@ CmiAttachment CmiAttachTarget(const CmiTarget *t);
    already") until 4096 later detaches in the process have passed, after
    which the handle may be reused for another attachment.
    done, if not NULL, says when the owner has taken the detach into account:
+   * done waits for the whole process, not only for a. The process sends
+     one notice per region (or counter), when its last attachment to it is
+     detached, by whichever PE, and once its transfers in flight through it
+     have completed locally. While another PE of this process still holds
+     an attachment to the same region, done waits for that PE's detach too.
    * done(arg) runs once, on the calling PE, from its scheduler (never
      inside this call), after the owner PE of every region and counter
      behind the attachments has applied the detach notice that covers them.
      From then on, a destroy of those objects waits for every contribution
      this process reported, so a message the callback sends to the owner is
      a safe point for the owner to destroy (CmiRegionDestroy).
-   * The process sends one notice per region (or counter), when its last
-     attachment to it is detached, and only once its transfers in flight
-     through it have completed locally. So done can also wait for detaches
-     by other PEs of this process that share the registration.
    * An attachment whose registration the owner had already ended when
      this call ran is not waited for: the owner's detach request (sent by
      a destroy with CMI_DESTROY_DETACH_ALL, or in answer to an attach to an
