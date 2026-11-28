@@ -28,7 +28,13 @@ namespace {
 // The callbacks one notice answers: built with the notice entry, whose
 // replyToken is its address, and freed by the reply's handler. It does not
 // live in the registration, which may be freed once the notice is sent.
+// magic is kReplyTokenMagic from takeWaits until the reply's handler frees
+// the token, so that a reply that comes twice, or to the wrong process,
+// aborts instead of using freed or foreign memory. It is volatile so that
+// the compiler keeps the store that clears it just before the delete.
+constexpr uint32_t kReplyTokenMagic = 0x4b4f5452u; // "RTOK"
 struct ReplyToken {
+  volatile uint32_t magic;
   std::vector<DetachWait *> waits;
 };
 
@@ -252,6 +258,7 @@ void attachHandler(void *vmsg) {
 uint64_t takeWaits(CmiAttachRec *rec) {
   if (rec->waits.empty()) return 0;
   auto *t = new ReplyToken();
+  t->magic = kReplyTokenMagic;
   t->waits.swap(rec->waits);
   return (uint64_t)(uintptr_t)t;
 }
@@ -263,8 +270,14 @@ CpvStaticDeclare(int, regionDetachReplyHandlerIdx);
 // for has been answered.
 void detachReplyHandler(void *vmsg) {
   auto *m = static_cast<DetachReplyMsg *>(vmsg);
-  auto *t = reinterpret_cast<ReplyToken *>((uintptr_t)m->token);
+  uint64_t token = m->token;
   CmiFree(m);
+  auto *t = reinterpret_cast<ReplyToken *>((uintptr_t)token);
+  if (t == nullptr || t->magic != kReplyTokenMagic)
+    CmiAbort("CmiDetachTarget: a detach reply with an unknown token 0x%llx "
+             "reached process %d (a notice answered twice, or a reply sent "
+             "to the wrong process)\n", (unsigned long long)token,
+             CmiMyNode());
   std::vector<DetachWait *> ready;
   CmiLock(g_lock);
   for (DetachWait *w : t->waits)
@@ -274,6 +287,7 @@ void detachReplyHandler(void *vmsg) {
     postDoneOn(w->rank, w->fn, w->arg);
     delete w;
   }
+  t->magic = 0;
   delete t;
 }
 
