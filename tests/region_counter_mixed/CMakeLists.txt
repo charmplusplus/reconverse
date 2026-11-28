@@ -88,6 +88,13 @@ set_tests_properties(region_counter_mixed_get_nordma PROPERTIES TIMEOUT 120
   PASS_REGULAR_EXPRESSION "get PASS")
 set_tests_properties(region_counter_mixed_nocounter_nordma PROPERTIES
   TIMEOUT 120 PASS_REGULAR_EXPRESSION "nocounter PASS")
+# The teardown with detach callbacks when every put is a message: the
+# notices and the owner's replies behind them.
+add_test(NAME region_counter_mixed_detach_done_nordma
+  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+          detach_done +pe 4 +nordma)
+set_tests_properties(region_counter_mixed_detach_done_nordma PROPERTIES
+  TIMEOUT 120 PASS_REGULAR_EXPRESSION "detach_done PASS")
 # The other processes through the shared-memory pool: messages there, puts
 # still over the network. The origins report how many messages they sent
 # through the pool, which must not be none.
@@ -171,8 +178,9 @@ if(RECONVERSE_ENABLE_COMM_LCW)
   # The LCW backend (+lcw_backend auto: LCW over LCI2 where LCW has it): no
   # one-sided transfers, so every put and get to another process is a
   # message, and CmiSignal is a Converse message, since LCW takes one
-  # active-message handler.
-  foreach(_case mixed signal get nocounter qd_remote)
+  # active-message handler. detach_done adds the owner's replies to the
+  # notices, which are node-level Converse messages.
+  foreach(_case mixed signal get nocounter qd_remote detach_done)
     add_test(NAME region_counter_mixed_lcw_${_case}
       COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
               $<TARGET_FILE:region_counter_mixed> ${_case} +pe 4 +backend lcw
