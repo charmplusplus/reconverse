@@ -456,12 +456,13 @@ has started. To another process the refusal is exact: a transfer through an
 attachment the owner ended either aborts or is waited for. Within the
 owner's process it is a check made before the copy, which a destroy that
 completes during the call can miss, so origins there stop before the owner
-destroys, `CMI_DESTROY_DETACH_ALL` or not. The CMake option **`RECONVERSE_ERROR_CHECKING`** (`AUTO`, the
-default, is on in builds where `CMK_OPTIMIZE` is 0, decided again at every
-configure; `ON` or `OFF` overrides it) adds the checks that cost something on
-every contribution: a contribution that arrives after its round fired and
-before the re-arm, and, for counters created with `CMI_COUNTER_CHECK_ROUNDS`,
-one that would count in place of another round's.
+destroys, `CMI_DESTROY_DETACH_ALL` or not. The CMake option
+**`RECONVERSE_ERROR_CHECKING`** (`AUTO`, the default, is on in builds where
+`CMK_OPTIMIZE` is 0, decided again at every configure; `ON` or `OFF` overrides
+it) adds the checks that cost something on every contribution: a contribution
+that arrives after its round fired and before the re-arm, and, for counters
+created with `CMI_COUNTER_CHECK_ROUNDS`, one that would count in place of
+another round's.
 
 ## Randomized message order (`+randomized_msgq`)
 

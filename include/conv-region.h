@@ -139,12 +139,9 @@ typedef struct CmiLayout CmiLayout;
    for. Origins in the owner's process must have stopped before the
    destroy: a transfer of theirs under way when the request is handled is
    neither waited for nor caught. Like every destroy, it can wait only for
-   processes whose registration has arrived, so CmiRegionDestroy's rule
-   still applies: for puts without a counter, or a counter destroyed before
-   its last round fired, origins detach with a done callback and send their
-   message to the owner from it, and the owner destroys once it has every
-   origin's message. A done callback on an attachment the owner ended this
-   way runs without waiting for the owner (CmiDetachTarget). */
+   processes whose registration has arrived; it does not lift
+   CmiRegionDestroy's rule (see there). A done callback on an attachment the
+   owner ended this way runs without waiting (CmiDetachTarget). */
 #define CMI_DESTROY_DETACH_ALL 0x1
 
 /* What CmiPut, CmiGet and CmiSignal return. */
@@ -344,9 +341,14 @@ CmiAttachment CmiAttachTarget(const CmiTarget *t);
    * An attachment whose registration the owner had already ended when
      this call ran is not waited for: the owner's detach request (sent by
      a destroy with CMI_DESTROY_DETACH_ALL, or in answer to an attach to an
-     object already destroyed) was handled in this process, which then
-     built the notice itself, and the owner is already destroying. If
-     nothing is left to wait for, done still runs from the scheduler.
+     object already destroyed) was handled in this process, which built
+     the notice then, or builds it once its transfers in flight complete,
+     and the owner is destroying or has destroyed the object. If nothing
+     is left to wait for, done still runs from the scheduler.
+   Quiescence detection does not count a pending done: the owner's reply
+   to the notice and the message that runs done are plain Converse
+   messages. Charm++ must count it before relying on it (phase 4 of the
+   design).
    With done NULL nothing is requested and no extra message is sent. Puts,
    gets and signals cost the same either way. */
 void CmiDetachTarget(CmiAttachment a, CmiDoneFn done, void *arg);
