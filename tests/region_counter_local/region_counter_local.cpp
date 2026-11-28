@@ -2048,16 +2048,29 @@ void lateAttach() {
   // the registration and the detach request are urgent: served first
   sendOp(0, OP_STEP, 0, nullptr, 0);
 }
-// PE 1 puts without pause into a region of PE 0, which destroys it with
-// CMI_DESTROY_DETACH_ALL once the first put has arrived: once the detach
-// request has run, PE 1's next put must abort, not write into the memory
-// the destroy freed.
+// PE 1 attaches to a region of PE 0, acknowledges, and then puts without
+// pause. PE 0 destroys the region with CMI_DESTROY_DETACH_ALL once the
+// acknowledgement has arrived: once the detach request has run, PE 1's next
+// put must abort, not write into the memory the destroy freed.
+// The destroy must find PE 1's registration applied; otherwise it completes
+// at once and frees the region under PE 1's puts. The registration (urgent)
+// is queued before the acknowledgement (ordinary), but the scheduler may
+// take the acknowledgement first: it can look at the urgent queue just
+// before both arrive and at the ordinary queue just after. So PE 0 destroys
+// one pass later, on an OP_STEP it sends itself: the scheduler looks at the
+// urgent queue again before it takes that message, and the registration,
+// queued before the acknowledgement, is there by then. This holds within a
+// process under the default scheduler, not under +randomized_msgq.
 CmiRegion daRegion;
 void daFailLater(void *, double) {
   fail("the origin kept putting after the owner ended its attachment");
 }
 void daDone(void *) { CcdCallFnAfter(daFailLater, nullptr, 2000.0); }
 void daOnCtl(Ctl *m) {
+  if (m->op == OP_STEP) { // PE 0, one pass after the acknowledgement
+    CmiRegionDestroy(daRegion, CMI_DESTROY_DETACH_ALL, daDone, nullptr);
+    return;
+  }
   if (m->op != OP_GO) return;
   CmiAttachment pa = CmiAttachTarget(&m->t);
   unsigned char b[64] = {0};
@@ -2068,8 +2081,7 @@ void daOnCtl(Ctl *m) {
   }
 }
 void daOnAck(Ctl *m) {
-  if (m->tag == OP_GO)
-    CmiRegionDestroy(daRegion, CMI_DESTROY_DETACH_ALL, daDone, nullptr);
+  if (m->tag == OP_GO) sendOp(0, OP_STEP, 0, nullptr, 0);
 }
 void detachAllPut() {
   g_onCtl = daOnCtl;

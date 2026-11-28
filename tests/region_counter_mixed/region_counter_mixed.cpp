@@ -1025,9 +1025,17 @@ void staleRemote() {
 }
 // The last PE puts without pause into a region of PE 0, yielding to its
 // scheduler every 16 puts; PE 0 destroys the region with
-// CMI_DESTROY_DETACH_ALL once the first put has been issued. The origin's
+// CMI_DESTROY_DETACH_ALL once the first puts have been issued. The origin's
 // first put after the detach request must abort; the puts before it are
 // counted, and the destroy waits for them.
+// This assumes that the origin's registration reaches PE 0 before its
+// acknowledgement, which it sends later. Across processes nothing
+// guarantees that, and the API gives an owner no way to learn that a
+// registration has arrived. If the acknowledgement came first, the destroy
+// would complete at once and the puts already issued could land in freed
+// memory. It has not been seen to fail. The single-process version
+// (region_counter_local detach_all_put) waits one scheduler pass instead,
+// which is enough within a process.
 CmiRegion daRegion;
 void daFailLater(void *, double) {
   fail("the origin kept putting after the owner ended its attachment");
