@@ -2048,18 +2048,22 @@ void lateAttach() {
   sendOp(0, OP_STEP, 0, nullptr, 0);
 }
 // PE 1 attaches to a region of PE 0, acknowledges, and then puts without
-// pause. PE 0 destroys the region with CMI_DESTROY_DETACH_ALL once the
-// acknowledgement has arrived: once the detach request has run, PE 1's next
-// put must abort, not write into the memory the destroy freed.
-// The destroy must find PE 1's registration applied; otherwise it completes
-// at once and frees the region under PE 1's puts. The registration (urgent)
-// is queued before the acknowledgement (ordinary), but the scheduler may
-// take the acknowledgement first: it can look at the urgent queue just
-// before both arrive and at the ordinary queue just after. So PE 0 destroys
-// one pass later, on an OP_STEP it sends itself: the scheduler looks at the
-// urgent queue again before it takes that message, and the registration,
-// queued before the acknowledgement, is there by then. This holds within a
-// process under the default scheduler, not under +randomized_msgq.
+// pause. PE 0 destroys the region with CMI_DESTROY_DETACH_ALL; PE 1's puts
+// after the detach request has run must abort.
+// - PE 0 destroys one scheduler pass after the acknowledgement, on an
+//   OP_STEP it sends itself. The registration (urgent) is queued before the
+//   acknowledgement (ordinary), and the scheduler polls the urgent queue
+//   before it takes the OP_STEP, so the destroy finds the registration
+//   applied (default scheduler; not under +randomized_msgq). Without that
+//   pass it could take the acknowledgement first, complete at once and
+//   free the region under PE 1's puts.
+// - Within the owner's process the refusal is a check before the copy
+//   (conv-region.h). A put that passed the state check just before the
+//   detach request set the state can reach the generation check after the
+//   destroy completed and abort there ("this target is stale"), so either
+//   message passes. The region is the test's own memory, so a put that
+//   passed both checks before the destroy completed writes nothing freed.
+alignas(64) unsigned char daMem[64];
 CmiRegion daRegion;
 void daFailLater(void *, double) {
   fail("the origin kept putting after the owner ended its attachment");
@@ -2086,7 +2090,7 @@ void detachAllPut() {
   g_onCtl = daOnCtl;
   g_onAck = daOnAck;
   if (npes() < 2) fail("needs two PEs or more");
-  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &daRegion);
+  daRegion = CmiRegionCreate(daMem, sizeof(daMem), CMI_MEM_HOST, 0, 0);
   CmiTarget t = CmiTargetMake(daRegion, CMI_PIECE_ALL, nullptr);
   sendOp(1, OP_GO, 0, &t, 0);
 }

@@ -136,6 +136,7 @@ endforeach()
 foreach(_pes 2 4)
   region_counter_abort_test(wrong_pe ${_pes}
     "the counter belongs to PE 0; call this on that PE")
+  # either refusal: see the test's comment
   region_counter_abort_test(detach_all_put ${_pes}
-    "CmiPut: the owner, PE 0, destroyed this target's region and detached this process")
+    "CmiPut: (the owner, PE 0, destroyed this target's region and detached this process|region slot 0 .generation 0. of PE 0 was destroyed)")
 endforeach()
