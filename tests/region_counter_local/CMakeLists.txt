@@ -38,7 +38,10 @@ set_tests_properties(region_counter_local_destroy_order_pe4
 
 # Detach callbacks (CmiDetachTarget's done): a batch over two owner PEs, an
 # attachment the owner ended and a notice it dropped, and a registration
-# that several PEs share. Every build.
+# that several PEs share. Every build. done_order_new here has no
+# registration delay, so it is a smoke test of the callback path: its
+# ordering check compares against the delay and cannot fail. The delayed
+# entries below test the order.
 foreach(_case detach_done_batch detach_done_ended detach_done_shared
         done_order_new)
   add_test(NAME region_counter_local_${_case}_pe4
