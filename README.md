@@ -434,9 +434,9 @@ Rules that the example follows:
   owner destroys only after every origin's gets have completed, not just
   been issued. A counter given as `local` must outlive the transfers that
   decrement it.
-- **Check the result** of `CmiPut`, `CmiGet`, `CmiSignal` and
-  `CmiAttachTargets` (they are declared warn-unused-result): an error code
-  means nothing was transferred or counted.
+- **Check the result** of `CmiPut`, `CmiGet` and `CmiSignal` (they are
+  declared warn-unused-result): an error code means nothing was transferred
+  or counted.
 - **Puts without a counter** tell no one that they have landed. During the
   run, from another process, only quiescence detection (Charm++) shows it;
   a message from the origin can arrive before the data, and a put's local

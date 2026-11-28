@@ -95,9 +95,9 @@
 extern "C" {
 #endif
 
-/* CmiPut, CmiGet, CmiSignal and CmiAttachTargets return a value that must
-   be checked: an error code means nothing was transferred or counted, and
-   the owner would wait for that contribution forever. */
+/* CmiPut, CmiGet and CmiSignal return a value that must be checked: an
+   error code means nothing was transferred or counted, and the owner would
+   wait for that contribution forever. */
 #if defined(__GNUC__) || defined(__clang__)
 #define CMI_REGION_CHECK_RESULT __attribute__((warn_unused_result))
 #else
@@ -353,11 +353,10 @@ CmiAttachment CmiAttachTarget(const CmiTarget *t);
    gets and signals cost the same either way. */
 void CmiDetachTarget(CmiAttachment a, CmiDoneFn done, void *arg);
 /* The batch forms send one message per owner process. CmiAttachTargets
-   returns n, the number of attachments written to out; an invalid target
-   aborts. CmiDetachTargets runs done once, after the notices covering all n
-   attachments have been applied (as for CmiDetachTarget). */
-CMI_REGION_CHECK_RESULT int CmiAttachTargets(const CmiTarget *t, int n,
-                                             CmiAttachment *out);
+   writes n attachments to out; an invalid target aborts. CmiDetachTargets
+   runs done once, after the notices covering all n attachments have been
+   applied (as for CmiDetachTarget). */
+void CmiAttachTargets(const CmiTarget *t, int n, CmiAttachment *out);
 void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
 
 /* Writes bytes from src at offset within the target's piece, and decrements

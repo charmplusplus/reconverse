@@ -1049,8 +1049,7 @@ void onAck(Ctl *m) {
   if (m->tag == OP_SETUP) {
     T[m->slot] = m->t;
     if (++known < kTotal) return;
-    if (CmiAttachTargets(T.data(), kTotal, A.data()) != kTotal)
-      fail("CmiAttachTargets");
+    CmiAttachTargets(T.data(), kTotal, A.data());
     unsigned char b[kB];
     for (int i = 0; i < kTotal; i++) {
       fill(b, 1, i, 0, kB);
@@ -1492,7 +1491,7 @@ void onCtl(Ctl *m) {
       CmiAttachment a = CmiAttachTarget(&m->t);
       CmiAttachment b = CmiAttachTarget(&m->t2);
       CmiAttachment v[3];
-      if (CmiAttachTargets(ts, 3, v) != 3) fail("CmiAttachTargets");
+      CmiAttachTargets(ts, 3, v);
       if (i & 1) {
         CmiDetachTarget(a, nullptr, nullptr);
         CmiDetachTargets(v, 3, nullptr, nullptr);
@@ -1759,7 +1758,7 @@ void onCtl(Ctl *m) {
     send(0, a);
   } else if (m->op == OP_GO) { // the origin
     CmiTarget ts[4] = {m->t, m->t2, m->t3, m->t};
-    if (CmiAttachTargets(ts, 4, atts) != 4) fail("CmiAttachTargets");
+    CmiAttachTargets(ts, 4, atts);
     unsigned char *b = buf(8);
     memset(b, 2, 8);
     ok(CmiPut(atts[0], 0, b, 8, nullptr, nullptr, nullptr), "CmiPut"); // cA

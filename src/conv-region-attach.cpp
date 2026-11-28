@@ -453,7 +453,7 @@ void attachPeInit() {
 
 } // namespace cmi_region
 
-int CmiAttachTargets(const CmiTarget *t, int n, CmiAttachment *out) {
+void CmiAttachTargets(const CmiTarget *t, int n, CmiAttachment *out) {
   for (int i = 0; i < n; i++) checkTarget(t[i], "CmiAttachTarget");
   std::map<int, std::vector<Pending>> owed; // by owner process
   CmiLock(g_lock);
@@ -491,12 +491,11 @@ int CmiAttachTargets(const CmiTarget *t, int n, CmiAttachment *out) {
   }
   CmiUnlock(g_lock);
   sendByOwnerNode(AttachOp::Register, owed);
-  return n;
 }
 
 CmiAttachment CmiAttachTarget(const CmiTarget *t) {
   CmiAttachment a = nullptr;
-  if (CmiAttachTargets(t, 1, &a) != 1) CmiAbort("CmiAttachTarget: failed\n");
+  CmiAttachTargets(t, 1, &a);
   return a;
 }
 
