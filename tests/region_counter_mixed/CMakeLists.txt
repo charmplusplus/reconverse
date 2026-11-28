@@ -39,7 +39,9 @@ set_tests_properties(region_counter_mixed_detach_stress_2proc
 # (error-checking builds): the origins' puts land before their
 # registrations, and their notices follow the registrations, or, with
 # +region_test_notice_first, arrive before them. The first also delays each
-# completion, so that more notices wait for puts in flight.
+# completion, so that more notices wait for puts in flight. The owner fails
+# the case if a destroy completes less than the delay after it started the
+# origins: such a destroy did not wait for their registrations.
 if(RECONVERSE_REGION_CHECKS)
   add_test(NAME region_counter_mixed_detach_done_delay_2proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>

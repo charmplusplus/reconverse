@@ -50,7 +50,11 @@
               the callbacks. The owner destroys the region and the counter
               on the last message; the region's destroy checks every byte,
               and both destroys must complete. Also run with
-              +region_test_registration_delay (error-checking builds)
+              +region_test_registration_delay d (error-checking builds):
+              each origin's registrations are queued after the owner
+              starts it and held d ms, so a destroy that completes less
+              than d ms after the start, on the owner's clock, did not wait
+              for them, and the case fails
   nocounter and reuse destroy on the origins' acknowledgements sent right
   after their detaches, which is safe only if each origin's registration,
   sent before its first put, has arrived by then (CmiRegionDestroy's rule):
@@ -81,6 +85,9 @@
 static const char *g_mode = "";
 static int g_rounds = 1000;
 static bool g_ownerLast = false; // owner=last
+// +region_test_registration_delay, read here as well (the library reads it
+// too): detach_done checks its destroys against it
+static int g_regDelayMs = 0;
 // the PE that owns the case's objects and coordinates it
 static int owner() { return g_ownerLast ? CmiNumPes() - 1 : 0; }
 static const int kSizes[] = {1, 8, 64, 65, 256, 4096, 8200, 65536};
@@ -806,9 +813,18 @@ std::vector<int> pes;
 CmiRegion r;
 CmiCounter c;
 int acks, dones;
+double started; // on the owner: when start() sent the first OP_GO
 size_t pieceBytes() { return (size_t)kPuts * kBytes; }
 void never(void *, CmiCounter) { fail("the counter fired"); }
-void destroyed(void *) {
+void destroyed(void *what) {
+  // every origin queued its registrations after started and they were held
+  // g_regDelayMs before being sent: a destroy that waited for them cannot
+  // complete earlier. Without a delay there is nothing to check.
+  double ms = (CmiWallTimer() - started) * 1e3;
+  if (g_regDelayMs > 0 && ms < g_regDelayMs)
+    fail("the %s's destroy completed %.1f ms after the origins were started, "
+         "before the registrations could arrive (held %d ms)",
+         (const char *)what, ms, g_regDelayMs);
   if (++dones < 2) return;
   for (size_t i = 0; i < pes.size(); i++)
     for (int k = 0; k < kPuts; k++) {
@@ -818,8 +834,16 @@ void destroyed(void *) {
       expect(p + pieceBytes() + (size_t)k * kBytes, kPuts + k, (int)i, 0,
              kBytes, "a put through the counter, after the destroy");
     }
-  pass("origins said done from their detach callbacks; the destroys waited "
-       "for every put, with and without a counter");
+  static char what2[256];
+  int n = snprintf(what2, sizeof(what2),
+                   "origins said done from their detach callbacks; the "
+                   "destroys waited for every put, with and without a "
+                   "counter");
+  if (g_regDelayMs > 0)
+    snprintf(what2 + n, sizeof(what2) - n,
+             "; the second completed %.1f ms after the origins were started "
+             "(registrations held %d ms)", ms, g_regDelayMs);
+  pass(what2);
 }
 void originDetached(void *) {
   if (++CpvAccess(pd)->detachDones == 2) ack0(OP_END);
@@ -852,8 +876,9 @@ void onAck(Ctl *m) {
   if (m->tag != OP_END || ++acks < (int)pes.size()) return;
   // every origin's notices have been applied: the destroys wait for
   // everything they reported
-  CmiRegionDestroy(r, 0, destroyed, nullptr);
-  CmiCounterDestroy(c, 0, destroyed, nullptr); // before its last round
+  CmiRegionDestroy(r, 0, destroyed, (void *)"region");
+  // before its last round
+  CmiCounterDestroy(c, 0, destroyed, (void *)"counter");
 }
 void hooks() {
   g_onAck = onAck;
@@ -868,6 +893,7 @@ void start() {
   r = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
   c = CmiCounterCreate(kBig, CmiCounterActionFn(never, nullptr), 0);
   CmiTarget ts = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  started = CmiWallTimer();
   for (size_t i = 0; i < pes.size(); i++) {
     int pu = CmiRegionAddPiece(r, 2 * i * pieceBytes(), pieceBytes(), nullptr, 0);
     int pc = CmiRegionAddPiece(r, (2 * i + 1) * pieceBytes(), pieceBytes(),
@@ -1087,6 +1113,8 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     if (strncmp(argv[i], "rounds=", 7) == 0) g_rounds = atoi(argv[i] + 7);
     if (strcmp(argv[i], "owner=last") == 0) g_ownerLast = true;
+    if (strcmp(argv[i], "+region_test_registration_delay") == 0 && i + 1 < argc)
+      g_regDelayMs = atoi(argv[i + 1]);
     for (const Case &c : kCases)
       if (g_start == nullptr && strcmp(argv[i], c.name) == 0) {
         g_mode = c.name;
