@@ -339,9 +339,15 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c);
    xpmem, each attachment to a region of user memory attaches the piece's
    pages, until it is detached or the owner's destroy detaches it. */
 CmiAttachment CmiAttachTarget(const CmiTarget *t);
-/* Ends the attachment. Transfers through it still in flight are allowed:
-   the detach notice waits for them to complete locally, and their sources
-   are read until then, so keep them unchanged. The handle is invalid
+/* Ends the attachment. Every CmiPut, CmiGet and CmiSignal through it, on
+   any PE, must have returned before it is detached: a detach while such a
+   call is still running through the handle is an error that no check
+   catches (the call can use the registration after the notice has freed
+   it, or, in +ipcmode xpmem, copy through an attachment the detach has just
+   removed, and fault). Transfers those calls issued that are still in
+   flight are allowed: the detach notice waits for them to complete
+   locally, and their sources are read until then, so keep them unchanged.
+   The handle is invalid
    afterwards: a put, get, signal or detach through it aborts ("detached
    already") until 4096 later detaches in the process have passed, after
    which the handle may be reused for another attachment.
@@ -419,13 +425,17 @@ size_t CmiRegionPutMessageMaxBytes(void);
 /* Quiescence detection (design 4.8), for Charm++: fn(created, processed) is
    called with what this process created and processed. Created: a put or
    signal when issued, into a counter with an action, or to another process
-   (plus one for a local counter with an action); a get to another process
-   when issued. Processed: a round's N when its action starts, or when the
-   counter's message drops it after CmiCounterDestroy; a contribution to
-   another process with no round (a put without a counter, or into a counter
-   with no action) where it lands; a get at its completion; the unconsumed
-   contributions of a counter destroyed in a partly filled round. Within a
-   process, a contribution with no round is not counted. The two balance,
+   through the network (plus one for a local counter with an action); a get
+   from another process through the network when issued. Processed: a
+   round's N when its action starts, or when the counter's message drops it
+   after CmiCounterDestroy; a contribution through the network with no round
+   (a put without a counter, or into a counter with no action) where it
+   lands; such a get at its completion; the unconsumed contributions of a
+   counter destroyed in a partly filled round, or with a fired round whose
+   action had not started. Within a process, and from a host peer through
+   shared memory (+ipc), a contribution with no round and a get are not
+   counted: they have landed when the call returns; a contribution into a
+   counter with an action is counted as above. The two balance,
    summed over the processes, once nothing is in flight and every fired
    round's action has started or been dropped. fn runs on any PE thread of
    the process, from the scheduler and from completion callbacks at poll

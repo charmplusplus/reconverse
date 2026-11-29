@@ -336,7 +336,10 @@ arena is made; reserving the whole arena at creation would take
 `+region_arena_bytes` of `/dev/shm` from every process with `+ipc`, whether
 or not it calls `CmiRegionAlloc`. Memory goes back when the region's destroy
 completes; its pages stay allocated in the object for the next allocation
-there. An allocation that does not fit, or whose range cannot be reserved
+there, so the object's memory (on Linux, `/dev/shm`'s) stays at the arena's
+peak use until the process exits, and after an abort until someone removes
+the name. Freed pages are not returned to the system (`fallocate` with
+`FALLOC_FL_PUNCH_HOLE`, or `madvise(MADV_REMOVE)`, would). An allocation that does not fit, or whose range cannot be reserved
 (ENOSPC: `/dev/shm` is full), or any when the arena could not be made, is
 ordinary memory, as without `+ipc`, with a notice the first time; host peers
 then use the network.
@@ -382,7 +385,10 @@ its xpmem path after the detach, so that a later put or get aborts (on that
 state, or on the detached marker of a handle the origin detached) rather
 than go to the network. Without xpmem (shm mode, or a build without
 `RECONVERSE_ENABLE_XPMEM`), user regions keep the network path (design 6:
-"put through the NIC"), and all of this compiles away.
+"put through the NIC"), and all of this compiles away. No CTest entry runs
+the xpmem path: that needs a Linux node with the xpmem kernel module and a
+build with xpmem (for example `mixed +ipc +ipcmode xpmem +region_verbose`,
+whose lines then say "through xpmem").
 
 ## Lifetime of the shared-memory objects
 
