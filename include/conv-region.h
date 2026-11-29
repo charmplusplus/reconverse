@@ -97,12 +97,8 @@ extern "C" {
 
 /* CmiPut, CmiGet and CmiSignal return a value that must be checked: an
    error code means nothing was transferred or counted, and the owner would
-   wait for that contribution forever. */
-#if defined(__GNUC__) || defined(__clang__)
-#define CMI_REGION_CHECK_RESULT __attribute__((warn_unused_result))
-#else
-#define CMI_REGION_CHECK_RESULT
-#endif
+   wait for that contribution forever. They are declared
+   CMI_WARN_UNUSED_RESULT (converse.h). */
 
 typedef enum { CMI_MEM_HOST = 0, CMI_MEM_DEVICE = 1 } CmiMemKind;
 
@@ -379,19 +375,19 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    completion, which only local shows. So without local, change src only
    when something else says the put has landed (for example the owner's next
    round of data, design 4.5), or keep a separate buffer per round. */
-CMI_REGION_CHECK_RESULT int CmiPut(CmiAttachment a, size_t offset,
-                                   const void *src, size_t bytes,
-                                   const CmiLayout *srcLayout, CmiCounter local,
-                                   void *stream);
+CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
+                                  const void *src, size_t bytes,
+                                  const CmiLayout *srcLayout, CmiCounter local,
+                                  void *stream);
 /* Reads bytes at offset within the target's piece into dst; decrements local
    once they are in place (within the owner's process, and for 0 bytes,
    before CmiGet returns). The target's counter is not touched. */
-CMI_REGION_CHECK_RESULT int CmiGet(void *dst, size_t bytes,
-                                   const CmiLayout *dstLayout, CmiAttachment a,
-                                   size_t offset, CmiCounter local,
-                                   void *stream);
+CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
+                                  const CmiLayout *dstLayout, CmiAttachment a,
+                                  size_t offset, CmiCounter local,
+                                  void *stream);
 /* A contribution with no data: decrements the target's counter. */
-CMI_REGION_CHECK_RESULT int CmiSignal(CmiAttachment a);
+CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a);
 
 /* Between processes, a CmiPut of at most this many bytes travels as one
    message carrying the data and the signal, a larger one as a put with

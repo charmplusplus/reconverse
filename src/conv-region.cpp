@@ -1396,8 +1396,10 @@ void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
 
 } // namespace
 
-int CmiPut(CmiAttachment a, size_t offset, const void *src, size_t bytes,
-           const CmiLayout *srcLayout, CmiCounter local, void *stream) {
+CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
+                                  const void *src, size_t bytes,
+                                  const CmiLayout *srcLayout, CmiCounter local,
+                                  void *stream) {
   checkHandle(a, "CmiPut");
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
@@ -1422,8 +1424,10 @@ int CmiPut(CmiAttachment a, size_t offset, const void *src, size_t bytes,
   return CMI_REGION_OK;
 }
 
-int CmiGet(void *dst, size_t bytes, const CmiLayout *dstLayout,
-           CmiAttachment a, size_t offset, CmiCounter local, void *stream) {
+CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
+                                  const CmiLayout *dstLayout, CmiAttachment a,
+                                  size_t offset, CmiCounter local,
+                                  void *stream) {
   checkHandle(a, "CmiGet");
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
@@ -1474,7 +1478,7 @@ int CmiGet(void *dst, size_t bytes, const CmiLayout *dstLayout,
   return CMI_REGION_OK;
 }
 
-int CmiSignal(CmiAttachment a) {
+CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a) {
   checkHandle(a, "CmiSignal");
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasCounter)) return CMI_REGION_ENOCOUNTER;
