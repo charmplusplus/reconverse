@@ -47,6 +47,26 @@ struct AreaHeader {
   uint64_t totalBytes;
 };
 
+// Whether n pieces of each bytes, from off, end by limit.
+bool fits(uint64_t off, uint64_t n, uint64_t each, uint64_t limit) {
+  return off <= limit && (n == 0 || each <= (limit - off) / n);
+}
+
+// Whether a peer's area header describes a layout inside the object: the
+// peer computes every line, fired-list head and slot from these fields, and
+// a bad offset would make it write outside the object (or into the wrong
+// part of it). The same build makes the same layout, so this costs nothing
+// and catches only a corrupt or foreign object.
+bool layoutOk(const AreaHeader *h) {
+  return h->nRanks >= 1 && h->firedOffset >= sizeof(AreaHeader) &&
+         fits(h->firedOffset, h->nRanks, CMI_CACHE_LINE_SIZE,
+              h->linesOffset) &&
+         (uint64_t)h->linesPerRank * h->lineBytes <= h->sliceBytes &&
+         fits(h->linesOffset, h->nRanks, h->sliceBytes, h->slotsOffset) &&
+         (uint64_t)h->slotsPerRank * h->slotBytes <= h->slotsBytes &&
+         fits(h->slotsOffset, h->nRanks, h->slotsBytes, h->totalBytes);
+}
+
 size_t pageBytes() {
   return std::max<size_t>(CmiGetPageSize(), CMI_CACHE_LINE_SIZE);
 }
@@ -339,7 +359,7 @@ PeerArea *peerArea(int node, uint32_t pid) {
   if (bytes < sizeof(AreaHeader) ||
       h->magic.load(std::memory_order_acquire) != kAreaMagic ||
       h->totalBytes != bytes || h->lineBytes != sizeof(CounterLine) ||
-      h->slotBytes != sizeof(RegionSlot)) {
+      h->slotBytes != sizeof(RegionSlot) || !layoutOk(h)) {
     munmap(p, bytes);
     notice("process %d's shared counter area %s is not one this build "
            "made; this process reaches its counters through the network",
@@ -388,7 +408,8 @@ PeerArea *peerArena(int node, uint32_t pid) {
   auto *h = reinterpret_cast<const ArenaHeader *>(p);
   if (bytes < sizeof(ArenaHeader) ||
       h->magic.load(std::memory_order_acquire) != kArenaMagic ||
-      h->bytes != bytes) {
+      h->bytes != bytes || h->dataOffset < sizeof(ArenaHeader) ||
+      h->dataOffset > bytes) {
     munmap(p, bytes);
     notice("process %d's region arena %s is not one this build made; this "
            "process reaches its regions through the network", node, name);
@@ -691,8 +712,11 @@ void attachSameHost(CmiAttachmentRec *a) {
   }
   if (t.flags & kTargetInArena) {
     if (PeerArea *pa = peerArena(t.ownerNode, t.ownerPid)) {
+      // the piece lies in the arena's data, past its header page
       uint64_t owner = pa->arena()->ownerBase;
-      if (t.pieceAddr >= owner && t.pieceAddr - owner <= pa->bytes &&
+      uint64_t data = pa->arena()->dataOffset;
+      if (t.pieceAddr >= owner && t.pieceAddr - owner >= data &&
+          t.pieceAddr - owner <= pa->bytes &&
           t.pieceBytes <= pa->bytes - (t.pieceAddr - owner)) {
         a->peerPiece = pa->base + (t.pieceAddr - owner);
         a->peerData = kDataArena;

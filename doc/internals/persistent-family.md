@@ -136,8 +136,10 @@ or reserving a chunk page of it, failed, which a notice reports.
 
 A host peer opens the area by name (`O_RDWR`, no create) the first time it
 attaches to a target of that process with `kTargetCountShared`, under the
-module's lock, checks the header, and keeps the mapping until exit, one per
-owner process. If the open fails, its attachments use the network, with a
+module's lock, checks the header (its magic, the line and slot sizes, the
+object's size, its maker, and that every offset of the layout lies inside the
+object, since the peer computes every line, head and slot from them), and
+keeps the mapping until exit, one per owner process. If the open fails, its attachments use the network, with a
 notice under `+region_verbose`. The words are `std::atomic` and lock-free,
 hence address-free (static_asserts in `conv-region-internal.h`), so the
 peer's mapping at another address works (design 5.2). The area is not part of
@@ -327,7 +329,9 @@ the counter area (an earlier version of design 3.2 proposed the segment).
 The arena's header records the owner's own address of the object, so a peer
 finds a piece at `pieceAddr - ownerBase` in its own mapping; the target needs
 no other field. A peer maps the arena, by name, the first time it attaches to
-a target with `kTargetInArena`, as it maps the counter area. Arena regions
+a target with `kTargetInArena`, as it maps the counter area, and uses the
+arena for a piece only if the piece lies in the arena's data, past its
+header page. Arena regions
 are still registered with the network per region, as in any job of several
 processes, for origins on other hosts.
 
