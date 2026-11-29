@@ -1090,10 +1090,10 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
   L->word.store(n, std::memory_order_relaxed);
   L->armedRounds.store(1, std::memory_order_relaxed);
   L->fireMsg.store(fire, std::memory_order_relaxed);
-  L->flags.store(kLineLive |
-                     ((flags & CMI_COUNTER_CHECK_ROUNDS) ? kLineCheckRounds : 0) |
-                     (fire != nullptr ? kLineHasAction : 0),
-                 std::memory_order_release);
+  uint32_t lineFlags = kLineLive;
+  if (flags & CMI_COUNTER_CHECK_ROUNDS) lineFlags |= kLineCheckRounds;
+  if (fire != nullptr) lineFlags |= kLineHasAction;
+  L->flags.store(lineFlags, std::memory_order_release);
   if (ps->counters.size() <= index) ps->counters.resize(index + 1, nullptr);
   ps->counters[index] = c;
   return c;
