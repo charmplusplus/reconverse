@@ -420,9 +420,12 @@ Rules that the example follows:
   signal reads it until its local completion.
 - **Teardown.** Origins detach after their last put; transfers still in
   flight are allowed, and the detach waits for them. The owner destroys
-  after the counter has fired a round that every origin's puts counted
-  toward. For puts without a counter, or a counter destroyed before its last
-  round fired, each origin detaches with a done callback,
+  once the action of a round that every origin's puts counted toward has
+  started, not merely once the round has fired: an action that has not
+  started when a region is destroyed would read it later. A counter whose
+  destroy has been called runs no further action. For puts without a
+  counter, or a counter destroyed before its last round fired, each
+  origin detaches with a done callback,
   `CmiDetachTarget(a, done, arg)`, and sends the owner its message from
   `done`; the owner destroys once it has every origin's message. `done` runs
   once the owner has applied the origin's detach notice, so the destroy then

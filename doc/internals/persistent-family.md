@@ -93,9 +93,16 @@ on the owner PE:
    index back to the free FIFO (below);
 2. counts the round as started (`roundsStarted`) and reports the round's N
    to the QD hook as processed;
-3. for `CMI_COUNTER_AUTO_REARM`, re-arms with the same N, which may queue the
+3. if the counter's destroy has been called (`ObjState::Destroying`),
+   stops: the action is dropped. The action then never runs once
+   `CmiCounterDestroy` has been called, whether the destroy completes
+   before the message is handled (step 1) or after. Without this step, which
+   of the two finished first decided whether the action ran, and an action
+   that ran could re-arm a counter being destroyed, which aborts, or read a
+   paired region whose destroy had completed;
+4. for `CMI_COUNTER_AUTO_REARM`, re-arms with the same N, which may queue the
    message again (the next round had already arrived);
-4. runs the action: calls the function, or allocates a `CmiCounterFiredMsg`
+5. runs the action: calls the function, or allocates a `CmiCounterFiredMsg`
    and calls the handler with it inline, which frees it.
 
 The message is never handed to user code, so one message per counter is
@@ -376,9 +383,13 @@ that also serves another region still in use, or a target with no region,
 counts their contributions too, which can make up for a put of this region
 still in flight. For that case the application follows the shared-counter
 rule (design 10.2):
-destroy the region only after the counter has fired the last round that a
-put into the region counted toward. That firing means every contribution of
-the round, this region's among them, has landed.
+destroy the region only after the action of the last round that a put into
+the region counted toward has started. The firing means every contribution
+of the round, this region's among them, has landed. The action has to have
+started as well: the round fires when its message is queued (design 4.2),
+and an action that runs after the region's destroy has completed, on a
+counter that stays live, reads freed memory. Rule (1) in the header says
+the same for a region with its own counter.
 
 For example, a stencil block receiving 6 ghost faces from 6 neighbors, with
 one counter of N = 6:

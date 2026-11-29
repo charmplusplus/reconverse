@@ -1326,6 +1326,54 @@ void startEarly() {
 }
 } // namespace queued
 
+// ---------------------------------------------------- queued_destroying
+// A round fires, and its counter's destroy is called before the counter's
+// message is handled, as rule (1) allows once the round has fired; the
+// destroy cannot complete, since region b, which the counter is paired
+// with, is still live. The message must run no action: the action reads
+// region a, whose destroy is called first and completes before the message
+// (the detach notice is urgent), so an action that ran would read freed
+// memory. The step that destroys b is pushed onto the queue the counter's
+// message is on, behind it.
+namespace queuedDestroying {
+CmiRegion ra, rb;
+bool ran, aDone;
+void action(void *arg, CmiCounter) {
+  ran = true;
+  volatile unsigned char first = *(unsigned char *)arg; // the round's data
+  (void)first;
+}
+void counterDone(void *) {
+  if (ran) fail("the action ran after CmiCounterDestroy was called");
+  if (!aDone) fail("the counter's destroy completed before region a's");
+  pass("a fired round's action does not run once its counter's destroy is "
+       "called");
+}
+void regionADone(void *) { aDone = true; }
+void onCtl(Ctl *m) {
+  if (m->op != OP_STEP) return;
+  if (ran) fail("the action ran after CmiCounterDestroy was called");
+  CmiRegionDestroy(rb, 0, nullptr, nullptr); // lets the counter complete
+}
+void start() {
+  g_onCtl = onCtl;
+  void *ma = CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &ra);
+  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &rb);
+  CmiCounter c = CmiCounterCreate(1, CmiCounterActionFn(action, ma), 0);
+  CmiTarget ta = CmiTargetMake(ra, CMI_PIECE_ALL, c);
+  CmiTarget tb = CmiTargetMake(rb, CMI_PIECE_ALL, c); // pairs b with c
+  (void)tb;
+  CmiAttachment a = CmiAttachTarget(&ta);
+  unsigned char *src = buf(8);
+  fill(src, 1, 0, 0, 8);
+  ok(CmiPut(a, 0, src, 8, nullptr, nullptr, nullptr), "CmiPut"); // fires
+  CmiDetachTarget(a, nullptr, nullptr);
+  CmiRegionDestroy(ra, 0, regionADone, nullptr);
+  CmiCounterDestroy(c, 0, counterDone, nullptr); // waits for b
+  CmiPushPE(CmiMyRank(), newCtl(OP_STEP));
+}
+} // namespace queuedDestroying
+
 // ----------------------------------------------------------------- race
 // Early contributions from PEs 1..P-1 racing the owner's re-arm (automatic
 // or explicit) on PE 0; production builds. Each round fires exactly once;
@@ -2151,6 +2199,7 @@ static const Case kCases[] = {
     {"qd", qd::start},              {"early", early::start},
     {"early_local", earlyLocal::start},
     {"queued", queued::start},      {"queued_early", queued::startEarly},
+    {"queued_destroying", queuedDestroying::start},
     {"race", race::start},          {"race_explicit", race::startExplicit},
     {"race_handler", race::startHandler},
     {"race_data", raceData::start},

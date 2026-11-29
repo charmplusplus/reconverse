@@ -2,7 +2,7 @@ add_reconverse_executable(region_counter_local region_counter_local.cpp)
 
 # Every case in one process: one PE (origins on the owner's PE) and four.
 set(_cases signal put rounds auto local get nocounter combos actions teardown
-    batch errors qd early_local queued auto_handler)
+    batch errors qd early_local queued queued_destroying auto_handler)
 foreach(_case ${_cases})
   foreach(_pes 1 4)
     add_test(NAME region_counter_local_${_case}_pe${_pes}

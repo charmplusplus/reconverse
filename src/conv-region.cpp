@@ -276,7 +276,10 @@ void runAction(CmiCounterRec *c, const CmiCounterAction &a, uint32_t round) {
 }
 
 // The counter's message: runs its action on the owner PE (design 5.3). A
-// message whose counter was destroyed while it waited gives its index back.
+// message whose counter was destroyed while it waited gives its index back;
+// one whose counter's destroy was called but has not completed consumes the
+// round and runs no action, so that the action never runs once
+// CmiCounterDestroy has been called, whichever finishes first.
 void fireHandler(void *vmsg) {
   auto *m = static_cast<FireMsg *>(vmsg);
   PeState *ps = peState();
@@ -292,6 +295,7 @@ void fireHandler(void *vmsg) {
   c->roundsStarted++;
   c->sumStarted += (uint64_t)c->curN;
   qdCount(0, c->curN);
+  if (c->state != ObjState::Live) return;
   uint32_t round = c->roundsStarted;
   CmiCounterAction a = c->action;
   // may queue m again, so m is not touched after this

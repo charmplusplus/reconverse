@@ -247,9 +247,13 @@ size_t CmiRegionPieceLength(CmiRegion r, int piece);
    and memory from CmiRegionAlloc is freed. Memory given to CmiRegionCreate
    may be freed once done has run. done may be NULL.
    When to call it, one of two points:
-   (1) The region's counter has fired a round that every origin's puts
-   counted toward, and no origin puts again: every contribution of that
-   round has landed, whether or not its origin's registration has arrived.
+   (1) The action of a round that every origin's puts counted toward has
+   started on the region's counter (for CMI_ACTION_NONE: CmiCounterValue
+   has returned 0 or less), and no origin puts again: every contribution of
+   that round has landed, whether or not its origin's registration has
+   arrived. Firing is not enough: if the counter stays live, an action that
+   has not started when the region is destroyed runs later and can read the
+   region after its memory has been freed.
    (2) For puts without a counter, or a counter destroyed before its last
    round fired: each origin calls CmiDetachTarget with a done callback after
    its last put and sends the owner a message from the callback; the owner
@@ -263,9 +267,9 @@ size_t CmiRegionPieceLength(CmiRegion r, int piece);
    until it completes: destroy only after every origin's gets have
    completed (their local counter has fired), not just been issued.
    If the region's counter also serves another region still in use, or a
-   target with no region, call this only after the counter has fired the last
-   round that a put into this region counted toward (the shared-counter
-   rule, design 10.2). */
+   target with no region, call this only after the action of the last round
+   that a put into this region counted toward has started (the
+   shared-counter rule, design 10.2). */
 void CmiRegionDestroy(CmiRegion r, int flags, CmiDoneFn done, void *arg);
 
 /* Counters (owner PE). n is the first round's count of contributions. */
@@ -289,13 +293,16 @@ int32_t CmiCounterValue(CmiCounter c);
 /* Completes once every process attached to it has detached, every
    contribution their notices report has landed, and every region it was
    paired with in CmiTargetMake has been destroyed. Call it after the
-   counter has fired the last round that every origin's contributions
-   counted toward, or, to destroy it before its last round fired, once
-   every origin has sent its message from a CmiDetachTarget done callback
-   (see CmiRegionDestroy: a destroy on a message sent without the callback
-   can complete before an origin's registration arrives). A counter passed
-   as `local` to a CmiPut or CmiGet must not be destroyed until those
-   transfers have completed: their completion decrements it. */
+   action of the last round that every origin's contributions counted
+   toward has started (for CMI_ACTION_NONE: CmiCounterValue has returned 0
+   or less), or, to destroy it before its last round fired, once every
+   origin has sent its message from a CmiDetachTarget done callback (see
+   CmiRegionDestroy: a destroy on a message sent without the callback can
+   complete before an origin's registration arrives). Once it is called, no
+   action of the counter runs: a round that has fired and whose action has
+   not started is dropped. A counter passed as `local` to a CmiPut or
+   CmiGet must not be destroyed until those transfers have completed: their
+   completion decrements it. */
 void CmiCounterDestroy(CmiCounter c, int flags, CmiDoneFn done, void *arg);
 
 /* Targets (owner PE): piece `piece` of r (or CMI_PIECE_ALL) with counter c.
@@ -398,17 +405,18 @@ size_t CmiRegionPutMessageMaxBytes(void);
    called with what this process created and processed. Created: a put or
    signal when issued, into a counter with an action, or to another process
    (plus one for a local counter with an action); a get to another process
-   when issued. Processed: a round's N when its action starts; a
-   contribution to another process with no round (a put without a counter,
-   or into a counter with no action) where it lands; a get at its
-   completion; the unconsumed contributions of a counter destroyed in a
-   partly filled round. Within a process, a contribution with no round is
-   not counted. The two balance, summed over the processes, once nothing is
-   in flight and every fired round's action has started. fn runs on any PE
-   thread of the process, from the scheduler and from completion callbacks
-   at poll time, so it must be thread-safe and must not block. Install it
-   before the first contribution, or the counts never balance.
-   Process-wide; NULL removes it. */
+   when issued. Processed: a round's N when its action starts, or when the
+   counter's message drops it after CmiCounterDestroy; a contribution to
+   another process with no round (a put without a counter, or into a counter
+   with no action) where it lands; a get at its completion; the unconsumed
+   contributions of a counter destroyed in a partly filled round. Within a
+   process, a contribution with no round is not counted. The two balance,
+   summed over the processes, once nothing is in flight and every fired
+   round's action has started or been dropped. fn runs on any PE thread of
+   the process, from the scheduler and from completion callbacks at poll
+   time, so it must be thread-safe and must not block. Install it before the
+   first contribution, or the counts never balance. Process-wide; NULL
+   removes it. */
 typedef void (*CmiRegionQdFn)(int created, int processed);
 void CmiRegionSetQdHook(CmiRegionQdFn fn);
 
