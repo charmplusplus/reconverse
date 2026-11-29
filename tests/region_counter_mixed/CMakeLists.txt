@@ -396,4 +396,11 @@ if(NOT WIN32)
             msg iters=5 min=8 max=65536 factor=8 +pe 2 +ipc)
   set_tests_properties(region_put_bench_msg PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "msg 65536 B: .*region_put_bench PASS")
+  # A CmiSignal-only round trip: a host peer's decrement of the owner's
+  # counter in shared memory, and its firing through the fired list.
+  add_test(NAME region_put_bench_signal
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
+            signal iters=5 min=8 max=8 +pe 2 +ipc)
+  set_tests_properties(region_put_bench_signal PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "signal 8 B: .*region_put_bench PASS")
 endif()

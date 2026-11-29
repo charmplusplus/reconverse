@@ -28,6 +28,9 @@
            into a message) and B's handler copies them into its region,
            which is where a message's data goes in a program today; B
            answers the same way
+    signal no data: A's CmiSignal completes B's round and B answers with
+           its own; the size is ignored (one line per size, all the same
+           operation)
   Run with LCI_ATTR_USE_REG_CACHE=0 (ibv) or FI_MR_CACHE_MAX_COUNT=0 (OFI)
   for registration on every put, and with +put_message_max_bytes <large>
   for the message path at the same sizes.
@@ -39,8 +42,8 @@
   with +noipc both go through the network. For example:
     lcrun -n 2 region_put_bench fixed min=8 max=65536 factor=8 +pe 2 +ipc
 
-  usage: region_put_bench <fixed|fresh|rotate|mmap|msg> [count=K] [iters=N]
-         [min=BYTES] [max=BYTES] [factor=F]
+  usage: region_put_bench <fixed|fresh|rotate|mmap|msg|signal> [count=K]
+         [iters=N] [min=BYTES] [max=BYTES] [factor=F]
   sizes from min (16384) by factor (4) to max (4 MiB), and max itself;
   prints one line per size: "region_put_bench <mode> <bytes> B: <us> us
   per round trip (min <us>)", the mode as rotate<K> for rotate; fresh and
@@ -61,7 +64,7 @@
 #include "converse.h"
 #include "conv-region.h"
 
-enum Mode { kFixed, kFresh, kRotate, kMmap, kMsg };
+enum Mode { kFixed, kFresh, kRotate, kMmap, kMsg, kSignal };
 static Mode g_mode = kFixed;
 static int g_count = 64; // rotate: how many buffers
 static int g_iters = 200;
@@ -131,6 +134,12 @@ static void putOnce(PeState *s) {
     CmiSyncSend(partner(), (int)(sizeof(DataMsg) + s->size), s->msg);
     return;
   }
+  if (g_mode == kSignal) {
+    // signal mode: a contribution with no data
+    if (CmiSignal(s->peer) != CMI_REGION_OK)
+      CmiAbort("region_put_bench: CmiSignal failed\n");
+    return;
+  }
   unsigned char *src = s->fixed;
   if (!s->pending.empty() && timed) s->overlaps++;
   if (g_mode == kFresh) {
@@ -192,8 +201,8 @@ static void nextSize(PeState *s);
 // answers.
 static void onArrive(void *, CmiCounter) {
   PeState *s = CpvAccess(st);
-  if (s->mem[0] != (unsigned char)s->iter ||
-      s->mem[s->size - 1] != (unsigned char)(s->iter + 1))
+  if (g_mode != kSignal && (s->mem[0] != (unsigned char)s->iter ||
+      s->mem[s->size - 1] != (unsigned char)(s->iter + 1)))
     CmiAbort("region_put_bench: wrong data in round trip %d at %zu bytes\n",
              s->iter, s->size);
   if (CmiMyPe() != 0) {
@@ -335,6 +344,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[i], "mmap") == 0) g_mode = kMmap;
     else if (strncmp(argv[i], "count=", 6) == 0) g_count = atoi(argv[i] + 6);
     else if (strcmp(argv[i], "msg") == 0) g_mode = kMsg;
+    else if (strcmp(argv[i], "signal") == 0) g_mode = kSignal;
     else if (strncmp(argv[i], "iters=", 6) == 0) g_iters = atoi(argv[i] + 6);
     else if (strncmp(argv[i], "min=", 4) == 0) g_min = (size_t)atoll(argv[i] + 4);
     else if (strncmp(argv[i], "max=", 4) == 0) g_max = (size_t)atoll(argv[i] + 4);
@@ -353,7 +363,8 @@ int main(int argc, char **argv) {
   }
 #endif
   if (g_count < 1) g_count = 1;
-  static const char *names[] = {"fixed", "fresh", "rotate", "mmap", "msg"};
+  static const char *names[] = {"fixed", "fresh", "rotate",
+                                "mmap",  "msg",   "signal"};
   if (g_mode == kRotate) {
     g_warmup = std::max(kWarmup, g_count);
     snprintf(g_name, sizeof g_name, "rotate%d", g_count);
