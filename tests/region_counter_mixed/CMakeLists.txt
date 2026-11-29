@@ -374,18 +374,23 @@ if(NOT WIN32)
   # the same from a host peer, whose puts copy into the region arena: its
   # transfers through shared memory are counted in flight, so the owner's
   # detach request either waits for one or makes it abort before the copy
-  # (beginRemote)
+  # (beginRemote). The verbose line goes to standard output and the abort
+  # message to standard error, which the launcher relays separately, so
+  # either can come first.
+  region_any_order(_pass "${_arena}"
+    "CmiPut: the owner, PE 0, destroyed this target's region and detached this process")
   region_counter_early_args_test(detach_all_peer detach_all_remote
-    "travels through shared memory \\(region arena\\).*CmiPut: the owner, PE 0, destroyed this target's region and detached this process"
-    +ipc +region_verbose)
+    "${_pass}" +ipc +region_verbose)
   if(RECONVERSE_REGION_CHECKS)
     # a remote origin's second put before the owner re-armed
     region_counter_early_test(count_remote
       "a contribution arrived after the round fired and before the owner re-armed it")
     # the same from a host peer, into the region arena: the peer's own
-    # decrement through the shared area finds the round fired
-    region_counter_early_args_test(count_peer count_remote
-      "travels through shared memory \\(region arena\\).*a contribution arrived after the round fired and before the owner re-armed it"
+    # decrement through the shared area finds the round fired (either line
+    # first, as for detach_all_peer)
+    region_any_order(_pass "${_arena}"
+      "a contribution arrived after the round fired and before the owner re-armed it")
+    region_counter_early_args_test(count_peer count_remote "${_pass}"
       mem=alloc +ipc +region_verbose)
   endif()
 endif()
