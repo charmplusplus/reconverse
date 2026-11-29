@@ -281,21 +281,22 @@ char *createObject(const char *name, size_t bytes, size_t head, int *fd) {
 #endif
 
 // At exit: the owner removes its names, the way the IPC pool does
-// (cmishm.cpp), and every mapping goes. An aborted run leaves its names
-// behind, as it leaves the pool's segments.
+// (cmishm.cpp). An aborted run leaves its names behind, as it leaves the
+// pool's segments. Nothing is unmapped: the kernel unmaps at exit, and
+// exit() called from one PE while others still run (a user's exit(), not
+// ConverseExit, which parks the other ranks first) would leave them
+// faulting in a mapping removed under them, in CmiSchedulerPollIpc or in a
+// contribution through a peer's mapping, and the exit status would be a
+// crash. The fired lists' heads, which every scheduler loop reads, are
+// cleared first, so that the schedulers stop taking from them; a loop that
+// loaded the pointer just before still finds the mapping.
 void atExit() {
+  CmiRegionFiredHeads.store(nullptr, std::memory_order_release);
 #ifndef _WIN32
-  if (char *a = g_area.load(std::memory_order_acquire)) {
-    munmap(a, g_areaBytes);
+  if (g_area.load(std::memory_order_acquire) != nullptr)
     shm_unlink(g_areaName);
-  }
-  if (char *a = g_arena.load(std::memory_order_acquire)) {
-    munmap(a, g_arenaBytes);
+  if (g_arena.load(std::memory_order_acquire) != nullptr)
     shm_unlink(g_arenaName);
-  }
-  for (std::vector<PeerArea> *v : {g_peerAreas, g_peerArenas})
-    for (PeerArea &pa : *v)
-      if (pa.base != nullptr) munmap(pa.base, pa.bytes);
 #endif
 }
 

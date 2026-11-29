@@ -390,15 +390,18 @@ through the network. Two jobs that share `/dev/shm` and whose processes have
 the same pid and process number still collide, as the pool's segments do.
 macOS limits a name to 31 characters; these have at most 26.
 
-The owner unlinks `/cmi<pid>n<node>c` and `/cmi<pid>n<node>r` at exit (an `atexit`
-function, the way the IPC pool's destructor unlinks its segments in
-cmishm.cpp), and every process unmaps its own objects and its mappings of its
-peers'. A run that aborts, or is killed, leaves the names behind, as it
-leaves the pool's segments: on Linux they are files in `/dev/shm`, and on
-macOS they last until a reboot. A later process with the same pid and
-process number removes a name it finds when it creates its own. Peers' mappings stay valid after the
-owner unlinks, until they unmap them; xpmem attachments go when their
-process exits.
+The owner unlinks `/cmi<pid>n<node>c` and `/cmi<pid>n<node>r` at exit (an
+`atexit` function, the way the IPC pool's destructor unlinks its segments in
+cmishm.cpp). It first clears `CmiRegionFiredHeads`, which every scheduler
+loop reads, and it unmaps nothing: the kernel unmaps at exit, and an `exit()`
+called from one PE while the others still run (a user's, not `ConverseExit`,
+which parks the other ranks first) would otherwise leave them faulting in a
+mapping removed under them. A run that aborts, or is killed, leaves the
+names behind, as it leaves the pool's segments: on Linux they are files in
+`/dev/shm`, and on macOS they last until a reboot. A later process with the
+same pid and process number removes a name it finds when it creates its
+own. Peers' mappings stay valid after the owner unlinks, until their process
+exits; xpmem attachments go when their process exits.
 
 ## The paths to another process
 
