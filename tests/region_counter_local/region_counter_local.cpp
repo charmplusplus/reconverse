@@ -1328,9 +1328,11 @@ void startEarly() {
 
 // ---------------------------------------------------- queued_destroying
 // A round fires, and its counter's destroy is called before the counter's
-// message is handled, as rule (1) allows once the round has fired; the
-// destroy cannot complete, since region b, which the counter is paired
-// with, is still live. The message must run no action: the action reads
+// message is handled. The rules do not allow this order (CmiRegionDestroy's
+// rule (1) and CmiCounterDestroy wait for the round's action to start); the
+// case checks what the runtime guarantees anyway. The counter's destroy
+// cannot complete, since region b, which the counter is paired with, is
+// still live. The message must run no action: the action reads
 // region a, whose destroy is called first and completes before the message
 // (the detach notice is urgent), so an action that ran would read freed
 // memory. The step that destroys b is pushed onto the queue the counter's
