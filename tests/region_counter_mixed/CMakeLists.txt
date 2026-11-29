@@ -157,6 +157,50 @@ if(NOT WIN32)
     "(${_arena}.*${_net}|${_net}.*${_arena})" mem=both)
   region_counter_samehost_test(reuse_samehost reuse
     "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=both)
+  # The cases that had run only without +ipc. zero: zero-byte puts and a
+  # zero-byte get through the arena, and the round fired through the
+  # owner's fired list. detach_done: the teardown with detach callbacks
+  # when the host peer's puts, with and without a counter, and its signals
+  # go through shared memory, so that the notices report contributions that
+  # landed in the peer's own thread; in error-checking builds also with the
+  # registrations held and the completions delayed.
+  region_counter_samehost_test(zero_samehost zero "${_arena}" mem=alloc)
+  region_counter_samehost_test(detach_done_samehost detach_done
+    "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=alloc)
+  if(RECONVERSE_REGION_CHECKS)
+    region_counter_samehost_test(detach_done_delay_samehost detach_done
+      "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=alloc
+      +region_test_registration_delay 50 +region_test_completion_delay 50)
+  endif()
+  # qd_remote from a host peer: its signals through the counter area count
+  # nothing, its puts into the test's memory go through the network and
+  # count as there (4), and with mem=alloc its puts through the arena count
+  # nothing either (0).
+  region_counter_samehost_test(qd_remote_samehost qd_remote "${_shsig}")
+  region_counter_samehost_test(qd_remote_samehost_alloc qd_remote
+    "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=alloc)
+  set_tests_properties(region_counter_mixed_qd_remote_samehost PROPERTIES
+    PASS_REGULAR_EXPRESSION "${_shsig}.*qd_remote PASS.*QD balanced at 4")
+  set_tests_properties(region_counter_mixed_qd_remote_samehost_alloc
+    PROPERTIES PASS_REGULAR_EXPRESSION
+    "(${_arena}.*${_shsig}|${_shsig}.*${_arena}).*qd_remote PASS.*QD balanced at 0")
+  # detach_stress through the arena: every cycle's attach maps its handle
+  # to the arena and the counter area, and the handles come back for reuse
+  # after 4096 detaches, which tests the reset of their same-host fields.
+  add_test(NAME region_counter_mixed_detach_stress_samehost
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+            detach_stress +pe 8 +ipc +region_verbose ${_delay})
+  set_tests_properties(region_counter_mixed_detach_stress_samehost PROPERTIES
+    TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_arena}.*detach_stress PASS")
+  # An arena too small for the case's regions: CmiRegionAlloc gives
+  # ordinary memory, the host peer's puts go through the network, and the
+  # notice says so once, without +region_verbose.
+  add_test(NAME region_counter_mixed_mixed_arena_full
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+            mixed mem=alloc +pe 4 +ipc +region_arena_bytes 65536)
+  set_tests_properties(region_counter_mixed_mixed_arena_full PROPERTIES
+    TIMEOUT 120
+    PASS_REGULAR_EXPRESSION "does not fit in the region arena.*mixed PASS")
   if(RECONVERSE_REGION_CHECKS)
     # A destroy while the round a host peer completed is still on the owner
     # PE's fired list: the owner's take of the list is held 1 s
@@ -298,6 +342,13 @@ if(NOT WIN32)
   # refused in every build
   region_counter_early_test(detach_all_remote
     "CmiPut: the owner, PE 0, destroyed this target's region and detached this process")
+  # the same from a host peer, whose puts copy into the region arena: its
+  # transfers through shared memory are counted in flight, so the owner's
+  # detach request either waits for one or makes it abort before the copy
+  # (beginRemote)
+  region_counter_early_args_test(detach_all_peer detach_all_remote
+    "travels through shared memory \\(region arena\\).*CmiPut: the owner, PE 0, destroyed this target's region and detached this process"
+    +ipc +region_verbose)
   if(RECONVERSE_REGION_CHECKS)
     # a remote origin's second put before the owner re-armed
     region_counter_early_test(count_remote

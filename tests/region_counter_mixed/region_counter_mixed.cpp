@@ -39,7 +39,10 @@
     qd_remote  an origin in another process signals and puts 4 times each
               into a counter with no action: its process counts 8 created
               and none processed before they land, and the owner's process
-              counts them processed where they land
+              counts them processed where they land. From a host peer
+              (+ipc), the signals through the counter area count nothing,
+              nor do the puts with mem=alloc, which go through the region
+              arena: they have landed when the call returns
     detach_done  the teardown that CmiRegionDestroy's rule gives for puts
               without a counter and for a counter destroyed before its last
               round fired: the origins (the PEs of the other processes, or
@@ -79,7 +82,9 @@
   mem= chooses the regions' memory: create (CmiRegionCreate of the test's
   own memory, the default), alloc (CmiRegionAlloc) or both. With both,
   mixed, threshold, nocounter and reuse use one region of each kind with
-  the same counter, and get gives every other PE a region of each kind.
+  the same counter, and get gives every other PE a region of each kind;
+  zero, detach_done and qd_remote have one region, CmiRegionAlloc's with
+  alloc or both.
   With +ipc and two processes on one host, CmiRegionAlloc's regions are in
   the owner's region arena, which the other process copies into directly,
   and CmiRegionCreate's are reached through the network in shm mode (through
@@ -759,7 +764,7 @@ void start() {
 // ------------------------------------------------------------------ zero
 namespace zero {
 const int kPieceBytes = 64;
-std::vector<unsigned char> mem;
+Reg reg;
 CmiRegion r;
 CmiCounter c;
 int acks, dones;
@@ -802,8 +807,10 @@ void hooks() {
   g_onCtl = onCtl;
 }
 void start() {
-  mem.assign((size_t)npes() * kPieceBytes, 0);
-  r = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
+  // mem=alloc: from the region arena with +ipc, so that a host peer's
+  // zero-byte puts and get go through shared memory
+  makeReg(reg, (size_t)npes() * kPieceBytes, allocAt(0));
+  r = reg.r;
   c = CmiCounterCreate(npes(), CmiCounterActionFn(onRound, nullptr), 0);
   for (int o = 0; o < npes(); o++) {
     CmiRegionAddPiece(r, (size_t)o * kPieceBytes, kPieceBytes, nullptr, 0);
@@ -959,7 +966,7 @@ void start() {
 namespace ddone {
 const int kPuts = 8, kBytes = 16384;
 const int32_t kBig = 1 << 30;
-std::vector<unsigned char> mem;
+Reg reg;
 std::vector<int> pes;
 CmiRegion r;
 CmiCounter c;
@@ -967,6 +974,30 @@ int acks, dones;
 double started; // on the owner: when start() sent the first OP_GO
 size_t pieceBytes() { return (size_t)kPuts * kBytes; }
 void never(void *, CmiCounter) { fail("the counter fired"); }
+const unsigned char *pieceOf(size_t i) {
+  return reg.mem + 2 * i * pieceBytes();
+}
+bool landed() {
+  for (size_t i = 0; i < pes.size(); i++)
+    for (int k = 0; k < kPuts; k++)
+      for (size_t b = 0; b < (size_t)kBytes; b++)
+        if (pieceOf(i)[(size_t)k * kBytes + b] != pat(k, (int)i, b) ||
+            pieceOf(i)[pieceBytes() + (size_t)k * kBytes + b] !=
+                pat(kPuts + k, (int)i, b))
+          return false;
+  return true;
+}
+void checkAll(const char *when) {
+  char what[96];
+  for (size_t i = 0; i < pes.size(); i++)
+    for (int k = 0; k < kPuts; k++) {
+      snprintf(what, sizeof(what), "a put without a counter, %s", when);
+      expect(pieceOf(i) + (size_t)k * kBytes, k, (int)i, 0, kBytes, what);
+      snprintf(what, sizeof(what), "a put through the counter, %s", when);
+      expect(pieceOf(i) + pieceBytes() + (size_t)k * kBytes, kPuts + k,
+             (int)i, 0, kBytes, what);
+    }
+}
 void destroyed(void *what) {
   // every origin queued its registrations after started and they were held
   // g_regDelayMs before being sent: a destroy that waited for them cannot
@@ -977,14 +1008,9 @@ void destroyed(void *what) {
          "before the registrations could arrive (held %d ms)",
          (const char *)what, ms, g_regDelayMs);
   if (++dones < 2) return;
-  for (size_t i = 0; i < pes.size(); i++)
-    for (int k = 0; k < kPuts; k++) {
-      const unsigned char *p = mem.data() + 2 * i * pieceBytes();
-      expect(p + (size_t)k * kBytes, k, (int)i, 0, kBytes,
-             "a put without a counter, after the destroy");
-      expect(p + pieceBytes() + (size_t)k * kBytes, kPuts + k, (int)i, 0,
-             kBytes, "a put through the counter, after the destroy");
-    }
+  // CmiRegionAlloc's memory is freed when the destroy completes: checked
+  // before it (destroyAll)
+  if (!reg.alloc) checkAll("after the destroy");
   static char what2[256];
   int n = snprintf(what2, sizeof(what2),
                    "origins said done from their detach callbacks; the "
@@ -1023,13 +1049,27 @@ void onCtl(Ctl *m) {
   CmiDetachTargets(v, 2, originDetached, nullptr);
   CmiDetachTarget(aS, originDetached, nullptr);
 }
-void onAck(Ctl *m) {
-  if (m->tag != OP_END || ++acks < (int)pes.size()) return;
+int polls;
+void destroyAll(void *, double) {
+  // CmiRegionAlloc's memory is checked before the destroy frees it: its
+  // puts have landed when CmiPut returns through shared memory, and land at
+  // poll time through the network
+  if (reg.alloc) {
+    if (!landed() && ++polls < 10000) {
+      CcdCallFnAfter(destroyAll, nullptr, 1.0);
+      return;
+    }
+    checkAll("before the destroy");
+  }
   // every origin's notices have been applied: the destroys wait for
   // everything they reported
   CmiRegionDestroy(r, 0, destroyed, (void *)"region");
   // before its last round
   CmiCounterDestroy(c, 0, destroyed, (void *)"counter");
+}
+void onAck(Ctl *m) {
+  if (m->tag != OP_END || ++acks < (int)pes.size()) return;
+  destroyAll(nullptr, 0);
 }
 void hooks() {
   g_onAck = onAck;
@@ -1040,8 +1080,10 @@ void start() {
     if (CmiNumNodes() == 1 ? pe != CmiMyPe() : CmiNodeOf(pe) != CmiMyNode())
       pes.push_back(pe);
   if (pes.empty()) fail("needs two PEs or more");
-  mem.assign(2 * pes.size() * pieceBytes(), 0);
-  r = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
+  // mem=alloc: from the region arena with +ipc, so that a host peer's puts
+  // go through shared memory
+  makeReg(reg, 2 * pes.size() * pieceBytes(), allocAt(0));
+  r = reg.r;
   c = CmiCounterCreate(kBig, CmiCounterActionFn(never, nullptr), 0);
   CmiTarget ts = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
   started = CmiWallTimer();
@@ -1062,7 +1104,7 @@ void start() {
 // ------------------------------------------------------------- qd_remote
 namespace qdr {
 const int kEach = 4, kBytes = 64;
-unsigned char mem[kEach * kBytes];
+Reg reg;
 CmiRegion r;
 CmiCounter c;
 int dones;
@@ -1085,9 +1127,17 @@ void onCtl(Ctl *m) {
       if (rc != CMI_REGION_OK) fail("returned %d", rc);
     }
     // issued, and counted created here; processed only where they land, in
-    // the owner's process (in one process, not counted at all)
+    // the owner's process (in one process, not counted at all). From a host
+    // peer (+ipc), a signal through the owner's counter area, and a put into
+    // the region arena (mem=alloc), have landed when the call returns and
+    // are not counted either; a put into the test's own memory goes through
+    // the network in shm mode (this case is not run in xpmem mode, where it
+    // would go through xpmem)
     long long cr = g_qdCreated.load(), pr = g_qdProcessed.load();
-    long long want = CmiNumNodes() > 1 ? 2 * kEach : 0;
+    bool sameHost = CmiIpcEnabled() && CmiIpcNumPeers() > 1;
+    long long want = 0;
+    if (CmiNumNodes() > 1)
+      want = (sameHost ? 0 : kEach) + (sameHost && allocAt(0) ? 0 : kEach);
     if (cr != want || pr != 0)
       fail("after issuing: created %lld, processed %lld in this process, "
            "expected %lld and 0", cr, pr, want);
@@ -1102,7 +1152,7 @@ void onCtl(Ctl *m) {
       return;
     }
     for (int i = 0; i < kEach; i++)
-      expect(mem + (size_t)i * kBytes, 0, i, 0, kBytes, "a put");
+      expect(reg.mem + (size_t)i * kBytes, 0, i, 0, kBytes, "a put");
     sendOp(originPe(), OP_END, 0, nullptr, 0);
   }
 }
@@ -1119,7 +1169,8 @@ void hooks() {
   g_onCtl = onCtl;
 }
 void start() {
-  r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
+  makeReg(reg, (size_t)kEach * kBytes, allocAt(0));
+  r = reg.r;
   c = CmiCounterCreate(2 * kEach, CmiCounterActionNone(), 0);
   CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, c);
   sendOp(originPe(), OP_GO, 0, &t, 0);
