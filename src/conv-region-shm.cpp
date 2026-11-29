@@ -79,6 +79,8 @@ std::atomic<char *> g_area{nullptr};
 size_t g_areaBytes = 0;
 bool g_areaTried = false;
 char g_areaName[32];
+// The objects' descriptors, kept open on Linux for reserve(); -1 elsewhere.
+int g_areaFd = -1, g_arenaFd = -1;
 
 // The region arena (CmiRegionAlloc where the process has host peers): one
 // object, /cmi<pid>r, of +region_arena_bytes of address space, which host
@@ -101,8 +103,29 @@ bool g_arenaTried = false, g_arenaFullNoticed = false;
 char g_arenaName[32];
 std::map<size_t, size_t> *g_arenaFree = nullptr; // offset to length
 
+// Puts [off, off + len) back on the arena's free list, merged with its
+// neighbours. Under g_lock.
+void arenaRelease(size_t off, size_t len) {
+  g_arenaUsed -= len;
+  auto next = g_arenaFree->lower_bound(off);
+  if (next != g_arenaFree->end() && off + len == next->first) {
+    len += next->second;
+    next = g_arenaFree->erase(next);
+  }
+  if (next != g_arenaFree->begin()) {
+    auto prev = std::prev(next);
+    if (prev->first + prev->second == off) {
+      prev->second += len;
+      return;
+    }
+  }
+  (*g_arenaFree)[off] = len;
+}
+
 bool g_atExit = false;
 bool g_xpmemNoticed = false;
+std::atomic<bool> g_areaWarned{false}, g_areaPageWarned{false};
+std::atomic<bool> g_arenaWarned{false}, g_arenaReserveWarned{false};
 
 // A host peer's counter area or region arena, as this process maps it;
 // opened the first time this process attaches to a target that names it,
@@ -136,6 +159,19 @@ void notice(const char *fmt, ...) {
   CmiPrintf("Reconverse> regions: %s\n", s);
 }
 
+// A notice that the program runs on a slower path than it asked for, or
+// that something failed: printed in every build the first time for its
+// flag, and every time under +region_verbose.
+void warn(std::atomic<bool> &once, const char *fmt, ...) {
+  if (once.exchange(true) && !g_verbose) return;
+  char s[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(s, sizeof(s), fmt, ap);
+  va_end(ap);
+  CmiError("Reconverse> regions: %s\n", s);
+}
+
 void atExit();
 
 void registerAtExit() {
@@ -144,33 +180,65 @@ void registerAtExit() {
   atexit(atExit);
 }
 
+// Reserves the memory of [off, off + bytes) of one of this process's
+// objects; 0, or the error (ENOSPC when /dev/shm is full). On Linux the
+// object is a file in tmpfs, which ftruncate only sizes: a page is allocated
+// when first touched, and if /dev/shm is full then (a container's default
+// 64 MiB, say) the touch is a SIGBUS, with no message. posix_fallocate
+// allocates the pages now, or fails, so that the caller can fall back
+// instead. Elsewhere it does nothing: on macOS a POSIX shared-memory object
+// is anonymous memory, not a file of a size-limited file system, so a touch
+// does not fail for want of space, and posix_fallocate does not exist
+// there.
+int reserve(int fd, size_t off, size_t bytes) {
+#if defined(__linux__)
+  int e;
+  do {
+    e = posix_fallocate(fd, (off_t)off, (off_t)bytes);
+  } while (e == EINTR);
+  return e;
+#else
+  (void)fd;
+  (void)off;
+  (void)bytes;
+  return 0;
+#endif
+}
+
 #ifndef _WIN32
-// Creates and maps this process's object of the given name and size; null,
-// with errno, if it cannot. A name left by an earlier process with this pid
-// (an aborted run) is removed first: no live process can own it.
-char *createObject(const char *name, size_t bytes) {
-  int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
-  if (fd < 0 && errno == EEXIST) {
+// Creates and maps this process's object of the given name and size, and
+// reserves its first `head` bytes, which the caller writes at once; null,
+// with errno, if it cannot. *fd receives the descriptor on Linux, for later
+// reservations, and -1 elsewhere, where it is closed. A name left by an
+// earlier process with this pid (an aborted run) is removed first: no live
+// process can own it.
+char *createObject(const char *name, size_t bytes, size_t head, int *fd) {
+  *fd = -1;
+  int f = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (f < 0 && errno == EEXIST) {
     shm_unlink(name);
-    fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    f = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
   }
-  if (fd < 0) return nullptr;
-  // pages are allocated when first written, so the size is address space
-  if (ftruncate(fd, (off_t)bytes) != 0) {
-    int e = errno;
-    close(fd);
+  if (f < 0) return nullptr;
+  // pages are allocated when first written (or reserved), so the size is
+  // address space
+  int e = ftruncate(f, (off_t)bytes) != 0 ? errno : reserve(f, 0, head);
+  void *p = MAP_FAILED;
+  if (e == 0) {
+    p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+    if (p == MAP_FAILED) e = errno;
+  }
+  if (e != 0) {
+    close(f);
     shm_unlink(name);
     errno = e;
     return nullptr;
   }
-  void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  int e = errno;
-  close(fd);
-  if (p == MAP_FAILED) {
-    shm_unlink(name);
-    errno = e;
-    return nullptr;
-  }
+#if defined(__linux__)
+  *fd = f;
+#else
+  close(f);
+#endif
   return static_cast<char *>(p);
 }
 #endif
@@ -363,12 +431,17 @@ void *arenaAlloc(size_t bytes) {
     g_arenaTried = true;
     areaName(g_arenaName, sizeof(g_arenaName), g_pid, 'r');
     size_t total = page + roundUp(g_arenaLimit, page);
-    char *a = createObject(g_arenaName, total);
+    // the header page is reserved now; each allocation reserves its own
+    // range when it is handed out (reserve), since reserving the whole
+    // arena here would take +region_arena_bytes of /dev/shm from every
+    // process with +ipc, whether or not it calls CmiRegionAlloc
+    char *a = createObject(g_arenaName, total, page, &g_arenaFd);
     if (a == nullptr) {
-      notice("the region arena %s (%zu bytes of address space, "
-             "+region_arena_bytes) could not be made (%s); CmiRegionAlloc "
-             "uses ordinary memory, which host peers reach through the "
-             "network", g_arenaName, total, strerror(errno));
+      warn(g_arenaWarned,
+           "the region arena %s (%zu bytes of address space, "
+           "+region_arena_bytes) could not be made (%s); CmiRegionAlloc "
+           "uses ordinary memory, which host peers reach through the "
+           "network", g_arenaName, total, strerror(errno));
     } else {
       auto *h = new (a) ArenaHeader();
       h->ownerBase = (uint64_t)(uintptr_t)a;
@@ -383,21 +456,38 @@ void *arenaAlloc(size_t bytes) {
   }
   if (char *a = g_arena.load(std::memory_order_relaxed)) {
     // first fit
+    size_t off = 0;
+    bool found = false;
     for (auto it = g_arenaFree->begin(); it != g_arenaFree->end(); ++it) {
       if (it->second < need) continue;
-      size_t off = it->first, len = it->second;
+      off = it->first;
+      size_t len = it->second;
       g_arenaFree->erase(it);
       if (len > need) (*g_arenaFree)[off + need] = len - need;
       g_arenaUsed += need;
-      out = a + off;
+      found = true;
       break;
     }
-    if (out == nullptr && !g_arenaFullNoticed) {
-      g_arenaFullNoticed = true;
-      notice("a CmiRegionAlloc of %zu bytes does not fit in the region arena "
-             "(%zu of %zu bytes in use, +region_arena_bytes); such regions "
-             "are ordinary memory, which host peers reach through the "
-             "network", bytes, g_arenaUsed, g_arenaBytes - page);
+    if (!found) {
+      if (!g_arenaFullNoticed) {
+        g_arenaFullNoticed = true;
+        notice("a CmiRegionAlloc of %zu bytes does not fit in the region "
+               "arena (%zu of %zu bytes in use, +region_arena_bytes); such "
+               "regions are ordinary memory, which host peers reach through "
+               "the network", bytes, g_arenaUsed, g_arenaBytes - page);
+      }
+    } else if (int e = reserve(g_arenaFd, off, need)) {
+      // the range's memory, so that a full /dev/shm gives ordinary memory
+      // here rather than a SIGBUS at the first touch; a range freed before
+      // keeps its pages, and reserving it again costs nothing
+      arenaRelease(off, need);
+      warn(g_arenaReserveWarned,
+           "the memory of a CmiRegionAlloc of %zu bytes could not be "
+           "reserved in the region arena %s (%s; is /dev/shm full?); such "
+           "regions are ordinary memory, which host peers reach through the "
+           "network", bytes, g_arenaName, strerror(e));
+    } else {
+      out = a + off;
     }
   }
   CmiUnlock(g_lock);
@@ -412,21 +502,7 @@ void arenaFree(void *p, size_t bytes) {
   size_t len = roundUp(bytes, pageBytes());
   size_t off = (size_t)((char *)p - a);
   CmiLock(g_lock);
-  g_arenaUsed -= len;
-  auto next = g_arenaFree->lower_bound(off);
-  if (next != g_arenaFree->end() && off + len == next->first) {
-    len += next->second;
-    next = g_arenaFree->erase(next);
-  }
-  if (next != g_arenaFree->begin()) {
-    auto prev = std::prev(next);
-    if (prev->first + prev->second == off) {
-      prev->second += len;
-      CmiUnlock(g_lock);
-      return;
-    }
-  }
-  (*g_arenaFree)[off] = len;
+  arenaRelease(off, len);
   CmiUnlock(g_lock);
 }
 
@@ -444,12 +520,15 @@ bool ensureCounterArea() {
     AreaHeader h;
     layout(h, (uint32_t)CmiMyNodeSize(), g_linesPerRank);
     areaName(g_areaName, sizeof(g_areaName), g_pid, 'c');
-    char *a = createObject(g_areaName, h.totalBytes);
+    // the header and the fired lists' heads, which the scheduler reads, are
+    // reserved now; each chunk page when the owner PE takes it (areaChunk)
+    char *a = createObject(g_areaName, h.totalBytes, h.linesOffset, &g_areaFd);
     if (a == nullptr) {
-      notice("the shared counter area %s (%zu bytes of address space) could "
-             "not be made (%s); host peers reach this process's counters "
-             "through the network", g_areaName, (size_t)h.totalBytes,
-             strerror(errno));
+      warn(g_areaWarned,
+           "the shared counter area %s (%zu bytes of address space) could "
+           "not be made (%s); host peers reach this process's counters "
+           "through the network", g_areaName, (size_t)h.totalBytes,
+           strerror(errno));
     } else {
       auto *hdr = new (a) AreaHeader();
       hdr->nRanks = h.nRanks;
@@ -476,26 +555,45 @@ bool ensureCounterArea() {
 #endif
 }
 
-CounterLine *areaLines(int rank, uint32_t chunk) {
+} // namespace cmi_region
+
+namespace {
+
+// A rank's chunk page of lines (or of region slots) in the area, its memory
+// reserved; null without the area, or if the page could not be reserved
+// (reserve), and the chunk is then private memory, which host peers reach
+// through the network. The owner PE calls this once per chunk.
+char *areaChunk(int rank, uint32_t chunk, bool lines) {
   char *a = g_area.load(std::memory_order_acquire);
   if (a == nullptr) return nullptr;
   auto *h = reinterpret_cast<AreaHeader *>(a);
-  size_t off = (size_t)chunk * pageBytes();
-  if (rank < 0 || (uint32_t)rank >= h->nRanks || off >= h->sliceBytes)
+  size_t page = pageBytes();
+  size_t off = (size_t)chunk * page;
+  size_t each = lines ? h->sliceBytes : h->slotsBytes;
+  if (rank < 0 || (uint32_t)rank >= h->nRanks || off >= each) return nullptr;
+  off += (lines ? h->linesOffset : h->slotsOffset) + (size_t)rank * each;
+  if (int e = reserve(g_areaFd, off, page)) {
+    warn(g_areaPageWarned,
+         "a page of the shared counter area %s could not be reserved (%s; "
+         "is /dev/shm full?); the %s of PE %d in it are private memory, and "
+         "host peers reach them through the network", g_areaName,
+         strerror(e), lines ? "counters" : "region slots",
+         CmiNodeFirst(CmiMyNode()) + rank);
     return nullptr;
-  return reinterpret_cast<CounterLine *>(a + h->linesOffset +
-                                         (size_t)rank * h->sliceBytes + off);
+  }
+  return a + off;
+}
+
+} // namespace
+
+namespace cmi_region {
+
+CounterLine *areaLines(int rank, uint32_t chunk) {
+  return reinterpret_cast<CounterLine *>(areaChunk(rank, chunk, true));
 }
 
 RegionSlot *areaSlots(int rank, uint32_t chunk) {
-  char *a = g_area.load(std::memory_order_acquire);
-  if (a == nullptr) return nullptr;
-  auto *h = reinterpret_cast<AreaHeader *>(a);
-  size_t off = (size_t)chunk * pageBytes();
-  if (rank < 0 || (uint32_t)rank >= h->nRanks || off >= h->slotsBytes)
-    return nullptr;
-  return reinterpret_cast<RegionSlot *>(a + h->slotsOffset +
-                                        (size_t)rank * h->slotsBytes + off);
+  return reinterpret_cast<RegionSlot *>(areaChunk(rank, chunk, false));
 }
 
 bool inCounterArea(const void *p) {

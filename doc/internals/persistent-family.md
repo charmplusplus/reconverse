@@ -110,16 +110,28 @@ and `CmiIpcNumPeers() > 1`) creates, at its first `CmiCounterCreate` or
 - per rank, its 65536 region slots (landed count and generation, 16 bytes
   each).
 
-It is sized with `ftruncate` and mapped `MAP_SHARED`; on Linux (tmpfs) and on
-macOS pages are allocated when first written, so a PE with 100 counters uses
-two pages of it. The header records the layout (ranks, line and slot sizes,
-slice and slot offsets), and is published by storing its magic last. From then on,
+It is sized with `ftruncate` and mapped `MAP_SHARED`; pages are allocated
+when first written, so a PE with 100 counters uses two pages of it. On Linux
+the object is a file in tmpfs (`/dev/shm`), which may be small (64 MiB by
+default in a Docker or Kubernetes container), and a first write to a page
+that tmpfs cannot allocate is a SIGBUS, with no message. So, on Linux, the
+memory is reserved with `posix_fallocate` before it is written: the header
+and the fired lists' heads when the area is made, and each chunk page of
+lines or region slots when the owner PE takes it (`areaLines`,
+`areaSlots`). If the area cannot be made or reserved, host peers use the
+network; if a chunk page cannot be reserved, that chunk is private memory
+and its targets do not get `kTargetCountShared` (below). Each failure prints
+a notice once in every build. On macOS a POSIX shared-memory object is
+anonymous memory, not a file of a size-limited file system, so nothing is
+reserved there (and `posix_fallocate` does not exist). The header records
+the layout (ranks, line and slot sizes, slice and slot offsets), and is
+published by storing its magic last. From then on,
 the chunk tables of the owner's PEs point into the area, at the place fixed
 by (rank, index), so a line's place in the area is known from the target
 alone. A line or region slot made before the area existed stays private,
-and a target that names one does not get `kTargetCountShared`; with the area made at the first counter or
-region, that happens only if making the area failed, which
-`+region_verbose` reports.
+and a target that names one does not get `kTargetCountShared`; with the area
+made at the first counter or region, that happens only if making the area,
+or reserving a chunk page of it, failed, which a notice reports.
 
 A host peer opens the area by name (`O_RDWR`, no create) the first time it
 attaches to a target of that process with `kTargetCountShared`, under the
@@ -297,11 +309,17 @@ first allocation, of `+region_arena_bytes` of address space (256 MiB by
 default; pages are allocated when touched; 0 for no arena). Allocations are
 page-aligned, first fit from a free list kept in the owner's own memory
 (offsets and lengths, merged with their neighbours when freed), under the
-module's lock, since `CmiRegionAlloc` is a setup call. Memory goes back when
-the region's destroy completes; its pages stay allocated in the object for
-the next allocation there. An allocation that does not fit, or any when the
-arena could not be made, is ordinary memory, as without `+ipc`, with a
-one-time notice under `+region_verbose`; host peers then use the network.
+module's lock, since `CmiRegionAlloc` is a setup call. On Linux an
+allocation's range is reserved with `posix_fallocate` when it is handed out,
+for the reason given for the counter area, and the header page when the
+arena is made; reserving the whole arena at creation would take
+`+region_arena_bytes` of `/dev/shm` from every process with `+ipc`, whether
+or not it calls `CmiRegionAlloc`. Memory goes back when the region's destroy
+completes; its pages stay allocated in the object for the next allocation
+there. An allocation that does not fit, or whose range cannot be reserved
+(ENOSPC: `/dev/shm` is full), or any when the arena could not be made, is
+ordinary memory, as without `+ipc`, with a notice the first time; host peers
+then use the network.
 This is not the IPC message segment either, for the same capacity reason as
 the counter area (an earlier version of design 3.2 proposed the segment).
 

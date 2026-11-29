@@ -181,7 +181,9 @@ CounterLine *allocLine(PeState *ps, uint32_t index) {
   CounterLine *chunk = slot.load(std::memory_order_relaxed);
   if (chunk == nullptr) {
     // a page of the shared counter area where the process has one (design
-    // 5.1), at a place fixed by (rank, index), so that host peers find it
+    // 5.1), at a place fixed by (rank, index), so that host peers find it;
+    // private memory without the area or if the page could not be reserved,
+    // and targets of its lines then do not get kTargetCountShared
     chunk = areaLines(ps->rank, index / g_linesPerChunk);
     if (chunk == nullptr) {
       size_t page = std::max<size_t>(CmiGetPageSize(), CMI_CACHE_LINE_SIZE);
@@ -1208,7 +1210,7 @@ void *CmiRegionAlloc(size_t bytes, CmiMemKind kind, int devId, int flags,
   if (bytes == 0) CmiAbort("CmiRegionAlloc: a region of 0 bytes\n");
   // where the process has host peers, from the region arena, which they
   // map: they copy into it directly (design 6). Ordinary memory otherwise,
-  // or when the arena is full.
+  // or when the arena is full or its memory could not be reserved.
   void *base = arenaAlloc(bytes);
   bool inArena = base != nullptr;
   if (base == nullptr)

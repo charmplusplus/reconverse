@@ -235,7 +235,8 @@ _Static_assert(sizeof(CmiTarget) == 160, "CmiTarget is 160 bytes");
    CmiRegionCreate takes the program's memory; CmiRegionAlloc allocates it,
    page-aligned from the process's shared region arena (+region_arena_bytes)
    where the process has host peers with +ipc, so that they copy into it
-   directly, and from ordinary memory otherwise or when the arena is full. */
+   directly, and from ordinary memory otherwise, or when the arena is full
+   or (on Linux) /dev/shm cannot hold the region, with a notice. */
 CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
                           int flags);
 /* Allocates the memory too, and returns it; *out receives the region (out

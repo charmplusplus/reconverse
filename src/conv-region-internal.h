@@ -243,14 +243,17 @@ bool hostPeers();
 // This process's shared counter area, made on first use where it has host
 // peers; false where it has none or the area could not be made.
 bool ensureCounterArea();
-// The area's page for one chunk of a rank's lines, or of its region slots;
-// null without the area.
+// The area's page for one chunk of a rank's lines, or of its region slots,
+// its memory reserved (on Linux, where a full /dev/shm would otherwise be a
+// SIGBUS at the first touch); null without the area, or if the page could
+// not be reserved. The owner PE calls these once per chunk.
 CounterLine *areaLines(int rank, uint32_t chunk);
 RegionSlot *areaSlots(int rank, uint32_t chunk);
 bool inCounterArea(const void *p);
 // This process's region arena (CmiRegionAlloc where it has host peers):
-// page-aligned memory for bytes, or null if there is no arena or it does not
-// fit; arenaFree returns it.
+// page-aligned memory for bytes, reserved, or null if there is no arena, it
+// does not fit, or its memory could not be reserved (/dev/shm full);
+// arenaFree returns it.
 void *arenaAlloc(size_t bytes);
 void arenaFree(void *p, size_t bytes);
 // The head of a rank's fired list in this process's area (design 5.3): the
