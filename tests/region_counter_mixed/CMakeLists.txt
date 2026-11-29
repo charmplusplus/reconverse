@@ -131,17 +131,42 @@ endforeach()
 set(_arena "travels through shared memory \\(region arena\\)")
 set(_net "travels (as a put with signal|in one message with its signal)")
 set(_shsig "a CmiSignal to process 0 decrements the counter through shared memory")
-function(region_counter_samehost_test name case pattern)
+# The verbose lines come from the host peer (process 1) and the PASS line
+# from process 0. The launcher relays each process's output separately, so
+# the PASS line can come before, between or after them (in CI, qd_remote,
+# which takes 0.2 s, printed it first). region_any_order(out a b [c]) sets
+# out to a pattern that matches a, b and c in any order.
+function(region_any_order out)
+  list(LENGTH ARGN n)
+  if(n EQUAL 2)
+    list(GET ARGN 0 a)
+    list(GET ARGN 1 b)
+    set(r "(${a}.*${b}|${b}.*${a})")
+  elseif(n EQUAL 3)
+    list(GET ARGN 0 a)
+    list(GET ARGN 1 b)
+    list(GET ARGN 2 c)
+    set(r "(${a}.*${b}.*${c}|${a}.*${c}.*${b}|${b}.*${a}.*${c}")
+    string(APPEND r "|${b}.*${c}.*${a}|${c}.*${a}.*${b}|${c}.*${b}.*${a})")
+  else()
+    message(FATAL_ERROR "region_any_order takes 2 or 3 patterns, not ${n}")
+  endif()
+  set(${out} "${r}" PARENT_SCOPE)
+endfunction()
+# lines: the verbose lines the case must print, as a list of one or two
+# patterns.
+function(region_counter_samehost_test name case lines)
   add_test(NAME region_counter_mixed_${name}
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
             $<TARGET_FILE:region_counter_mixed> ${case} +pe 4 +ipc
             +region_verbose ${ARGN})
+  region_any_order(_pass ${lines} "${case} PASS")
   set_tests_properties(region_counter_mixed_${name} PROPERTIES TIMEOUT 120
-    PASS_REGULAR_EXPRESSION "${pattern}.*${case} PASS")
+    PASS_REGULAR_EXPRESSION "${_pass}")
 endfunction()
 if(NOT WIN32)
-  region_counter_samehost_test(mixed_samehost mixed
-    "(${_arena}.*${_net}|${_net}.*${_arena})" mem=both)
+  region_counter_samehost_test(mixed_samehost mixed "${_arena};${_net}"
+    mem=both)
   region_counter_samehost_test(mixed_samehost_alloc mixed "${_arena}" mem=alloc)
   region_counter_samehost_test(mixed_samehost_create mixed "${_net}")
   set_tests_properties(region_counter_mixed_mixed_samehost_alloc PROPERTIES
@@ -154,9 +179,9 @@ if(NOT WIN32)
   region_counter_samehost_test(get_samehost get
     "reads through shared memory \\(region arena\\)" mem=both)
   region_counter_samehost_test(nocounter_samehost nocounter
-    "(${_arena}.*${_net}|${_net}.*${_arena})" mem=both)
-  region_counter_samehost_test(reuse_samehost reuse
-    "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=both)
+    "${_arena};${_net}" mem=both)
+  region_counter_samehost_test(reuse_samehost reuse "${_arena};${_shsig}"
+    mem=both)
   # The cases that had run only without +ipc. zero: zero-byte puts and a
   # zero-byte get through the arena, and the round fired through the
   # owner's fired list. detach_done: the teardown with detach callbacks
@@ -166,10 +191,10 @@ if(NOT WIN32)
   # registrations held and the completions delayed.
   region_counter_samehost_test(zero_samehost zero "${_arena}" mem=alloc)
   region_counter_samehost_test(detach_done_samehost detach_done
-    "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=alloc)
+    "${_arena};${_shsig}" mem=alloc)
   if(RECONVERSE_REGION_CHECKS)
     region_counter_samehost_test(detach_done_delay_samehost detach_done
-      "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=alloc
+      "${_arena};${_shsig}" mem=alloc
       +region_test_registration_delay 50 +region_test_completion_delay 50)
   endif()
   # qd_remote from a host peer: its signals through the counter area count
@@ -178,29 +203,33 @@ if(NOT WIN32)
   # nothing either (0).
   region_counter_samehost_test(qd_remote_samehost qd_remote "${_shsig}")
   region_counter_samehost_test(qd_remote_samehost_alloc qd_remote
-    "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=alloc)
+    "${_arena};${_shsig}" mem=alloc)
+  region_any_order(_pass "${_shsig}"
+    "qd_remote PASS[^\n]*QD balanced at 4[^0-9]")
   set_tests_properties(region_counter_mixed_qd_remote_samehost PROPERTIES
-    PASS_REGULAR_EXPRESSION "${_shsig}.*qd_remote PASS.*QD balanced at 4")
+    PASS_REGULAR_EXPRESSION "${_pass}")
+  region_any_order(_pass "${_arena}" "${_shsig}"
+    "qd_remote PASS[^\n]*QD balanced at 0[^0-9]")
   set_tests_properties(region_counter_mixed_qd_remote_samehost_alloc
-    PROPERTIES PASS_REGULAR_EXPRESSION
-    "(${_arena}.*${_shsig}|${_shsig}.*${_arena}).*qd_remote PASS.*QD balanced at 0")
+    PROPERTIES PASS_REGULAR_EXPRESSION "${_pass}")
   # detach_stress through the arena: every cycle's attach maps its handle
   # to the arena and the counter area, and the handles come back for reuse
   # after 4096 detaches, which tests the reset of their same-host fields.
   add_test(NAME region_counter_mixed_detach_stress_samehost
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
             detach_stress +pe 8 +ipc +region_verbose ${_delay})
+  region_any_order(_pass "${_arena}" "detach_stress PASS")
   set_tests_properties(region_counter_mixed_detach_stress_samehost PROPERTIES
-    TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_arena}.*detach_stress PASS")
+    TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
   # An arena too small for the case's regions: CmiRegionAlloc gives
   # ordinary memory, the host peer's puts go through the network, and the
   # notice says so once, without +region_verbose.
   add_test(NAME region_counter_mixed_mixed_arena_full
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
             mixed mem=alloc +pe 4 +ipc +region_arena_bytes 65536)
+  region_any_order(_pass "does not fit in the region arena" "mixed PASS")
   set_tests_properties(region_counter_mixed_mixed_arena_full PROPERTIES
-    TIMEOUT 120
-    PASS_REGULAR_EXPRESSION "does not fit in the region arena.*mixed PASS")
+    TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
   if(RECONVERSE_REGION_CHECKS)
     # A destroy while the round a host peer completed is still on the owner
     # PE's fired list: the owner's take of the list is held 1 s
@@ -284,7 +313,7 @@ if(RECONVERSE_ENABLE_COMM_LCI2)
   # either size.
   if(NOT WIN32)
     region_counter_samehost_test(threshold_samehost threshold
-      "(${_arena}.*${_net}|${_net}.*${_arena})" mem=both
+      "${_arena};${_net}" mem=both
       +lci_put_signal_emulate rounds=200)
   endif()
 endif()
