@@ -125,7 +125,7 @@ constexpr size_t kDefaultArenaBytes = (size_t)256 << 20;
 size_t g_arenaLimit = kDefaultArenaBytes;
 std::atomic<char *> g_arena{nullptr};
 size_t g_arenaBytes = 0, g_arenaUsed = 0;
-bool g_arenaTried = false, g_arenaFullNoticed = false;
+bool g_arenaTried = false;
 char g_arenaName[32];
 std::map<size_t, size_t> *g_arenaFree = nullptr; // offset to length
 
@@ -149,8 +149,9 @@ void arenaRelease(size_t off, size_t len) {
 }
 
 bool g_atExit = false;
-bool g_xpmemNoticed = false;
-std::atomic<bool> g_peerOwnerWarned{false};
+std::atomic<bool> g_peerOwnerWarned{false}, g_peerOpenWarned{false};
+std::atomic<bool> g_peerHeaderWarned{false}, g_arenaFullWarned{false};
+std::atomic<bool> g_xpmemWarned{false};
 std::atomic<bool> g_areaWarned{false}, g_areaPageWarned{false};
 std::atomic<bool> g_arenaWarned{false}, g_arenaReserveWarned{false};
 
@@ -192,16 +193,6 @@ bool areaName(char *out, size_t n, uint32_t pid, int node, char kind) {
     return false;
   }
   return true;
-}
-
-void notice(const char *fmt, ...) {
-  if (!g_verbose) return;
-  char s[512];
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(s, sizeof(s), fmt, ap);
-  va_end(ap);
-  CmiPrintf("Reconverse> regions: %s\n", s);
 }
 
 // A notice that the program runs on a slower path than it asked for, or
@@ -350,9 +341,10 @@ PeerArea *peerArea(int node, uint32_t pid) {
                 ? openObject(name, &bytes)
                 : nullptr;
   if (p == nullptr) {
-    notice("process %d's shared counter area %s could not be opened (%s); "
-           "this process reaches its counters through the network", node,
-           name, strerror(errno));
+    warn(g_peerOpenWarned,
+         "process %d's shared counter area %s could not be opened (%s); "
+         "this process reaches its counters through the network for the "
+         "rest of the run", node, name, strerror(errno));
     return nullptr;
   }
   auto *h = reinterpret_cast<const AreaHeader *>(p);
@@ -361,9 +353,10 @@ PeerArea *peerArea(int node, uint32_t pid) {
       h->totalBytes != bytes || h->lineBytes != sizeof(CounterLine) ||
       h->slotBytes != sizeof(RegionSlot) || !layoutOk(h)) {
     munmap(p, bytes);
-    notice("process %d's shared counter area %s is not one this build "
-           "made; this process reaches its counters through the network",
-           node, name);
+    warn(g_peerHeaderWarned,
+         "process %d's shared counter area %s is not one this build made; "
+         "this process reaches its counters through the network", node,
+         name);
     return nullptr;
   }
   if (h->ownerPid != pid || h->ownerNode != node) {
@@ -400,9 +393,10 @@ PeerArea *peerArena(int node, uint32_t pid) {
                 ? openObject(name, &bytes)
                 : nullptr;
   if (p == nullptr) {
-    notice("process %d's region arena %s could not be opened (%s); this "
-           "process reaches its regions through the network", node, name,
-           strerror(errno));
+    warn(g_peerOpenWarned,
+         "process %d's region arena %s could not be opened (%s); this "
+         "process reaches its regions through the network for the rest of "
+         "the run", node, name, strerror(errno));
     return nullptr;
   }
   auto *h = reinterpret_cast<const ArenaHeader *>(p);
@@ -411,8 +405,9 @@ PeerArea *peerArena(int node, uint32_t pid) {
       h->bytes != bytes || h->dataOffset < sizeof(ArenaHeader) ||
       h->dataOffset > bytes) {
     munmap(p, bytes);
-    notice("process %d's region arena %s is not one this build made; this "
-           "process reaches its regions through the network", node, name);
+    warn(g_peerHeaderWarned,
+         "process %d's region arena %s is not one this build made; this "
+         "process reaches its regions through the network", node, name);
     return nullptr;
   }
   if (h->ownerPid != pid || h->ownerNode != node) {
@@ -542,13 +537,12 @@ void *arenaAlloc(size_t bytes) {
       break;
     }
     if (!found) {
-      if (!g_arenaFullNoticed) {
-        g_arenaFullNoticed = true;
-        notice("a CmiRegionAlloc of %zu bytes does not fit in the region "
-               "arena (%zu of %zu bytes in use, +region_arena_bytes); such "
-               "regions are ordinary memory, which host peers reach through "
-               "the network", bytes, g_arenaUsed, g_arenaBytes - page);
-      }
+      // a large drop in speed for host peers' puts into such a region
+      warn(g_arenaFullWarned,
+           "a CmiRegionAlloc of %zu bytes does not fit in the region arena "
+           "(%zu of %zu bytes in use, +region_arena_bytes); such regions are "
+           "ordinary memory, which host peers reach through the network",
+           bytes, g_arenaUsed, g_arenaBytes - page);
     } else if (int e = reserve(g_arenaFd, off, need)) {
       // the range's memory, so that a full /dev/shm gives ordinary memory
       // here rather than a SIGBUS at the first touch; a range freed before
@@ -734,11 +728,11 @@ void attachSameHost(CmiAttachmentRec *a) {
       a->peerPiece = p;
       a->xpmem = att;
       a->peerData = kDataXpmem;
-    } else if (!g_xpmemNoticed) {
-      g_xpmemNoticed = true;
-      notice("xpmem could not attach %llu bytes of process %d's memory (%s); "
-             "this process reaches such regions through the network",
-             (unsigned long long)t.pieceBytes, t.ownerNode, strerror(errno));
+    } else {
+      warn(g_xpmemWarned,
+           "xpmem could not attach %llu bytes of process %d's memory (%s); "
+           "this process reaches such regions through the network",
+           (unsigned long long)t.pieceBytes, t.ownerNode, strerror(errno));
     }
   }
   CmiUnlock(g_lock);

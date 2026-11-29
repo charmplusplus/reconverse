@@ -139,8 +139,17 @@ attaches to a target of that process with `kTargetCountShared`, under the
 module's lock, checks the header (its magic, the line and slot sizes, the
 object's size, its maker, and that every offset of the layout lies inside the
 object, since the peer computes every line, head and slot from them), and
-keeps the mapping until exit, one per owner process. If the open fails, its attachments use the network, with a
-notice under `+region_verbose`. The words are `std::atomic` and lock-free,
+keeps the mapping until exit, one per owner process. If the open or a check fails, its attachments use the network
+for the rest of the run (the failure is kept, a transient one such as EMFILE
+included), with a notice.
+
+Every way that a shared-memory path is not taken where it could have been
+prints a notice on stderr, once per kind of failure in every build and each
+time under `+region_verbose`: the area or the arena could not be made, a
+chunk page or an arena range could not be reserved, a peer's object could not
+be opened or failed its checks, an allocation did not fit the arena, an xpmem
+attachment failed. Each sends the transfers concerned through the network
+instead, a large drop in speed between processes on one host. The words are `std::atomic` and lock-free,
 hence address-free (static_asserts in `conv-region-internal.h`), so the
 peer's mapping at another address works (design 5.2). The area is not part of
 the IPC message segment: that segment is 8 MiB by default and already

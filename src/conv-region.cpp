@@ -953,7 +953,8 @@ void CmiRegionNodeInit(char **argv) {
                       "30; 0: never)");
   g_verbose = CmiGetArgFlagDesc(argv, "+region_verbose",
                                 "say how a CmiPut to another process travels, "
-                                "the first time each way is used");
+                                "the first time each way is used, and each "
+                                "time a shared-memory way is not used");
   // -1 where the backend takes no more handlers: CmiSignal then sends a
   // Converse message
   g_signalAm = comm_backend::registerAmHandler(signalAmHandler);
