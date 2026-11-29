@@ -102,8 +102,9 @@ bool CmiIpcUsesXpmem(void);
 // With xpmem: maps the pages holding [addr, addr + bytes) of host peer
 // node's address space into this process (xpmem_attach, through the access
 // id of the segment the pool exported). Returns this process's address of
-// addr and sets *attachment for CmiIpcXpmemDetach; null without xpmem or
-// when xpmem refuses. Thread-safe.
+// addr and sets *attachment for CmiIpcXpmemDetach; null without xpmem, when
+// the pool holds no access id for node, or when xpmem_attach refuses (only
+// this last sets errno). Thread-safe.
 void *CmiIpcXpmemAttach(int node, uintptr_t addr, size_t bytes,
                         void **attachment);
 void CmiIpcXpmemDetach(void *attachment);

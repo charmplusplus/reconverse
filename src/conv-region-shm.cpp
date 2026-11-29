@@ -722,8 +722,12 @@ void attachSameHost(CmiAttachmentRec *a) {
     // segment exports whole (design 6); only where the region's slot is
     // mapped too, since a copy checks its generation first
     void *att = nullptr;
+    // errno is set only if xpmem_attach refused; null with errno 0 means
+    // the pool holds no access id for the owner (no segment id from it)
+    errno = 0;
     char *p = static_cast<char *>(CmiIpcXpmemAttach(
         t.ownerNode, (uintptr_t)t.pieceAddr, t.pieceBytes, &att));
+    int e = errno;
     if (p != nullptr) {
       a->peerPiece = p;
       a->xpmem = att;
@@ -732,7 +736,9 @@ void attachSameHost(CmiAttachmentRec *a) {
       warn(g_xpmemWarned,
            "xpmem could not attach %llu bytes of process %d's memory (%s); "
            "this process reaches such regions through the network",
-           (unsigned long long)t.pieceBytes, t.ownerNode, strerror(errno));
+           (unsigned long long)t.pieceBytes, t.ownerNode,
+           e != 0 ? strerror(e)
+                  : "the IPC pool holds no xpmem access id for that process");
     }
   }
   CmiUnlock(g_lock);
