@@ -362,10 +362,11 @@ none). The header documents each call; the implementation is described in
 the design in charm's `doc/persistent-family-design.md`.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
-memory objects, `/cmi<pid>c` (its counters) and `/cmi<pid>r` (its region
-arena), and removes them at exit. A run that aborts or is killed leaves them
-behind, as it leaves the IPC pool's segments; on Linux they are in
-`/dev/shm`, and a later process with the same pid replaces them.
+memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`
+(its region arena), named by its pid and its process number, and removes
+them at exit. A run that aborts or is killed leaves them behind, as it
+leaves the IPC pool's segments; on Linux they are in `/dev/shm`, and a later
+process with the same pid and process number replaces them.
 
 **A round protocol.** The owner, on its PE:
 

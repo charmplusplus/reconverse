@@ -32,6 +32,10 @@ namespace {
 constexpr uint64_t kAreaMagic = 0x31415243494d43ull; // "CMICRA1"
 struct AreaHeader {
   std::atomic<uint64_t> magic;
+  // the process that made it: a peer uses the area only if these are the
+  // target's (areaName)
+  uint32_t ownerPid;
+  int32_t ownerNode;
   uint32_t nRanks, lineBytes;
   uint32_t linesPerRank, slotsPerRank;
   uint32_t slotBytes, pad;
@@ -83,14 +87,16 @@ char g_areaName[32];
 int g_areaFd = -1, g_arenaFd = -1;
 
 // The region arena (CmiRegionAlloc where the process has host peers): one
-// object, /cmi<pid>r, of +region_arena_bytes of address space, which host
-// peers map. Its header records the owner's address of the object, so that
+// object, /cmi<pid>n<node>r, of +region_arena_bytes of address space, which
+// host peers map. Its header records the owner's address of the object, so that
 // a peer finds a piece at pieceAddr - ownerBase in its own mapping. The free
 // list is the owner's own memory, under g_lock: CmiRegionAlloc is a setup
 // call.
 constexpr uint64_t kArenaMagic = 0x31415241494d43ull; // "CMIARA1"
 struct ArenaHeader {
   std::atomic<uint64_t> magic;
+  uint32_t ownerPid; // the process that made it, as in AreaHeader
+  int32_t ownerNode;
   uint64_t ownerBase; // the owner's address of the object's first byte
   uint64_t bytes;     // the whole object
   uint64_t dataOffset;
@@ -124,6 +130,7 @@ void arenaRelease(size_t off, size_t len) {
 
 bool g_atExit = false;
 bool g_xpmemNoticed = false;
+std::atomic<bool> g_peerOwnerWarned{false};
 std::atomic<bool> g_areaWarned{false}, g_areaPageWarned{false};
 std::atomic<bool> g_arenaWarned{false}, g_arenaReserveWarned{false};
 
@@ -145,8 +152,26 @@ struct PeerArea {
 // by process, under g_lock
 std::vector<PeerArea> *g_peerAreas = nullptr, *g_peerArenas = nullptr;
 
-void areaName(char *out, size_t n, uint32_t pid, char kind) {
-  snprintf(out, n, "/cmi%u%c", pid, kind);
+// The names of process `node`'s objects, whose pid is pid: /cmi<pid>n<node>c
+// (the counter area) and /cmi<pid>n<node>r (the region arena). The node
+// number is in the name, as in the IPC pool's segments (cmishm.cpp), because
+// the processes of one job can run in separate PID namespaces that share
+// /dev/shm (per-rank containers on one IPC namespace), where two of them can
+// have the same pid; the header records the pid and node too, and a peer
+// checks them. Two jobs that share /dev/shm and whose processes have the
+// same pid and node number still collide, as the pool's segments do (the
+// later one replaces the name, createObject). macOS limits a name to 31
+// characters (PSHMNAMLEN); this one has at most 26 (two 10-digit numbers),
+// and the length is checked. False, with errno, if the name does not fit.
+constexpr size_t kShmNameMax = 31;
+bool areaName(char *out, size_t n, uint32_t pid, int node, char kind) {
+  int len = snprintf(out, n, "/cmi%un%d%c", pid, node, kind);
+  if (len < 0 || (size_t)len >= n || (size_t)len > kShmNameMax) {
+    out[0] = 0;
+    errno = ENAMETOOLONG;
+    return false;
+  }
+  return true;
 }
 
 void notice(const char *fmt, ...) {
@@ -210,10 +235,11 @@ int reserve(int fd, size_t off, size_t bytes) {
 // reserves its first `head` bytes, which the caller writes at once; null,
 // with errno, if it cannot. *fd receives the descriptor on Linux, for later
 // reservations, and -1 elsewhere, where it is closed. A name left by an
-// earlier process with this pid (an aborted run) is removed first: no live
-// process can own it.
+// earlier process with this pid and node number (an aborted run) is removed
+// first: no live process of this job can own it.
 char *createObject(const char *name, size_t bytes, size_t head, int *fd) {
   *fd = -1;
+  if (name[0] == 0) return nullptr; // areaName failed, errno set
   int f = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
   if (f < 0 && errno == EEXIST) {
     shm_unlink(name);
@@ -299,9 +325,10 @@ PeerArea *peerArea(int node, uint32_t pid) {
   return nullptr;
 #else
   char name[32];
-  areaName(name, sizeof(name), pid, 'c');
   size_t bytes = 0;
-  char *p = openObject(name, &bytes);
+  char *p = areaName(name, sizeof(name), pid, node, 'c')
+                ? openObject(name, &bytes)
+                : nullptr;
   if (p == nullptr) {
     notice("process %d's shared counter area %s could not be opened (%s); "
            "this process reaches its counters through the network", node,
@@ -317,6 +344,17 @@ PeerArea *peerArea(int node, uint32_t pid) {
     notice("process %d's shared counter area %s is not one this build "
            "made; this process reaches its counters through the network",
            node, name);
+    return nullptr;
+  }
+  if (h->ownerPid != pid || h->ownerNode != node) {
+    uint32_t ownerPid = h->ownerPid;
+    int ownerNode = h->ownerNode;
+    munmap(p, bytes);
+    warn(g_peerOwnerWarned,
+         "the shared memory object %s was made by process %d (pid %u), not "
+         "by process %d (pid %u), which the target names; this process "
+         "reaches process %d's counters and regions through the network",
+         name, ownerNode, ownerPid, node, pid, node);
     return nullptr;
   }
   pa.base = p;
@@ -337,9 +375,10 @@ PeerArea *peerArena(int node, uint32_t pid) {
   return nullptr;
 #else
   char name[32];
-  areaName(name, sizeof(name), pid, 'r');
   size_t bytes = 0;
-  char *p = openObject(name, &bytes);
+  char *p = areaName(name, sizeof(name), pid, node, 'r')
+                ? openObject(name, &bytes)
+                : nullptr;
   if (p == nullptr) {
     notice("process %d's region arena %s could not be opened (%s); this "
            "process reaches its regions through the network", node, name,
@@ -353,6 +392,17 @@ PeerArea *peerArena(int node, uint32_t pid) {
     munmap(p, bytes);
     notice("process %d's region arena %s is not one this build made; this "
            "process reaches its regions through the network", node, name);
+    return nullptr;
+  }
+  if (h->ownerPid != pid || h->ownerNode != node) {
+    uint32_t ownerPid = h->ownerPid;
+    int ownerNode = h->ownerNode;
+    munmap(p, bytes);
+    warn(g_peerOwnerWarned,
+         "the shared memory object %s was made by process %d (pid %u), not "
+         "by process %d (pid %u), which the target names; this process "
+         "reaches process %d's counters and regions through the network",
+         name, ownerNode, ownerPid, node, pid, node);
     return nullptr;
   }
   pa.base = p;
@@ -429,7 +479,7 @@ void *arenaAlloc(size_t bytes) {
   CmiLock(g_lock);
   if (!g_arenaTried) {
     g_arenaTried = true;
-    areaName(g_arenaName, sizeof(g_arenaName), g_pid, 'r');
+    areaName(g_arenaName, sizeof(g_arenaName), g_pid, CmiMyNode(), 'r');
     size_t total = page + roundUp(g_arenaLimit, page);
     // the header page is reserved now; each allocation reserves its own
     // range when it is handed out (reserve), since reserving the whole
@@ -444,6 +494,8 @@ void *arenaAlloc(size_t bytes) {
            "network", g_arenaName, total, strerror(errno));
     } else {
       auto *h = new (a) ArenaHeader();
+      h->ownerPid = g_pid;
+      h->ownerNode = CmiMyNode();
       h->ownerBase = (uint64_t)(uintptr_t)a;
       h->bytes = total;
       h->dataOffset = page;
@@ -519,7 +571,7 @@ bool ensureCounterArea() {
     g_areaTried = true;
     AreaHeader h;
     layout(h, (uint32_t)CmiMyNodeSize(), g_linesPerRank);
-    areaName(g_areaName, sizeof(g_areaName), g_pid, 'c');
+    areaName(g_areaName, sizeof(g_areaName), g_pid, CmiMyNode(), 'c');
     // the header and the fired lists' heads, which the scheduler reads, are
     // reserved now; each chunk page when the owner PE takes it (areaChunk)
     char *a = createObject(g_areaName, h.totalBytes, h.linesOffset, &g_areaFd);
@@ -531,6 +583,8 @@ bool ensureCounterArea() {
            strerror(errno));
     } else {
       auto *hdr = new (a) AreaHeader();
+      hdr->ownerPid = g_pid;
+      hdr->ownerNode = CmiMyNode();
       hdr->nRanks = h.nRanks;
       hdr->lineBytes = h.lineBytes;
       hdr->linesPerRank = h.linesPerRank;

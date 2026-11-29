@@ -102,8 +102,8 @@ generation.
 
 With `+ipc`, a process that shares its host with another (`CmiIpcEnabled()`
 and `CmiIpcNumPeers() > 1`) creates, at its first `CmiCounterCreate` or
-`CmiRegionCreate`, a POSIX shared-memory object named `/cmi<pid>c` (design
-5.1). It holds, after a header:
+`CmiRegionCreate`, a POSIX shared-memory object named `/cmi<pid>n<node>c`
+(design 5.1), from its pid and its process number (`CmiMyNode()`). It holds, after a header:
 
 - one cache line per rank: the head of that PE's fired list (below);
 - per rank, a slice of `+counter_table` lines;
@@ -124,8 +124,9 @@ and its targets do not get `kTargetCountShared` (below). Each failure prints
 a notice once in every build. On macOS a POSIX shared-memory object is
 anonymous memory, not a file of a size-limited file system, so nothing is
 reserved there (and `posix_fallocate` does not exist). The header records
-the layout (ranks, line and slot sizes, slice and slot offsets), and is
-published by storing its magic last. From then on,
+the layout (ranks, line and slot sizes, slice and slot offsets) and the
+pid and process number of its maker, and is published by storing its magic
+last. From then on,
 the chunk tables of the owner's PEs point into the area, at the place fixed
 by (rank, index), so a line's place in the area is known from the target
 alone. A line or region slot made before the area existed stays private,
@@ -304,7 +305,7 @@ and decrements `local`; it does not touch the target's counter.
 ## The region arena
 
 With `+ipc` and a host peer, `CmiRegionAlloc` takes its memory from the
-process's region arena, a POSIX shared-memory object `/cmi<pid>r` made at the
+process's region arena, a POSIX shared-memory object `/cmi<pid>n<node>r` made at the
 first allocation, of `+region_arena_bytes` of address space (256 MiB by
 default; pages are allocated when touched; 0 for no arena). Allocations are
 page-aligned, first fit from a free list kept in the owner's own memory
@@ -364,13 +365,25 @@ than go to the network. Without xpmem (shm mode, or a build without
 
 ## Lifetime of the shared-memory objects
 
-The owner unlinks `/cmi<pid>c` and `/cmi<pid>r` at exit (an `atexit`
+The names carry the process number as well as the pid, as the IPC pool's
+segments do (`cmi_pid<pid>_node<node>_shared_`): the processes of one job
+can run in separate PID namespaces that share `/dev/shm` (per-rank
+containers on one IPC namespace), where two of them can have the same pid.
+Both headers record the maker's pid and process number, and a peer that
+opens an object checks them against the target's (`ownerPid`,
+`ownerNode`); on a mismatch it does not use
+the object, prints a notice once in every build, and reaches that process
+through the network. Two jobs that share `/dev/shm` and whose processes have
+the same pid and process number still collide, as the pool's segments do.
+macOS limits a name to 31 characters; these have at most 26.
+
+The owner unlinks `/cmi<pid>n<node>c` and `/cmi<pid>n<node>r` at exit (an `atexit`
 function, the way the IPC pool's destructor unlinks its segments in
 cmishm.cpp), and every process unmaps its own objects and its mappings of its
 peers'. A run that aborts, or is killed, leaves the names behind, as it
 leaves the pool's segments: on Linux they are files in `/dev/shm`, and on
-macOS they last until a reboot. A later process with the same pid removes a
-name it finds when it creates its own. Peers' mappings stay valid after the
+macOS they last until a reboot. A later process with the same pid and
+process number removes a name it finds when it creates its own. Peers' mappings stay valid after the
 owner unlinks, until they unmap them; xpmem attachments go when their
 process exits.
 
