@@ -157,6 +157,14 @@ if(NOT WIN32)
     "(${_arena}.*${_net}|${_net}.*${_arena})" mem=both)
   region_counter_samehost_test(reuse_samehost reuse
     "(${_arena}.*${_shsig}|${_shsig}.*${_arena})" mem=both)
+  if(RECONVERSE_REGION_CHECKS)
+    # A destroy while the round a host peer completed is still on the owner
+    # PE's fired list: the owner's take of the list is held 1 s
+    # (error-checking builds), and the destroy must withhold the counter's
+    # index until the round's message has been handled.
+    region_counter_samehost_test(withheld withheld "${_shsig}"
+      +region_test_take_delay 1000)
+  endif()
 endif()
 
 if(RECONVERSE_ENABLE_COMM_LCI2)

@@ -195,6 +195,11 @@ struct PeState {
   std::vector<CmiRegionRec *> regions;
   std::vector<uint32_t> regionGen; // outlives the records
   std::deque<uint32_t> freeRegions;
+#if CMI_REGION_CHECKS
+  // +region_test_take_delay: when this PE first found its fired list not
+  // empty and left it untaken; below 0 when it is not holding one
+  double takeHeldSince = -1;
+#endif
 };
 
 PeState *peState();

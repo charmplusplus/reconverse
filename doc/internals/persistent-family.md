@@ -225,6 +225,14 @@ counter takes the index only after the push has been taken and handled: a
 reused index is never on a fired list. A destroy called and not yet
 complete when the handler runs is the handler's step 3 below: the round is
 consumed and no action runs, as for a firing within the process.
+region_counter_mixed's withheld case tests the window: with
+`+region_test_take_delay d` (error-checking builds) a PE leaves its fired
+list untaken for d ms from when it first finds it not empty; a host peer
+completes a round and detaches with a done callback, the owner destroys the
+counter on the peer's message while the index is on the list, and a counter
+created then must get another index, the old one coming back only once the
+round's message has been handled, with no action run. Without the `queued`
+test the case fails.
 
 The message is a `FireMsg` (rank, index, generation). Each index has one,
 made for the first counter with an action there, reused by every later one

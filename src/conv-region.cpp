@@ -62,6 +62,7 @@ std::atomic<bool> g_pathShown[kNumPaths] = {};
 int g_completionDelayUs = 0;   // +region_test_completion_delay
 int g_registrationDelayMs = 0; // +region_test_registration_delay
 bool g_noticeFirst = false;    // +region_test_notice_first
+int g_takeDelayMs = 0;         // +region_test_take_delay
 #endif
 
 void *alignedAlloc(size_t align, size_t bytes, const char *what) {
@@ -973,6 +974,12 @@ void CmiRegionNodeInit(char **argv) {
                                     "error-checking builds, for tests: with "
                                     "+region_test_registration_delay, notices "
                                     "do not wait behind registrations");
+  CmiGetArgIntDesc(argv, "+region_test_take_delay", &g_takeDelayMs,
+                   "error-checking builds, for tests: milliseconds a PE "
+                   "leaves its fired list (the counters host peers "
+                   "completed) untaken from when it first finds it not "
+                   "empty, so that the owner can act while an index is on "
+                   "it");
 #endif
   shmNodeInit(argv, g_counterLimit, g_verbose);
 }
@@ -1733,6 +1740,17 @@ int CmiRegionTakeFired(void) {
   PeState *ps = peState();
   std::atomic<uint32_t> *head = firedHeadOf(ps->rank);
   if (head == nullptr) return 0;
+#if CMI_REGION_CHECKS
+  // +region_test_take_delay: the list stays untaken that long from when this
+  // PE first finds it not empty, while the scheduler handles everything else
+  if (g_takeDelayMs > 0) {
+    if (head->load(std::memory_order_relaxed) == 0) return 0;
+    double now = CmiWallTimer();
+    if (ps->takeHeldSince < 0) ps->takeHeldSince = now;
+    if (now - ps->takeHeldSince < g_takeDelayMs * 1e-3) return 0;
+    ps->takeHeldSince = -1;
+  }
+#endif
   uint32_t v = head->exchange(0, std::memory_order_acquire);
   int n = 0;
   // the whole list is read before any of its messages can run, so no line

@@ -55,6 +55,19 @@
               starts it and held d ms, so a destroy that completes less
               than d ms after the start, on the owner's clock, did not wait
               for them, and the case fails
+    withheld  two processes on one host (+ipc), with
+              +region_test_take_delay d (error-checking builds): a host
+              peer completes a round (N = 1) with a CmiSignal through shared
+              memory, which pushes the counter onto the owner PE's fired
+              list, and detaches with a done callback that tells the owner;
+              the owner, whose take of the list is held d ms, destroys the
+              counter then. The destroy completes at once and must withhold
+              the index: a counter created from its done callback must get
+              another index. Once the take has queued the round's message
+              and its handler has run, the destroyed counter's action must
+              not have run, the next counter created must get the old index
+              back with the next generation, and neither later counter may
+              be decremented or fire
   nocounter and reuse destroy on the origins' acknowledgements sent right
   after their detaches, which is safe only if each origin's registration,
   sent before its first put, has arrived by then (CmiRegionDestroy's rule):
@@ -102,6 +115,8 @@ static bool g_ownerLast = false; // owner=last
 // +region_test_registration_delay, read here as well (the library reads it
 // too): detach_done checks its destroys against it
 static int g_regDelayMs = 0;
+// +region_test_take_delay, likewise: withheld times its steps against it
+static int g_takeDelayMs = 0;
 // the PE that owns the case's objects and coordinates it
 static int owner() { return g_ownerLast ? CmiNumPes() - 1 : 0; }
 enum MemKind { MEM_CREATE, MEM_ALLOC, MEM_BOTH };
@@ -1111,6 +1126,102 @@ void start() {
 }
 } // namespace qdr
 
+// --------------------------------------------------------------- withheld
+// The owner (PE 0) and one host peer, the first PE of process 1. The case's
+// steps on the owner must come before the held take (the delay counted from
+// start, before the peer's signal); each checks that, so that a slow run
+// fails as too slow rather than as a wrong index.
+namespace withheld {
+CmiCounter c, c2, c3;
+CmiTarget t;
+bool actionRan = false;
+double startedAt; // on the owner, before the peer's signal
+int dones;
+const char *const kBefore = "the counter created before the take";
+const char *const kAfter = "the counter created after the take";
+int originPe() { return CmiNodeFirst(1); }
+void ran(void *, CmiCounter) { actionRan = true; }
+void never(void *what, CmiCounter) { fail("%s fired", (const char *)what); }
+void beforeTake(const char *step) {
+  double ms = (CmiWallTimer() - startedAt) * 1e3;
+  if (ms >= g_takeDelayMs)
+    fail("%s came %.0f ms after the start, not before the held take (%d ms); "
+         "raise +region_test_take_delay", step, ms, g_takeDelayMs);
+}
+void done(void *) {
+  if (++dones == 2)
+    pass("a destroy while the round was on the owner's fired list withheld "
+         "the index until the round's message was handled");
+}
+void finish(void *, double) {
+  // a late decrement or firing would show on either later counter
+  if (CmiCounterValue(c2) != 1 || CmiCounterValue(c3) != 1)
+    fail("a counter created after the destroy was decremented (values %d "
+         "and %d, expected 1 and 1)", CmiCounterValue(c2), CmiCounterValue(c3));
+  CmiCounterDestroy(c2, 0, done, nullptr);
+  CmiCounterDestroy(c3, 0, done, nullptr);
+}
+void afterTake(void *, double) {
+  if (actionRan) fail("the destroyed counter's action ran");
+  // the take queued the round's message, and its handler, finding the
+  // counter gone, gave the index back: the next counter gets it
+  c3 = CmiCounterCreate(1, CmiCounterActionFn(never, (void *)kAfter), 0);
+  CmiTarget t3 = CmiTargetMake(nullptr, CMI_PIECE_ALL, c3);
+  if (t3.counterIndex != t.counterIndex || t3.counterGen != t.counterGen + 1)
+    fail("the counter created after the take has index %u generation %u, "
+         "not %u and %u: the withheld index did not come back once the "
+         "round's message was handled", t3.counterIndex, t3.counterGen,
+         t.counterIndex, t.counterGen + 1);
+  CcdCallFnAfter(finish, nullptr, 200.0);
+}
+void destroyed(void *) {
+  beforeTake("the destroy's done callback");
+  // the index is still on the fired list (or its message queued): a new
+  // counter must not get it
+  c2 = CmiCounterCreate(1, CmiCounterActionFn(never, (void *)kBefore), 0);
+  CmiTarget t2 = CmiTargetMake(nullptr, CMI_PIECE_ALL, c2);
+  if (t2.counterIndex == t.counterIndex)
+    fail("the counter created after the destroy has index %u, the destroyed "
+         "counter's, while that counter's round was still on the fired list",
+         t2.counterIndex);
+  // after the take and the message's handler, with a margin
+  double at = startedAt + (g_takeDelayMs + 300) * 1e-3;
+  CcdCallFnAfter(afterTake, nullptr, (at - CmiWallTimer()) * 1e3);
+}
+void originDetached(void *) { ack0(OP_END); }
+void onCtl(Ctl *m) {
+  if (m->op != OP_GO) return;
+  CmiAttachment a = CmiAttachTarget(&m->t);
+  // through the owner's counter area: the round completes here, and the
+  // counter goes onto the owner PE's fired list
+  if (CmiSignal(a) != CMI_REGION_OK) fail("CmiSignal");
+  CmiDetachTarget(a, originDetached, nullptr);
+}
+void onAck(Ctl *m) {
+  if (m->tag != OP_END) return;
+  // the peer's detach notice has been applied
+  beforeTake("the peer's message");
+  if (actionRan)
+    fail("the round's action ran before the destroy: the take was not held");
+  if (CmiCounterValue(c) != 0)
+    fail("the counter is at %d after the peer's signal, not 0",
+         CmiCounterValue(c));
+  CmiCounterDestroy(c, 0, destroyed, nullptr);
+}
+void hooks() {
+  g_onAck = onAck;
+  g_onCtl = onCtl;
+}
+void start() {
+  if (CmiNumNodes() < 2 || !CmiIpcEnabled() || g_takeDelayMs <= 0)
+    fail("needs two processes on one host, +ipc and +region_test_take_delay");
+  c = CmiCounterCreate(1, CmiCounterActionFn(ran, nullptr), 0);
+  t = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  startedAt = CmiWallTimer();
+  sendOp(originPe(), OP_GO, 0, &t, 0);
+}
+} // namespace withheld
+
 // ---------------------------------------------------------------- aborts
 namespace aborts {
 CmiCounter c;
@@ -1288,6 +1399,7 @@ static const Case kCases[] = {
     {"detach_stress", dstress::hooks, dstress::start},
     {"qd_remote", qdr::hooks, qdr::start},
     {"detach_done", ddone::hooks, ddone::start},
+    {"withheld", withheld::hooks, withheld::start},
     {"count_remote", aborts::countHooks, aborts::countRemote},
     {"stale_remote", aborts::staleHooks, aborts::staleRemote},
     {"detach_all_remote", aborts::detachAllHooks, aborts::detachAllRemote},
@@ -1301,6 +1413,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "owner=last") == 0) g_ownerLast = true;
     if (strcmp(argv[i], "+region_test_registration_delay") == 0 && i + 1 < argc)
       g_regDelayMs = atoi(argv[i + 1]);
+    if (strcmp(argv[i], "+region_test_take_delay") == 0 && i + 1 < argc)
+      g_takeDelayMs = atoi(argv[i + 1]);
     if (strcmp(argv[i], "mem=alloc") == 0) g_mem = MEM_ALLOC;
     if (strcmp(argv[i], "mem=both") == 0) g_mem = MEM_BOTH;
     for (const Case &c : kCases)
