@@ -66,6 +66,12 @@ public:
   virtual ~CommBackendBase() {};
 };
 
+// Whether a run with these arguments sends through LCW's MPI backend
+bool usesMpiTransport(char **argv);
+// The communicator given to CmiInteropSetMpiComm, as a Fortran handle
+extern bool gInteropMpiCommSet;
+extern int gInteropMpiComm;
+
 } // namespace comm_backend
 
 #ifdef RECONVERSE_ENABLE_COMM_LCI2

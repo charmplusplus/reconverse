@@ -43,6 +43,14 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCW)
     # but we need to link it publicly in case reconverse is built as a static library
     target_link_libraries(reconverse PUBLIC LCW::lcw)
     target_sources(reconverse PRIVATE comm_backend_lcw.cpp)
+    # MPI interop over LCW's MPI backend: the backend passes the program's
+    # communicator to LCW (lcw_mpi.hpp) and calls MPI itself. Without MPI
+    # here, or with an LCW that has no MPI backend, that part is left out.
+    find_package(MPI COMPONENTS CXX)
+    if(MPI_CXX_FOUND)
+      target_link_libraries(reconverse PRIVATE MPI::MPI_CXX)
+      set(RECONVERSE_LCW_FOUND_MPI ON PARENT_SCOPE)
+    endif()
     set(RECONVERSE_ENABLE_COMM_LCW ON PARENT_SCOPE)
   else()
     message(

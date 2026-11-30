@@ -6,16 +6,44 @@ CommBackendBase *gCommBackend = nullptr;
 int gNumNodes = 1;
 int gMyNodeID = 0;
 
-void init(char **argv) {
-  const char *backend_str = nullptr;
+bool gInteropMpiCommSet = false;
+int gInteropMpiComm = 0;
+
 // default to LCI if both are enabled
 #ifdef RECONVERSE_ENABLE_COMM_LCI2
-  backend_str = "lci";
+static const char *const kDefaultBackend = "lci";
 #elif defined(RECONVERSE_ENABLE_COMM_LCW)
-  backend_str = "lcw";
+static const char *const kDefaultBackend = "lcw";
 #else
-  backend_str = "none";
+static const char *const kDefaultBackend = "none";
 #endif
+
+// The value that follows the last `flag` in argv, or def; argv is not changed.
+static const char *peekArg(char **argv, const char *flag, const char *def) {
+  const char *val = def;
+  for (int i = 0; argv != nullptr && argv[i] != nullptr; i++)
+    if (strcmp(argv[i], flag) == 0 && argv[i + 1] != nullptr)
+      val = argv[i + 1];
+  return val;
+}
+
+// Whether a run with these arguments sends through LCW's MPI backend
+bool usesMpiTransport(char **argv) {
+#if defined(RECONVERSE_ENABLE_COMM_LCW) && defined(RECONVERSE_LCW_MPI)
+  return strcmp(peekArg(argv, "+backend", kDefaultBackend), "lcw") == 0 &&
+         strcmp(peekArg(argv, "+lcw_backend", "mpi"), "mpi") == 0;
+#else
+  return false;
+#endif
+}
+
+void init(char **argv) {
+  const char *backend_str = kDefaultBackend;
+  if (gInteropMpiCommSet && !usesMpiTransport(argv))
+    CmiAbort("CmiInteropSetMpiComm was called, but this run's communication "
+             "backend is not LCW over MPI (+backend lcw, without +lcw_backend "
+             "or with +lcw_backend mpi, in a build whose LCW has the MPI "
+             "backend).\n");
   char *backend_str_input = nullptr;
   CmiGetArgStringDesc(argv, "+backend", &backend_str_input,
                       "Communication backend to use {lci, lcw} ");
@@ -229,3 +257,12 @@ void deregisterMemory(mr_t mr) {
 }
 
 } // namespace comm_backend
+
+int CmiInteropMpiTransport(char **argv) {
+  return comm_backend::usesMpiTransport(argv);
+}
+
+void CmiInteropSetMpiComm(int fcomm) {
+  comm_backend::gInteropMpiComm = fcomm;
+  comm_backend::gInteropMpiCommSet = true;
+}

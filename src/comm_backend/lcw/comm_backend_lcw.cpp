@@ -1,4 +1,7 @@
 #include "converse_internal.h"
+#ifdef RECONVERSE_LCW_MPI
+#include "lcw_mpi.hpp"
+#endif
 
 namespace comm_backend {
 namespace lcw_impl {
@@ -100,7 +103,22 @@ void CommBackendLCW::init(char **argv) {
       backend = lcw::backend_t::GEX;
     }
   }
-  lcw::initialize(backend);
+  m_mpi = backend == lcw::backend_t::MPI;
+#ifdef RECONVERSE_LCW_MPI
+  if (gInteropMpiCommSet) {
+    // comm_backend::init has checked that the backend is MPI. The level the
+    // PEs need is checked in initThread, where the PE count is known.
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (!initialized)
+      CmiAbort("CmiInteropSetMpiComm: the program must initialize MPI before "
+               "ConverseInit.\n");
+    MPI_Query_thread(&m_mpi_provided);
+    m_mpi_interop = true;
+    lcw::initialize_mpi(MPI_Comm_f2c(gInteropMpiComm), m_mpi_provided);
+  } else
+#endif
+    lcw::initialize(backend);
 
   m_local_comp = lcw::alloc_handler(localCallback);
   m_remote_comp = lcw::alloc_handler(remoteCallback);
@@ -130,7 +148,49 @@ void CommBackendLCW::exit() {
   g_lcw_backend = nullptr;
 }
 
+// With the MPI backend, ends every process of the job; LCW's other backends
+// have no call for it.
+void CommBackendLCW::abortAll(int exit_code, const char *msg) {
+#ifdef RECONVERSE_LCW_MPI
+  int finalized = 0;
+  if (!m_mpi || MPI_Finalized(&finalized) != MPI_SUCCESS || finalized) return;
+  MPI_Abort(MPI_COMM_WORLD, exit_code);
+#endif
+}
+
+#ifdef RECONVERSE_LCW_MPI
+static const char *mpiThreadLevelName(int level) {
+  if (level == MPI_THREAD_SINGLE) return "MPI_THREAD_SINGLE";
+  if (level == MPI_THREAD_FUNNELED) return "MPI_THREAD_FUNNELED";
+  if (level == MPI_THREAD_SERIALIZED) return "MPI_THREAD_SERIALIZED";
+  if (level == MPI_THREAD_MULTIPLE) return "MPI_THREAD_MULTIPLE";
+  return "an unknown level";
+}
+#endif
+
 void CommBackendLCW::initThread(int thread_id, int num_threads) {
+#ifdef RECONVERSE_LCW_MPI
+  // Every PE sends and polls, each from its own thread and without a lock, so
+  // several PEs call MPI at the same time. Rank 0 checks, on the thread that
+  // called ConverseInit, before any PE of this process sends or polls.
+  if (m_mpi_interop && thread_id == 0) {
+    int required = MPI_THREAD_MULTIPLE;
+    if (num_threads == 1) {
+      int is_main = 0;
+      MPI_Is_thread_main(&is_main);
+      required = is_main ? MPI_THREAD_FUNNELED : MPI_THREAD_SERIALIZED;
+    }
+    if (m_mpi_provided < required)
+      CmiAbort("MPI interop over LCW: this process has %d PE%s, which needs "
+               "%s, but MPI provides %s. Initialize MPI with "
+               "MPI_Init_thread(..., %s, ...)%s.\n",
+               num_threads, num_threads == 1 ? "" : "s",
+               mpiThreadLevelName(required),
+               mpiThreadLevelName(m_mpi_provided),
+               mpiThreadLevelName(required),
+               num_threads == 1 ? "" : ", or run one PE per process");
+  }
+#endif
   detail::g_thread_context.thread_id = thread_id;
   int nthreads_per_device =
       (num_threads + m_devices.size() - 1) / m_devices.size();
