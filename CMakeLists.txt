@@ -236,6 +236,12 @@ endif()
 if(NOT WIN32 AND NOT CHARM_OS STREQUAL "win")
   target_link_libraries(reconverse PUBLIC ${CMAKE_DL_LIBS})
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_library(RECONVERSE_LIBRT rt)
+  if(RECONVERSE_LIBRT)
+    target_link_libraries(reconverse PUBLIC ${RECONVERSE_LIBRT})
+  endif()
+endif()
 # Rank 0 runs on the main thread, whose stack size is fixed in the executable
 # header. Windows defaults it to 1 MB; give it the 8 MB the other PE threads
 # get (CmiStartThreads) and that Linux and macOS main threads have. It is
