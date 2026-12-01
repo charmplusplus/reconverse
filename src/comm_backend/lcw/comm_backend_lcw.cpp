@@ -121,6 +121,9 @@ static const char *mpiThreadLevelName(int level) {
 // that calls MPI for the runtime is the one that called ConverseInit, and the
 // runtime and LCW start no other. Several: every PE sends and polls from its
 // own thread, without a lock.
+// num_threads is 1 when init calls it, before the PE count is known, so that
+// message also names the level several PEs need: a program that raised the
+// level only to `required` would otherwise abort again in checkThreads.
 static void requireThreadLevel(int provided, int required, int num_threads) {
   if (provided >= required) return;
   if (num_threads > 1)
@@ -130,11 +133,12 @@ static void requireThreadLevel(int provided, int required, int num_threads) {
              num_threads, mpiThreadLevelName(required),
              mpiThreadLevelName(provided), mpiThreadLevelName(required));
   CmiAbort("MPI interop over LCW: ConverseInit is called on a thread other "
-           "than the one that initialized MPI, which needs %s, but MPI "
-           "provides %s. Initialize MPI with MPI_Init_thread(..., %s, ...), "
-           "or start the runtime on the thread that initialized MPI.\n",
-           mpiThreadLevelName(required), mpiThreadLevelName(provided),
-           mpiThreadLevelName(required));
+           "than the one that initialized MPI, but MPI provides %s. That "
+           "needs %s with one PE per process and MPI_THREAD_MULTIPLE with "
+           "several. Initialize MPI with MPI_Init_thread at the level the "
+           "run needs, or, with one PE per process, start the runtime on "
+           "the thread that initialized MPI.\n",
+           mpiThreadLevelName(provided), mpiThreadLevelName(required));
 }
 #endif
 
