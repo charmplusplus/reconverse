@@ -5,17 +5,21 @@
 // +lci_max_rdv_sends 1. Pass 1: PE 0 makes PE 1 spin for kSpin seconds (no
 // network progress), sends it two messages above the backend's eager limit,
 // and broadcasts the message that ends the pass. With one rendezvous send
-// allowed in flight the first data message takes the place, the second waits
-// in the backend's queue for PE 1, and the broadcast's copy for PE 1 waits
-// behind it. PE 1 ends its pass once it has both data messages and the
-// broadcast. Back in main, every process sleeps kHold seconds without
-// polling the network, as a program does that is inside MPI. Pass 2 collects
-// when each PE left pass 1.
+// allowed in flight the first data message takes the place; the second waits
+// in the backend's queue for PE 1, for the place or for PE 1 to answer, and
+// depending on timing the broadcast's copy for PE 1 may wait behind it. PE 1
+// ends its pass once it has both data messages and the broadcast. Back in
+// main, every process sleeps kHold seconds without polling the network, as a
+// program does that is inside MPI. In pass 2 PE 0 asks every PE to answer,
+// and measures on its own steady clock how long after it started pass 2 each
+// answer arrives.
 //
-// PASS: PE 1 got both messages intact and left pass 1 when its spin ended,
-// well before PE 0 started pass 2. A PE 0 that goes back to main with its
-// queue unsent delivers nothing until it polls again in pass 2, and PE 1
-// leaves pass 1 only then.
+// PASS: PE 1 got both messages intact, every PE had left pass 1 when it got
+// the question, and every answer arrived within kHold/2 of the start of pass
+// 2. A PE 0 that goes back to main with its queue unsent delivers nothing
+// until it polls again in pass 2; PE 1 then leaves pass 1 only at that point
+// and answers only after its own kHold sleep (or answers while still in pass
+// 1).
 #include "converse.h"
 #include <chrono>
 #include <stdio.h>
@@ -34,18 +38,14 @@ struct Msg {
   char core[CmiMsgHeaderSizeBytes];
   int src, seq;
   int received;
-  double left;  // wall clock when the PE left pass 1
+  int left;  // the PE had left pass 1
 };
 
 static int received = 0;
 static bool stop_seen = false, ok = true;
-static double left_pass1 = -1, bcast_time = -1, pass2_start = -1;
+static bool left_pass1 = false;
+static std::chrono::steady_clock::time_point pass2_start;  // PE 0
 static int replies = 0;
-
-static double now() {
-  return std::chrono::duration<double>(
-             std::chrono::system_clock::now().time_since_epoch()).count();
-}
 
 static unsigned char patternByte(int seq, size_t i) {
   return (unsigned char)((i * 131u + (size_t)seq * 17u + 7u) & 0xffu);
@@ -70,7 +70,6 @@ static void goHandler(void *msg) {
       p[i] = (char)patternByte(seq, i);
     CmiSyncSendAndFree(1, kBytes, m);
   }
-  bcast_time = now();
   CmiSyncBroadcastAllAndFree(sizeof(Msg), newMsg(stop_handler));
 }
 
@@ -84,7 +83,7 @@ static void blockHandler(void *msg) {
 }
 
 static void leavePass1() {
-  left_pass1 = now();
+  left_pass1 = true;
   StopInteropScheduler();
 }
 
@@ -118,16 +117,17 @@ static void tellHandler(void *msg) {
 // PE 0
 static void replyHandler(void *vmsg) {
   Msg *m = (Msg *)vmsg;
-  if (m->left < 0)
-    CmiPrintf("interop_flush: PE %d was still in pass 1 when PE 0 started "
-              "pass 2\n", m->src);
+  double waited = std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() - pass2_start).count();
+  if (!m->left)
+    CmiPrintf("interop_flush: PE %d was still in pass 1 when the pass 2 "
+              "message reached it\n", m->src);
   else
-    CmiPrintf("interop_flush: PE %d left pass 1 %.2f s after the broadcast, "
-              "%.2f s before PE 0 started pass 2\n", m->src,
-              m->left - bcast_time, pass2_start - m->left);
+    CmiPrintf("interop_flush: PE %d answered %.2f s after PE 0 started "
+              "pass 2\n", m->src, waited);
   if (m->src == 1 && m->received != 2) ok = false;
-  // every PE must be out long before PE 0 polls again
-  if (m->left < 0 || pass2_start - m->left < kHold / 2) ok = false;
+  // a PE that left pass 1 before PE 0's sleep answers within milliseconds
+  if (!m->left || waited >= kHold / 2) ok = false;
   CmiFree(m);
   if (++replies < CmiNumPes()) return;
   CmiPrintf("interop_flush: %s\n", ok ? "PASS" : "FAIL: a PE left pass 1 only "
@@ -165,7 +165,7 @@ int main(int argc, char **argv) {
   std::this_thread::sleep_for(std::chrono::duration<double>(kHold));
   // pass 2
   if (CmiMyPe() == 0) {
-    pass2_start = now();
+    pass2_start = std::chrono::steady_clock::now();
     CmiSyncBroadcastAllAndFree(sizeof(Msg), newMsg(tell_handler));
   }
   StartInteropScheduler();
