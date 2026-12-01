@@ -48,7 +48,7 @@ option(RECONVERSE_AUTOFETCH_LCW
         "whether to autofetch LCW if LCW cannot be found" OFF)
 set(RECONVERSE_AUTOFETCH_LCW_TAG
     "ad326731b4a660d395d04eecbcd40d1b162b876f"
-    CACHE STRING "The tag to fetch for LCW") # JiakunYan/lcw master, 2026-11-29: the MPI backend runs inside a program that owns MPI, on a communicator the program gives (lcw::initialize_mpi, #7)
+    CACHE STRING "The tag to fetch for LCW")
 
 option(SPANTREE "whether to enable spanning tree collectives" ON) 
 
