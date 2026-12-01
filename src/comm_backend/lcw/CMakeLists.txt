@@ -44,12 +44,46 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCW)
     target_link_libraries(reconverse PUBLIC LCW::lcw)
     target_sources(reconverse PRIVATE comm_backend_lcw.cpp)
     # MPI interop over LCW's MPI backend: the backend passes the program's
-    # communicator to LCW (lcw_mpi.hpp) and calls MPI itself. Without MPI
-    # here, or with an LCW that has no MPI backend, that part is left out.
-    find_package(MPI COMPONENTS CXX)
-    if(MPI_CXX_FOUND)
-      target_link_libraries(reconverse PRIVATE MPI::MPI_CXX)
-      set(RECONVERSE_LCW_FOUND_MPI ON PARENT_SCOPE)
+    # communicator to LCW (lcw_mpi.hpp) and calls MPI itself, so reconverse
+    # links MPI too, but only when LCW has that backend, which its
+    # lcw_config.hpp says. If that file is not found, MPI is tried anyway;
+    # comm_backend_lcw.h makes the same test when compiling.
+    set(_lcw_config "")
+    if(lcw_BINARY_DIR)
+      file(GLOB_RECURSE _lcw_config ${lcw_BINARY_DIR}/lcw_config.hpp)
+    else()
+      get_target_property(_lcw_includes LCW::lcw INTERFACE_INCLUDE_DIRECTORIES)
+      if(_lcw_includes)
+        find_file(_lcw_config_file lcw_config.hpp PATHS ${_lcw_includes}
+                  NO_DEFAULT_PATH)
+        if(_lcw_config_file)
+          set(_lcw_config ${_lcw_config_file})
+        endif()
+      endif()
+    endif()
+    set(_lcw_has_mpi ON)
+    if(_lcw_config)
+      list(GET _lcw_config 0 _lcw_config)
+      file(STRINGS ${_lcw_config} _lcw_mpi_define
+           REGEX "^#define LCW_ENABLE_BACKEND_MPI")
+      if(NOT _lcw_mpi_define)
+        set(_lcw_has_mpi OFF)
+      endif()
+    endif()
+    if(NOT _lcw_has_mpi)
+      message(STATUS "MPI interop over LCW: not built (LCW has no MPI backend).")
+    else()
+      find_package(MPI COMPONENTS CXX)
+      if(MPI_CXX_FOUND)
+        target_link_libraries(reconverse PRIVATE MPI::MPI_CXX)
+        set(RECONVERSE_LCW_FOUND_MPI ON PARENT_SCOPE)
+        message(STATUS "MPI interop over LCW: built.")
+      else()
+        message(
+          WARNING
+            "MPI (C++) was not found, so MPI interop over LCW is not built: CmiInteropMpiTransport returns 0, and a program that owns MPI gets no LCW transport on its communicator."
+        )
+      endif()
     endif()
     set(RECONVERSE_ENABLE_COMM_LCW ON PARENT_SCOPE)
   else()

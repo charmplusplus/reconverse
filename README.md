@@ -99,17 +99,18 @@ If LCI is autofetched, you can further customize the LCI build by passing additi
 * **`FETCHCONTENT_SOURCE_DIR_LCW`** (not set by default)
   Path to a local LCW source tree. If set, autofetch uses this local copy instead of fetching from GitHub.
 
-LCW needs its MPI backend for the default `+lcw_backend mpi`; it has it whenever CMake finds MPI when LCW is configured. LCW also builds its LCI backend when LCI is present (`+lcw_backend auto` or `lci` selects it).
+LCW needs its MPI backend for the default `+lcw_backend mpi`; it has it whenever CMake finds MPI when LCW is configured. LCW also builds its LCI backend when LCI is present: `+lcw_backend lci` selects it. `+lcw_backend auto` selects MPI when LCW has it (the environment variable `LCW_BACKEND_AUTO` overrides). An unknown name ends the run with a message.
 
 ##### MPI interoperation over LCW
 
 With `+backend lcw` (and LCW's MPI backend, the default), Reconverse can run inside a program that owns MPI, with its messages carried by that MPI library. The program initializes MPI, checks `CmiInteropMpiTransport(argv)`, calls `CmiInteropSetMpiComm(MPI_Comm_c2f(comm))` and then `ConverseInit`. Charm++'s `CharmLibInit` and `CharmMpiMain` do this.
 
-- Process `i` of the run is rank `i` of `comm`, which need not be `MPI_COMM_WORLD`: the run has the processes of `comm` and no others. LCW duplicates `comm`, so the program may free it.
+- Process `i` of the run is rank `i` of `comm`, an intracommunicator that need not be `MPI_COMM_WORLD`: the run has the processes of `comm` and no others. `ConverseInit` duplicates `comm`, so the program may free it once `ConverseInit` has returned, not before.
+- The program and Reconverse must be built with the same MPI library: the handle is written by the program's `MPI_Comm_c2f` and read by Reconverse's `MPI_Comm_f2c`.
 - Reconverse neither initializes nor finalizes MPI, and uses no PMI or TCP bootstrap of its own.
-- Thread level: every PE sends and polls from its own thread, so a process with several PEs needs `MPI_THREAD_MULTIPLE`. With one PE per process `MPI_THREAD_FUNNELED` is enough if the thread that calls `ConverseInit` initialized MPI, `MPI_THREAD_SERIALIZED` otherwise. The run aborts at startup, naming both levels, if MPI provides less.
+- Thread level: every PE sends and polls from its own thread, so a process with several PEs needs `MPI_THREAD_MULTIPLE`. With one PE per process Reconverse and LCW start no thread, and only the thread that calls `ConverseInit` calls MPI: any level will do, plain `MPI_Init` included, if that thread initialized MPI, and `MPI_THREAD_SERIALIZED` is needed otherwise. `ConverseInit` aborts on its own thread, before it starts a PE thread, naming both levels, if MPI provides less.
 - MPI and Reconverse share MPI's progress engine: a message already handed to MPI is delivered while its sender is blocked in an MPI call. With the LCI backend beside MPI it is not, if it needs the sender's progress (a rendezvous).
-- `CmiAbort` ends the job with `MPI_Abort(MPI_COMM_WORLD, 1)`, also without interop.
+- In a run of two or more processes, `CmiAbort` ends the job with `MPI_Abort(MPI_COMM_WORLD, 1)`, also without interop. A one-process run closes the backend at startup, so its `CmiAbort` ends only that process; a program that runs it inside a larger MPI job sets an abort hook (`CmiSetAbortHook`) that calls `MPI_Abort`.
 
 ## Run Reconverse
 

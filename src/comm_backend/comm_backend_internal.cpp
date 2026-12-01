@@ -18,20 +18,23 @@ static const char *const kDefaultBackend = "lcw";
 static const char *const kDefaultBackend = "none";
 #endif
 
-// The value that follows the last `flag` in argv, or def; argv is not changed.
+// The value that follows the first `flag` in argv, which is the one
+// CmiGetArgStringDesc takes, or def; argv is not changed.
 static const char *peekArg(char **argv, const char *flag, const char *def) {
-  const char *val = def;
   for (int i = 0; argv != nullptr && argv[i] != nullptr; i++)
-    if (strcmp(argv[i], flag) == 0 && argv[i + 1] != nullptr)
-      val = argv[i + 1];
-  return val;
+    if (strcmp(argv[i], flag) == 0)
+      return argv[i + 1] != nullptr ? argv[i + 1] : def;
+  return def;
 }
 
-// Whether a run with these arguments sends through LCW's MPI backend
 bool usesMpiTransport(char **argv) {
 #if defined(RECONVERSE_ENABLE_COMM_LCW) && defined(RECONVERSE_LCW_MPI)
-  return strcmp(peekArg(argv, "+backend", kDefaultBackend), "lcw") == 0 &&
-         strcmp(peekArg(argv, "+lcw_backend", "mpi"), "mpi") == 0;
+  if (strcmp(peekArg(argv, "+backend", kDefaultBackend), "lcw") != 0)
+    return false;
+  lcw::backend_t backend;
+  return lcw_impl::resolveBackend(peekArg(argv, "+lcw_backend", nullptr),
+                                  &backend) &&
+         backend == lcw::backend_t::MPI;
 #else
   return false;
 #endif
@@ -95,6 +98,12 @@ void exit() {
 void abortAll(int exit_code, const char *msg) {
   if (gCommBackend) {
     gCommBackend->abortAll(exit_code, msg);
+  }
+}
+
+void checkThreads(int num_threads) {
+  if (gCommBackend) {
+    gCommBackend->checkThreads(num_threads);
   }
 }
 

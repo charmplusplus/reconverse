@@ -356,12 +356,13 @@ extern int CmiInteropReturnOnExit;
 // says whether a run with these arguments (+backend, +lcw_backend; argv is
 // not changed) sends its messages through MPI: the program then calls
 // CmiInteropSetMpiComm before ConverseInit, with the Fortran handle
-// (MPI_Comm_c2f) of the communicator the runtime is to use. Process i is rank
-// i of that communicator, the runtime uses a duplicate of it, and it neither
+// (MPI_Comm_c2f) of the intracommunicator the runtime is to use, which must
+// stay valid until ConverseInit has returned. Process i is rank i of that
+// communicator, the runtime uses a duplicate of it, and it neither
 // initializes nor finalizes MPI. The program must have initialized MPI with
 // MPI_THREAD_MULTIPLE if a process has several PEs; with one PE per process
-// MPI_THREAD_FUNNELED is enough if the thread that calls ConverseInit also
-// initialized MPI, MPI_THREAD_SERIALIZED otherwise. See README.md.
+// any level will do if the thread that calls ConverseInit also initialized
+// MPI, and MPI_THREAD_SERIALIZED is needed otherwise. See README.md.
 CLINKAGE int CmiInteropMpiTransport(char **argv);
 CLINKAGE void CmiInteropSetMpiComm(int fcomm);
 

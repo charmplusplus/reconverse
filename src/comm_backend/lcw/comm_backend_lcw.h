@@ -28,12 +28,18 @@ struct device_t {
   }
 };
 
+// The LCW backend that a +lcw_backend value names (nullptr: none given, the
+// default, mpi), with auto resolved as lcw::initialize resolves it. False
+// for a name that is not one of auto, mpi, lci, lci2, lci1, gex.
+bool resolveBackend(const char *name, lcw::backend_t *backend);
+
 class CommBackendLCW : public CommBackendBase {
 public:
   void init(char **argv) override;
   void init_mempool() override {}
   void exit() override;
   void abortAll(int exit_code, const char *msg) override;
+  void checkThreads(int num_threads) override;
   void initThread(int thread_id, int num_threads) override;
   void exitThread() override;
   int getMyNodeId() override;
