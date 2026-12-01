@@ -17,6 +17,7 @@ public:
   virtual void init_mempool() = 0;
   virtual void exit() = 0;
   virtual void abortAll(int exit_code, const char *msg) {}
+  virtual void checkThreads(int num_threads) {}
   virtual void initThread(int thread_id, int num_threads) {}
   virtual void exitThread() {}
   virtual int getMyNodeId() = 0;
@@ -65,6 +66,13 @@ public:
   virtual void free(void* msg) {};
   virtual ~CommBackendBase() {};
 };
+
+// Whether a run with these arguments sends through LCW's MPI backend. It
+// reads +backend and +lcw_backend as init() and CommBackendLCW::init() do.
+bool usesMpiTransport(char **argv);
+// The communicator given to CmiInteropSetMpiComm, as a Fortran handle
+extern bool gInteropMpiCommSet;
+extern int gInteropMpiComm;
 
 } // namespace comm_backend
 

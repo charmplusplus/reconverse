@@ -6,16 +6,47 @@ CommBackendBase *gCommBackend = nullptr;
 int gNumNodes = 1;
 int gMyNodeID = 0;
 
-void init(char **argv) {
-  const char *backend_str = nullptr;
+bool gInteropMpiCommSet = false;
+int gInteropMpiComm = 0;
+
 // default to LCI if both are enabled
 #ifdef RECONVERSE_ENABLE_COMM_LCI2
-  backend_str = "lci";
+static const char *const kDefaultBackend = "lci";
 #elif defined(RECONVERSE_ENABLE_COMM_LCW)
-  backend_str = "lcw";
+static const char *const kDefaultBackend = "lcw";
 #else
-  backend_str = "none";
+static const char *const kDefaultBackend = "none";
 #endif
+
+// The value that follows the first `flag` in argv, which is the one
+// CmiGetArgStringDesc takes, or def; argv is not changed.
+static const char *peekArg(char **argv, const char *flag, const char *def) {
+  for (int i = 0; argv != nullptr && argv[i] != nullptr; i++)
+    if (strcmp(argv[i], flag) == 0)
+      return argv[i + 1] != nullptr ? argv[i + 1] : def;
+  return def;
+}
+
+bool usesMpiTransport(char **argv) {
+#if defined(RECONVERSE_ENABLE_COMM_LCW) && defined(RECONVERSE_LCW_MPI)
+  if (strcmp(peekArg(argv, "+backend", kDefaultBackend), "lcw") != 0)
+    return false;
+  lcw::backend_t backend;
+  return lcw_impl::resolveBackend(peekArg(argv, "+lcw_backend", nullptr),
+                                  &backend) &&
+         backend == lcw::backend_t::MPI;
+#else
+  return false;
+#endif
+}
+
+void init(char **argv) {
+  const char *backend_str = kDefaultBackend;
+  if (gInteropMpiCommSet && !usesMpiTransport(argv))
+    CmiAbort("CmiInteropSetMpiComm was called, but this run's communication "
+             "backend is not LCW over MPI (+backend lcw, without +lcw_backend "
+             "or with +lcw_backend mpi, in a build whose LCW has the MPI "
+             "backend).\n");
   char *backend_str_input = nullptr;
   CmiGetArgStringDesc(argv, "+backend", &backend_str_input,
                       "Communication backend to use {lci, lcw} ");
@@ -67,6 +98,12 @@ void exit() {
 void abortAll(int exit_code, const char *msg) {
   if (gCommBackend) {
     gCommBackend->abortAll(exit_code, msg);
+  }
+}
+
+void checkThreads(int num_threads) {
+  if (gCommBackend) {
+    gCommBackend->checkThreads(num_threads);
   }
 }
 
@@ -229,3 +266,12 @@ void deregisterMemory(mr_t mr) {
 }
 
 } // namespace comm_backend
+
+int CmiInteropMpiTransport(char **argv) {
+  return comm_backend::usesMpiTransport(argv);
+}
+
+void CmiInteropSetMpiComm(int fcomm) {
+  comm_backend::gInteropMpiComm = fcomm;
+  comm_backend::gInteropMpiCommSet = true;
+}

@@ -672,6 +672,8 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     if (Cmi_mynode == 0)
       fprintf(stderr, "Error: %s\n", sizeArgError);
     // This is the thread that called ConverseInit; no PE thread exists yet.
+    // The backend goes first: the hook may finalize what it runs on (MPI).
+    comm_backend::exit();
     CmiExitHookFn hook = exitHook.load();
     if (hook != nullptr)
       hook(1);
@@ -690,6 +692,7 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     Cmi_mynodesize = 1;
     Cmi_npes = Cmi_numnodes;
   }
+  comm_backend::checkThreads(Cmi_mynodesize);
 
   if (Cmi_mynode == 0)
   {

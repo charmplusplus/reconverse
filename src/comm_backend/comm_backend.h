@@ -53,6 +53,12 @@ void exit();
  */
 void abortAll(int exit_code, const char *msg);
 /**
+ * @brief Check that the process can run num_threads PE threads over this
+ * backend; aborts with a message if not. Called by ConverseInit on its own
+ * thread once the per-process PE count is known, before any PE thread exists.
+ */
+void checkThreads(int num_threads);
+/**
  * @brief Initialize the communication backend for a new thread. Not
  * thread-safe.
  */

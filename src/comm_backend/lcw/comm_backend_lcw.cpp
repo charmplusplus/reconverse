@@ -1,4 +1,7 @@
 #include "converse_internal.h"
+#ifdef RECONVERSE_LCW_MPI
+#include "lcw_mpi.hpp"
+#endif
 
 namespace comm_backend {
 namespace lcw_impl {
@@ -73,6 +76,72 @@ void remoteRdvHeaderCallback(lcw::request_t request) {
   CmiFree(request.buffer);
 }
 
+bool resolveBackend(const char *name, lcw::backend_t *backend) {
+  if (name == nullptr || strcmp(name, "mpi") == 0) {
+    *backend = lcw::backend_t::MPI;
+  } else if (strcmp(name, "lci") == 0 || strcmp(name, "lci2") == 0) {
+    *backend = lcw::backend_t::LCI2;
+  } else if (strcmp(name, "lci1") == 0) {
+    *backend = lcw::backend_t::LCI;
+  } else if (strcmp(name, "gex") == 0) {
+    *backend = lcw::backend_t::GEX;
+  } else if (strcmp(name, "auto") == 0) {
+    // As lcw::alloc_backend: MPI, LCI2, LCI in that order of preference,
+    // unless LCW_BACKEND_AUTO names one (in LCW's names, where lci is LCI 1).
+#ifdef LCW_ENABLE_BACKEND_MPI
+    *backend = lcw::backend_t::MPI;
+#elif defined(LCW_ENABLE_BACKEND_LCI2)
+    *backend = lcw::backend_t::LCI2;
+#else
+    *backend = lcw::backend_t::LCI;
+#endif
+    const char *env = getenv("LCW_BACKEND_AUTO");
+    if (env != nullptr) {
+      if (strcmp(env, "mpi") == 0) *backend = lcw::backend_t::MPI;
+      else if (strcmp(env, "lci") == 0) *backend = lcw::backend_t::LCI;
+      else if (strcmp(env, "lci2") == 0) *backend = lcw::backend_t::LCI2;
+      else if (strcmp(env, "gex") == 0) *backend = lcw::backend_t::GEX;
+    }
+  } else {
+    return false;
+  }
+  return true;
+}
+
+#ifdef RECONVERSE_LCW_MPI
+static const char *mpiThreadLevelName(int level) {
+  if (level == MPI_THREAD_SINGLE) return "MPI_THREAD_SINGLE";
+  if (level == MPI_THREAD_FUNNELED) return "MPI_THREAD_FUNNELED";
+  if (level == MPI_THREAD_SERIALIZED) return "MPI_THREAD_SERIALIZED";
+  if (level == MPI_THREAD_MULTIPLE) return "MPI_THREAD_MULTIPLE";
+  return "an unknown level";
+}
+
+// Aborts unless MPI provides `required`. One PE per process: the only thread
+// that calls MPI for the runtime is the one that called ConverseInit, and the
+// runtime and LCW start no other. Several: every PE sends and polls from its
+// own thread, without a lock.
+// num_threads is 1 when init calls it, before the PE count is known, so that
+// message also names the level several PEs need: a program that raised the
+// level only to `required` would otherwise abort again in checkThreads.
+static void requireThreadLevel(int provided, int required, int num_threads) {
+  if (provided >= required) return;
+  if (num_threads > 1)
+    CmiAbort("MPI interop over LCW: this process has %d PEs, which needs "
+             "%s, but MPI provides %s. Initialize MPI with "
+             "MPI_Init_thread(..., %s, ...), or run one PE per process.\n",
+             num_threads, mpiThreadLevelName(required),
+             mpiThreadLevelName(provided), mpiThreadLevelName(required));
+  CmiAbort("MPI interop over LCW: ConverseInit is called on a thread other "
+           "than the one that initialized MPI, but MPI provides %s. That "
+           "needs %s with one PE per process and MPI_THREAD_MULTIPLE with "
+           "several. Initialize MPI with MPI_Init_thread at the level the "
+           "run needs, or, with one PE per process, start the runtime on "
+           "the thread that initialized MPI.\n",
+           mpiThreadLevelName(provided), mpiThreadLevelName(required));
+}
+#endif
+
 void CommBackendLCW::init(char **argv) {
   CmiAssertMsg(g_lcw_backend == nullptr,
                "LCW backend has already been initialized");
@@ -83,24 +152,45 @@ void CommBackendLCW::init(char **argv) {
   char *backend_str = nullptr;
   CmiGetArgStringDesc(
       argv, "+lcw_backend", &backend_str,
-      "LCW backend to use {auto, lci, mpi, lci2, gex}. Default=mpi");
-  lcw::backend_t backend = lcw::backend_t::MPI;
-  if (backend_str) {
-    if (strcmp(backend_str, "auto") == 0) {
-      backend = lcw::backend_t::AUTO;
-    } else if (strcmp(backend_str, "lci1") == 0) {
-      backend = lcw::backend_t::LCI;
-    } else if (strcmp(backend_str, "mpi") == 0) {
-      backend = lcw::backend_t::MPI;
-    } else if (strcmp(backend_str, "lci") == 0) {
-      backend = lcw::backend_t::LCI2;
-    } else if (strcmp(backend_str, "lci2") == 0) {
-      backend = lcw::backend_t::LCI2;
-    } else if (strcmp(backend_str, "gex") == 0) {
-      backend = lcw::backend_t::GEX;
-    }
+      "LCW backend to use {auto, mpi, lci, lci2, lci1, gex}. Default=mpi");
+  lcw::backend_t backend;
+  if (!resolveBackend(backend_str, &backend))
+    CmiAbort("Unknown +lcw_backend %s: expected auto, mpi, lci, lci2, lci1 "
+             "or gex.\n", backend_str);
+#ifdef RECONVERSE_LCW_MPI
+  if (gInteropMpiCommSet) {
+    // comm_backend::init has checked that the backend is MPI.
+    int initialized = 0, finalized = 0;
+    MPI_Initialized(&initialized);
+    if (initialized) MPI_Finalized(&finalized);
+    if (!initialized || finalized)
+      CmiAbort("CmiInteropSetMpiComm: MPI must be initialized, and not yet "
+               "finalized, when ConverseInit is called.\n");
+    m_mpi = true;
+    MPI_Comm comm = MPI_Comm_f2c(gInteropMpiComm);
+    int inter = 0;
+    MPI_Comm_test_inter(comm, &inter);
+    if (inter)
+      CmiAbort("CmiInteropSetMpiComm: the communicator is an "
+               "intercommunicator; the runtime needs an intracommunicator, "
+               "whose ranks are its processes.\n");
+    // With one PE per process, the least this thread needs; checkThreads
+    // raises it once the PE count is known.
+    int is_main = 0;
+    MPI_Is_thread_main(&is_main);
+    MPI_Query_thread(&m_mpi_provided);
+    requireThreadLevel(m_mpi_provided,
+                       is_main ? MPI_THREAD_SINGLE : MPI_THREAD_SERIALIZED, 1);
+    m_mpi_interop = true;
+    // LCW's own level check is given the level MPI has, so it passes: LCW
+    // cannot know the PE count, and the checks here and in checkThreads do.
+    lcw::initialize_mpi(comm, m_mpi_provided);
+  } else
+#endif
+  {
+    lcw::initialize(backend);
+    m_mpi = backend == lcw::backend_t::MPI;
   }
-  lcw::initialize(backend);
 
   m_local_comp = lcw::alloc_handler(localCallback);
   m_remote_comp = lcw::alloc_handler(remoteCallback);
@@ -128,6 +218,25 @@ void CommBackendLCW::exit() {
   lcw::finalize();
 
   g_lcw_backend = nullptr;
+}
+
+// With the MPI backend, ends every process of the job; LCW's other backends
+// have no call for it.
+void CommBackendLCW::abortAll(int exit_code, const char *msg) {
+#ifdef RECONVERSE_LCW_MPI
+  if (!m_mpi) return;
+  int initialized = 0, finalized = 0;
+  if (MPI_Initialized(&initialized) != MPI_SUCCESS || !initialized) return;
+  if (MPI_Finalized(&finalized) != MPI_SUCCESS || finalized) return;
+  MPI_Abort(MPI_COMM_WORLD, exit_code);
+#endif
+}
+
+void CommBackendLCW::checkThreads(int num_threads) {
+#ifdef RECONVERSE_LCW_MPI
+  if (m_mpi_interop && num_threads > 1)
+    requireThreadLevel(m_mpi_provided, MPI_THREAD_MULTIPLE, num_threads);
+#endif
 }
 
 void CommBackendLCW::initThread(int thread_id, int num_threads) {
