@@ -16,7 +16,8 @@
 // all PEs how many messages they have received until the sum is the number
 // sent. If the sum stops growing for `wait` seconds the test fails: every PE
 // then tells every other how many messages it sent it, each destination prints
-// which numbers are missing, and each process raises SIGUSR2, on which the LCI
+// which numbers are missing, and each process that has a SIGUSR2 handler (the
+// LCI backend's, with +lci_send_stats) raises the signal, on which that
 // backend prints its send queues.
 //
 // Usage: send_stress [rounds = 200] [burst = 16] [wait seconds = 15]
@@ -191,7 +192,12 @@ static void countReplyHandler(void *vmsg) {
 static void dumpHandler(void *msg) {
   CmiFree(msg);
 #ifndef _WIN32
-  if (!signalled.exchange(true)) raise(SIGUSR2);
+  // Only where a handler is installed: the default action ends the process.
+  struct sigaction sa;
+  if (!signalled.exchange(true) && sigaction(SIGUSR2, nullptr, &sa) == 0 &&
+      ((sa.sa_flags & SA_SIGINFO) ||
+       (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN)))
+    raise(SIGUSR2);
 #endif
   PeState *s = CpvAccess(st);
   for (int d = 0; d < CmiNumPes(); d++) {
