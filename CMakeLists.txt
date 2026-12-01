@@ -47,8 +47,8 @@ option(RECONVERSE_TRY_ENABLE_COMM_LCW "whether to enable the LCW backend" ON)
 option(RECONVERSE_AUTOFETCH_LCW
         "whether to autofetch LCW if LCW cannot be found" OFF)
 set(RECONVERSE_AUTOFETCH_LCW_TAG
-    "20689cad808bdb3af32a4707485d8e0d41fdfbe0"
-    CACHE STRING "The tag to fetch for LCW") # master branch as of 2025-09-25
+    "ad326731b4a660d395d04eecbcd40d1b162b876f"
+    CACHE STRING "The tag to fetch for LCW")
 
 option(SPANTREE "whether to enable spanning tree collectives" ON) 
 
