@@ -41,7 +41,8 @@ alignas(CMI_CACHE_LINE_SIZE) std::atomic<long> g_rdv_inflight{0};
 
 std::vector<CompHandler> g_handlers;
 
-// Set by SIGUSR2; the next progress() of the process prints its send queues.
+// Set by SIGUSR2 (handled with +lci_send_stats); the next progress() of the
+// process prints its send queues.
 static std::atomic<bool> g_report_requested{false};
 #ifndef _WIN32
 static void reportSignalHandler(int) {
@@ -168,7 +169,7 @@ void* CommBackendLCI::malloc(int n_bytes, int header)
           ptr = res + sizeof(mempool_header);
           // Record the pool block's registration handle in the chunk header so
           // inter-node sends pass a valid MR to LCI. Otherwise MRFIELD(msg) reads
-          // uninitialized bytes from a reused slot and getThreadLocalMR()
+          // uninitialized bytes from a reused slot and getDeviceMR()
           // dereferences a garbage pointer.
           ((CmiChunkHeader *)ptr)->mr = GetMemHndl(res);
         }
@@ -339,18 +340,20 @@ void CommBackendLCI::init(char **argv) {
   m_sendStats = CmiGetArgFlagDesc(argv, "+lci_send_stats",
       "each process that queued sends prints how many: at exit, and every 10 "
       "seconds while any are queued");
-  m_lastReport = CmiWallTimer();
 #ifndef _WIN32
-  // SIGUSR2 asks for the queue line, unless the program uses the signal.
+  // With +lci_send_stats, SIGUSR2 asks for the queue line, unless the program
+  // uses the signal. exit() puts the default action back.
   struct sigaction old;
-  if (sigaction(SIGUSR2, nullptr, &old) == 0 && old.sa_handler == SIG_DFL) {
+  if (m_sendStats && sigaction(SIGUSR2, nullptr, &old) == 0 &&
+      !(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_DFL) {
     struct sigaction sa {};
     sa.sa_handler = reportSignalHandler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
-    sigaction(SIGUSR2, &sa, nullptr);
+    m_signalInstalled = sigaction(SIGUSR2, &sa, nullptr) == 0;
   }
 #endif
+  m_pending.resize(lci::get_rank_n());
   m_pendingOfRank.reset(new std::atomic<uint32_t>[lci::get_rank_n()]);
   for (int i = 0; i < lci::get_rank_n(); i++)
     m_pendingOfRank[i].store(0, std::memory_order_relaxed);
@@ -372,20 +375,50 @@ void CommBackendLCI::abortAll(int exit_code, const char *msg) {
 }
 
 void CommBackendLCI::exit() {
-  if (m_sendStats && m_everQueued != 0) {
-    std::lock_guard<std::mutex> lock(m_pendingMutex);
-    reportQueues("at exit");
-  }
   // Operations still queued (ConverseExit's flushSends gave up, or they were
-  // issued after it) are not delivered; give the messages' buffers back.
-  for (auto &entry : m_pending)
-    for (const PendingOp &op : entry.second)
-      if (op.kind == PendingOp::AM)
-        op.localComp({op.local_buf, op.size, op.user_context});
-  m_pending.clear();
-  m_pendingRanks.clear();
-  m_nPending.store(0, std::memory_order_relaxed);
-  m_pendingBytes.store(0, std::memory_order_relaxed);
+  // issued after it) are dropped and reported. A message's buffer goes back
+  // to its owner; a get or put has no completion to report, so its handler
+  // is not called.
+  std::vector<PendingOp> dropped;
+  {
+    std::lock_guard<std::mutex> lock(m_pendingMutex);
+    if (m_sendStats && m_everQueued != 0) reportQueues("at exit");
+    size_t kinds[3] = {0, 0, 0};
+    for (int rank : m_pendingRanks) {
+      for (const PendingOp &op : m_pending[rank]) {
+        kinds[op.kind]++;
+        dropped.push_back(op);
+      }
+      m_pending[rank].clear();
+      m_pendingOfRank[rank].store(0, std::memory_order_relaxed);
+    }
+    if (!dropped.empty())
+      CmiError("Reconverse> Warning: process %d exits with %zu operations "
+               "(%zu bytes) that were never handed to the network and are "
+               "dropped: %zu messages, %zu gets, %zu puts, for %zu "
+               "destination processes\n",
+               lci::get_rank_me(), dropped.size(),
+               m_pendingBytes.load(std::memory_order_relaxed),
+               kinds[PendingOp::AM], kinds[PendingOp::GET],
+               kinds[PendingOp::PUT], m_pendingRanks.size());
+    m_pendingRanks.clear();
+    m_nPending.store(0, std::memory_order_relaxed);
+    m_pendingBytes.store(0, std::memory_order_relaxed);
+  }
+  for (const PendingOp &op : dropped) {
+    delete op.args;
+    if (op.kind == PendingOp::AM)
+      op.localComp({op.local_buf, op.size, op.user_context});
+  }
+#ifndef _WIN32
+  if (m_signalInstalled) {
+    struct sigaction now;
+    if (sigaction(SIGUSR2, nullptr, &now) == 0 &&
+        !(now.sa_flags & SA_SIGINFO) && now.sa_handler == reportSignalHandler)
+      signal(SIGUSR2, SIG_DFL);
+    m_signalInstalled = false;
+  }
+#endif
   // A rendezvous AM's data is written using the registrations of pool blocks
   // on both ends (the send buffer's, and the receive buffer's through
   // AllocatorLCI::allocate_with_mr), which deregisterAllMemory releases. So
@@ -484,15 +517,18 @@ void CommBackendLCI::issueAm(int rank, const void *local_buf, size_t size, mr_t 
 // One attempt to hand an operation to LCI. `done`: it completed in the call
 // and the caller owes op.localComp. `retry`: LCI did not take it. `locked`:
 // nor did it, because another thread was posting on the device. `capped`: an
-// AM above m_maxEager, with m_rdvMax of them in flight.
-CommBackendLCI::PostResult CommBackendLCI::postOp(const PendingOp &op) {
+// AM above m_maxEager, with m_rdvMax of them in flight. A refused operation
+// keeps op.args for its next attempt.
+CommBackendLCI::PostResult CommBackendLCI::postOp(PendingOp &op) {
   bool rdv = op.kind == PendingOp::AM && op.size > m_maxEager;
   if (rdv && detail::g_rdv_inflight.fetch_add(1, std::memory_order_relaxed) >=
                  m_rdvMax) {
     detail::g_rdv_inflight.fetch_sub(1, std::memory_order_relaxed);
     return PostResult::capped;
   }
-  auto args = new localCallbackArgs{op.localComp, op.user_context, rdv};
+  if (op.args == nullptr)
+    op.args = new localCallbackArgs{op.localComp, op.user_context, rdv};
+  localCallbackArgs *args = op.args;
   void *buf = const_cast<void *>(op.local_buf);
   lci::status_t status;
   switch (op.kind) {
@@ -519,10 +555,13 @@ CommBackendLCI::PostResult CommBackendLCI::postOp(const PendingOp &op) {
                  .user_context(args)();
     break;
   }
-  if (status.is_posted()) return PostResult::posted;
-  delete args;
+  if (status.is_posted()) return PostResult::posted;  // the callback frees args
   if (rdv) detail::g_rdv_inflight.fetch_sub(1, std::memory_order_relaxed);
-  if (!status.is_retry()) return PostResult::done;
+  if (!status.is_retry()) {
+    delete args;
+    op.args = nullptr;
+    return PostResult::done;
+  }
   return status.get_error().errorcode == lci::errorcode_t::retry_lock
              ? PostResult::locked
              : PostResult::retry;
@@ -530,10 +569,11 @@ CommBackendLCI::PostResult CommBackendLCI::postOp(const PendingOp &op) {
 
 // Hands the operation to LCI, or queues it: at once if its rank has a queue
 // (then polling up to m_postTries times while it has), else after m_postTries
-// attempts (one inside a completion callback) with progress in between. An attempt that only lost the device's post lock to
-// another thread is repeated up to kLockTries times without counting. Never
-// waits for LCI to take the operation.
-void CommBackendLCI::submit(const PendingOp &op) {
+// attempts (one inside a completion callback) with progress in between. An
+// attempt that only lost the device's post lock to another thread is repeated
+// up to kLockTries times without counting. Never waits for LCI to take the
+// operation.
+void CommBackendLCI::submit(PendingOp op) {
   const int kLockTries = 1000;
   bool mayProgress = !detail::g_in_progress_callback;
   // An AM above m_maxEager polls only between attempts; the others, after
@@ -594,17 +634,19 @@ void CommBackendLCI::postPending() {
   std::unique_lock<std::mutex> lock(m_pendingMutex, std::try_to_lock);
   if (!lock.owns_lock()) return;  // being posted, or appended to
   detail::g_in_post_pending = true;
-  if (m_sendStats && CmiWallTimer() - m_lastReport > 10.0) {
-    reportQueues("periodic");
-    m_lastReport = CmiWallTimer();
+  if (m_sendStats) {
+    double now = CmiWallTimer();
+    if (now - m_lastReport > 10.0) {
+      reportQueues("periodic");
+      m_lastReport = now;
+    }
   }
   std::vector<PendingOp> completed;
   int failed = 0;
   for (size_t n = m_pendingRanks.size(); n > 0 && failed < kFailedRanks; n--) {
     int rank = m_pendingRanks.front();
     m_pendingRanks.pop_front();
-    auto it = m_pending.find(rank);
-    std::deque<PendingOp> &q = it->second;
+    std::deque<PendingOp> &q = m_pending[rank];
     while (!q.empty()) {
       PostResult r = postOp(q.front());
       if (r != PostResult::posted && r != PostResult::done) break;
@@ -614,9 +656,7 @@ void CommBackendLCI::postPending() {
       m_pendingOfRank[rank].fetch_sub(1, std::memory_order_relaxed);
       m_nPending.fetch_sub(1, std::memory_order_release);
     }
-    if (q.empty()) {
-      m_pending.erase(it);
-    } else {
+    if (!q.empty()) {
       m_pendingRanks.push_back(rank);
       failed++;
     }
@@ -630,13 +670,13 @@ void CommBackendLCI::postPending() {
 void CommBackendLCI::reportQueues(const char *when) {
   std::string ranks;
   int listed = 0;
-  for (const auto &entry : m_pending) {
+  for (int rank : m_pendingRanks) {
     if (listed++ == 16) {
       ranks += " ...";
       break;
     }
-    ranks += " " + std::to_string(entry.first) + "(" +
-             std::to_string(entry.second.size()) + ")";
+    ranks += " " + std::to_string(rank) + "(" +
+             std::to_string(m_pending[rank].size()) + ")";
   }
   CmiError("Reconverse> LCI sends, process %d, %s: %zu operations (%zu bytes) "
            "queued now, for %zu destination processes [process(operations):%s]; "
@@ -644,53 +684,44 @@ void CommBackendLCI::reportQueues(const char *when) {
            "%zu at a time; %ld rendezvous sends in flight (limit %ld)\n",
            lci::get_rank_me(), when,
            m_nPending.load(std::memory_order_relaxed),
-           m_pendingBytes.load(std::memory_order_relaxed), m_pending.size(),
-           ranks.c_str(), m_everQueued, m_everQueuedBytes, m_maxQueued,
+           m_pendingBytes.load(std::memory_order_relaxed),
+           m_pendingRanks.size(), ranks.c_str(), m_everQueued,
+           m_everQueuedBytes, m_maxQueued,
            detail::g_rdv_inflight.load(std::memory_order_relaxed), m_rdvMax);
 }
 
-size_t CommBackendLCI::pendingSends(size_t *bytes) {
-  if (bytes) *bytes = m_pendingBytes.load(std::memory_order_relaxed);
-  return m_nPending.load(std::memory_order_relaxed);
-}
-
-// Polls every device and posts from the queues until they are empty. Gives up
-// once kFlushStallSeconds pass with no queued operation posted (a destination
-// that never drains), and reports what is left.
-void CommBackendLCI::flushSends() {
+// Polls every device and posts from the queues until no operation is queued
+// and no rendezvous send is in flight. Each time kFlushStallSeconds pass with
+// neither count changing (a destination that does not poll) it reports the
+// queues, and then returns if mayGiveUp; what is queued stays queued.
+void CommBackendLCI::flushSends(bool mayGiveUp) {
   const double kFlushStallSeconds = 60.0;
-  size_t last = m_nPending.load(std::memory_order_acquire);
+  auto outstanding = [this](size_t &queued, long &inflight) {
+    queued = m_nPending.load(std::memory_order_acquire);
+    inflight = detail::g_rdv_inflight.load(std::memory_order_acquire);
+    return queued != 0 || inflight > 0;
+  };
+  size_t lastQueued, queued;
+  long lastInflight, inflight;
+  if (!outstanding(lastQueued, lastInflight)) return;
   double lastChange = CmiWallTimer();
-  for (unsigned long iter = 1; last != 0; iter++) {
+  for (unsigned long iter = 1; outstanding(queued, inflight); iter++) {
     for (int i = 0; i < (int)m_devices.size(); i++)
       progressDevice(i);
-    postPending();
-    size_t now = m_nPending.load(std::memory_order_acquire);
-    if (now != last) {
-      last = now;
+    if (queued != 0) postPending();
+    if (queued != lastQueued || inflight != lastInflight) {
+      lastQueued = queued;
+      lastInflight = inflight;
       lastChange = CmiWallTimer();
     } else if (iter % 1024 == 0 &&
                CmiWallTimer() - lastChange > kFlushStallSeconds) {
-      std::string ranks;
-      int listed = 0;
-      {
-        std::lock_guard<std::mutex> lock(m_pendingMutex);
-        for (const auto &entry : m_pending) {
-          if (listed++ == 16) {
-            ranks += " ...";
-            break;
-          }
-          ranks += " " + std::to_string(entry.first) + "(" +
-                   std::to_string(entry.second.size()) + ")";
-        }
+      std::lock_guard<std::mutex> lock(m_pendingMutex);
+      if (mayGiveUp) {
+        reportQueues("flush gave up after 60 s without progress");
+        return;
       }
-      CmiPrintf("Reconverse> Warning: process %d gives up flushing its sends "
-                "after %.0f s without progress: %zu operations (%zu bytes) "
-                "were not handed to the network; destination process "
-                "(operations):%s\n",
-                lci::get_rank_me(), kFlushStallSeconds, now,
-                m_pendingBytes.load(std::memory_order_relaxed), ranks.c_str());
-      return;
+      reportQueues("flush still waiting after 60 s without progress");
+      lastChange = CmiWallTimer();
     }
   }
 }
@@ -874,15 +905,6 @@ lci::device_t CommBackendLCI::getThreadLocalDevice() {
   } else {
     return detail::g_thread_context.tls_device;
   }
-}
-
-// The registration for the device getThreadLocalDevice() posts on: device 0
-// for a thread without one, whose device_idx is -1 after exitThread().
-lci::mr_t CommBackendLCI::getThreadLocalMR(mr_t mr) {
-  int dev = detail::g_thread_context.tls_device.is_empty()
-                ? 0
-                : detail::g_thread_context.device_idx;
-  return getDeviceMR(mr, dev);
 }
 
 // Registers the region on the device the first time it is asked for. Two

@@ -8,11 +8,12 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <unordered_set>
 
 namespace comm_backend {
 namespace lci_impl {
+struct localCallbackArgs;
+
 // A breach of the comm_backend interface with direct access to CmiAlloc/CmiFree
 // There are another way to do this, but this is the simplest way to do it
 struct AllocatorLCI : lci::allocator_base_t {
@@ -67,8 +68,7 @@ public:
                  CompHandler localComp, void *user_context) override;
   bool progress(void) override;
   bool threadMustPoll() override;
-  void flushSends() override;
-  size_t pendingSends(size_t *bytes) override;
+  void flushSends(bool mayGiveUp) override;
   void barrier(void) override;
   mr_t registerMemory(void *addr, size_t size) override;
   // registerMemory, then registered on every device at once
@@ -129,14 +129,17 @@ private:
     void *user_context;
     uintptr_t remote_disp;  // GET, PUT
     lci::rmr_t rmr;         // GET, PUT
+    // What LCI hands the completion callback; made at the first post
+    // attempt and kept until LCI takes the operation.
+    localCallbackArgs *args = nullptr;
   };
   enum class PostResult { posted, done, retry, locked, capped };
   size_t m_maxEager = 0;
   long m_rdvMax = 0;
   int m_postTries = 4;  // +lci_post_tries
   std::mutex m_pendingMutex;
-  std::unordered_map<int, std::deque<PendingOp>> m_pending;  // by rank
-  // The ranks with a queue, in the order postPending() tries them next
+  std::vector<std::deque<PendingOp>> m_pending;  // indexed by rank
+  // The ranks with a nonempty queue, in the order postPending() tries them
   std::deque<int> m_pendingRanks;
   // Read without the lock on the send path: operations waiting for each
   // rank, in all, and their bytes. A count drops only once one is posted.
@@ -147,17 +150,18 @@ private:
   // them at exit
   size_t m_everQueued = 0, m_everQueuedBytes = 0, m_maxQueued = 0;
   bool m_sendStats = false;
-  double m_lastReport = 0;  // +lci_send_stats: time of the last periodic line
+  // +lci_send_stats: CmiWallTimer() at the last periodic line
+  double m_lastReport = 0;
+  bool m_signalInstalled = false;  // SIGUSR2 handler, with +lci_send_stats
   // One line about the queues; the caller holds m_pendingMutex.
   void reportQueues(const char *when);
-  PostResult postOp(const PendingOp &op);
-  void submit(const PendingOp &op);
+  PostResult postOp(PendingOp &op);
+  void submit(PendingOp op);
   void enqueue(const PendingOp &op);
   void postPending();
   int getThreadLocalDeviceIndex();
 
   lci::device_t getThreadLocalDevice();
-  lci::mr_t getThreadLocalMR(mr_t mr);
   lci::mr_t getDeviceMR(mr_t mr, int device_idx);
   bool progressDevice(int device_idx);
   // Progress the caller's device and, if different, the one it posts on.
