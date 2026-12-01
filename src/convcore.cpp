@@ -2160,8 +2160,11 @@ void StartInteropScheduler() {
   CpvAccess(interopExitFlag) = 0;
   CmiNodeAllBarrier();
   // Rank 0 goes back to the program, which may not poll the network before
-  // the next pass, so the sends the backend still holds go out first.
-  if (CmiMyRank() == 0)
+  // the next pass, so the sends the backend still holds go out first. Not
+  // after ConverseExit, which has flushed and may have given up.
+  if (CmiMyRank() == 0 &&
+      std::atomic_load_explicit(&numPEsReadyForExit,
+                                std::memory_order_acquire) == 0)
     comm_backend::flushSends(false);
 }
 

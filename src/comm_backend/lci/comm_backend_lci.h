@@ -138,7 +138,8 @@ private:
   long m_rdvMax = 0;
   int m_postTries = 4;  // +lci_post_tries
   std::mutex m_pendingMutex;
-  std::vector<std::deque<PendingOp>> m_pending;  // indexed by rank
+  // Indexed by rank; a rank's queue is made when it is first needed and kept.
+  std::vector<std::unique_ptr<std::deque<PendingOp>>> m_pending;
   // The ranks with a nonempty queue, in the order postPending() tries them
   std::deque<int> m_pendingRanks;
   // Read without the lock on the send path: operations waiting for each
@@ -155,6 +156,7 @@ private:
   bool m_signalInstalled = false;  // SIGUSR2 handler, with +lci_send_stats
   // One line about the queues; the caller holds m_pendingMutex.
   void reportQueues(const char *when);
+  void reportIfRequested();
   PostResult postOp(PendingOp &op);
   void submit(PendingOp op);
   void enqueue(const PendingOp &op);
