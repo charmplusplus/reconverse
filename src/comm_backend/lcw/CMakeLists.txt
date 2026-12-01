@@ -54,6 +54,10 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCW)
     else()
       get_target_property(_lcw_includes LCW::lcw INTERFACE_INCLUDE_DIRECTORIES)
       if(_lcw_includes)
+        # find_file keeps its result in the cache and would not look again:
+        # drop it, so that a build directory reconfigured against another
+        # LCW install reads that install's lcw_config.hpp.
+        unset(_lcw_config_file CACHE)
         find_file(_lcw_config_file lcw_config.hpp PATHS ${_lcw_includes}
                   NO_DEFAULT_PATH)
         if(_lcw_config_file)
