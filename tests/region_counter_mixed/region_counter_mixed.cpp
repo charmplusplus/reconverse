@@ -39,7 +39,10 @@
     qd_remote  an origin in another process signals and puts 4 times each
               into a counter with no action: its process counts 8 created
               and none processed before they land, and the owner's process
-              counts them processed where they land
+              counts them processed where they land. From a host peer
+              (+ipc), the signals through the counter area count nothing,
+              nor do the puts with mem=alloc, which go through the region
+              arena: they have landed when the call returns
     detach_done  the teardown that CmiRegionDestroy's rule gives for puts
               without a counter and for a counter destroyed before its last
               round fired: the origins (the PEs of the other processes, or
@@ -55,6 +58,19 @@
               starts it and held d ms, so a destroy that completes less
               than d ms after the start, on the owner's clock, did not wait
               for them, and the case fails
+    withheld  two processes on one host (+ipc), with
+              +region_test_take_delay d (error-checking builds): a host
+              peer completes a round (N = 1) with a CmiSignal through shared
+              memory, which pushes the counter onto the owner PE's fired
+              list, and detaches with a done callback that tells the owner;
+              the owner, whose take of the list is held d ms, destroys the
+              counter then. The destroy completes at once and must withhold
+              the index: a counter created from its done callback must get
+              another index. Once the take has queued the round's message
+              and its handler has run, the destroyed counter's action must
+              not have run, the next counter created must get the old index
+              back with the next generation, and neither later counter may
+              be decremented or fire
   nocounter and reuse destroy on the origins' acknowledgements sent right
   after their detaches, which is safe only if each origin's registration,
   sent before its first put, has arrived by then (CmiRegionDestroy's rule):
@@ -63,6 +79,18 @@
   Every case that passes first checks quiescence detection's counts: each
   process installs a QD hook, and the owner adds up created and processed
   over the processes, which must balance once the case is done.
+  mem= chooses the regions' memory: create (CmiRegionCreate of the test's
+  own memory, the default), alloc (CmiRegionAlloc) or both. With both,
+  mixed, threshold, nocounter and reuse use one region of each kind with
+  the same counter, and get gives every other PE a region of each kind;
+  zero, detach_done and qd_remote have one region, CmiRegionAlloc's with
+  alloc or both.
+  With +ipc and two processes on one host, CmiRegionAlloc's regions are in
+  the owner's region arena, which the other process copies into directly,
+  and CmiRegionCreate's are reached through the network in shm mode (through
+  xpmem in xpmem mode), so one counter then receives, in one round,
+  contributions from its own PE, from another PE of its process, through
+  shared memory and through the network.
   These must abort (the CTest entry matches the message):
     count_remote  a remote origin's second contribution before the re-arm
                   (error-checking builds)
@@ -70,6 +98,10 @@
                   counter was destroyed
     detach_all_remote  an origin in another process keeps putting while the
                   owner destroys the region with CMI_DESTROY_DETACH_ALL
+    stale_peer    the same from a host peer (+ipc): the peer attaches again
+                  to the destroyed counter's target, once a new counter has
+                  its index, and its CmiSignal checks the line through
+                  shared memory
  ****************************************************************/
 
 #include <atomic>
@@ -88,8 +120,12 @@ static bool g_ownerLast = false; // owner=last
 // +region_test_registration_delay, read here as well (the library reads it
 // too): detach_done checks its destroys against it
 static int g_regDelayMs = 0;
+// +region_test_take_delay, likewise: withheld times its steps against it
+static int g_takeDelayMs = 0;
 // the PE that owns the case's objects and coordinates it
 static int owner() { return g_ownerLast ? CmiNumPes() - 1 : 0; }
+enum MemKind { MEM_CREATE, MEM_ALLOC, MEM_BOTH };
+static MemKind g_mem = MEM_CREATE;
 static const int kSizes[] = {1, 8, 64, 65, 256, 4096, 8200, 65536};
 static const int kNumSizes = sizeof(kSizes) / sizeof(kSizes[0]);
 static const int kPiece = 65536;
@@ -109,7 +145,7 @@ CpvDeclare(int, ctlIdx);
 
 struct PeData {
   std::vector<CmiAttachment> atts;
-  std::vector<unsigned char> buf, dst;
+  std::vector<unsigned char> buf, buf2, dst;
   CmiCounter local = nullptr;
   int completions = 0, issued = 0;
   CmiRegion region = nullptr;
@@ -117,6 +153,7 @@ struct PeData {
   CmiTarget t, t2; // detach_stress
   long gets = 0;
   int detachDones = 0; // detach_done
+  bool ownMem = false; // mem is the test's, not CmiRegionAlloc's
 };
 CpvDeclare(PeData *, pd);
 
@@ -224,10 +261,37 @@ static CmiAttachment attOf(Ctl *m) {
   return a;
 }
 
-static unsigned char *buf(size_t n) {
-  auto &b = CpvAccess(pd)->buf;
+static unsigned char *buf(size_t n, int which = 0) {
+  auto &b = which == 0 ? CpvAccess(pd)->buf : CpvAccess(pd)->buf2;
   if (b.size() < n) b.resize(n);
   return b.data();
+}
+
+// The regions of a case: n of them, of the kinds mem= asks for, each of
+// bytes. Memory from CmiRegionAlloc is freed when the destroy completes;
+// the test's own memory stays until the end.
+struct Reg {
+  CmiRegion r = nullptr;
+  unsigned char *mem = nullptr;
+  bool alloc = false;
+  std::vector<unsigned char> own;
+  std::vector<CmiTarget> t;
+};
+static int numRegs() { return g_mem == MEM_BOTH ? 2 : 1; }
+static void makeReg(Reg &g, size_t bytes, bool alloc) {
+  g.alloc = alloc;
+  if (alloc) {
+    g.mem = (unsigned char *)CmiRegionAlloc(bytes, CMI_MEM_HOST, 0, 0, &g.r);
+    memset(g.mem, 0, bytes);
+  } else {
+    g.own.assign(bytes, 0);
+    g.mem = g.own.data();
+    g.r = CmiRegionCreate(g.mem, bytes, CMI_MEM_HOST, 0, 0);
+  }
+}
+// the i-th of a case's regions: CmiRegionAlloc's first with both
+static bool allocAt(int i) {
+  return g_mem == MEM_ALLOC || (g_mem == MEM_BOTH && i == 0);
 }
 
 static void (*g_onAck)(Ctl *) = nullptr;
@@ -273,10 +337,8 @@ static void ctlHandler(void *vmsg) {
 
 // ----------------------------------------------------------------- mixed
 namespace mixed {
-std::vector<unsigned char> mem;
-CmiRegion r;
+std::vector<Reg> regs;
 CmiCounter c;
-std::vector<CmiTarget> t;
 int round, acks, dones;
 long ipcSent;         // messages the origins sent through the IPC pool
 char passWhat[160];
@@ -289,11 +351,23 @@ int size(int rr) {
   if (limit + 1 > (size_t)kPiece) fail("the limit %zu is past a piece", limit);
   return (int)limit + (rr % 2 == 0 ? 1 : 0);
 }
+// origin o's pattern in region i
+int originOf(int o, int i) { return o + i * npes(); }
 void sendRound(int rr) {
-  for (int o = 0; o < npes(); o++) sendOp(o, OP_GO, o, &t[o], 0, rr);
+  for (int o = 0; o < npes(); o++) {
+    Ctl *m = newCtl(OP_GO);
+    m->slot = o;
+    m->round = rr;
+    m->t = regs[0].t[o];
+    if (regs.size() > 1) {
+      m->t2 = regs[1].t[o];
+      m->arg = 1;
+    }
+    send(o, m);
+  }
 }
 void allDone(void *) {
-  if (++dones < 2) return;
+  if (++dones < (int)regs.size() + 1) return;
   snprintf(passWhat, sizeof(passWhat), "%s; %ld messages through the IPC pool",
            thresholdMode
                ? "puts of the message limit and one byte more, in every locality"
@@ -302,29 +376,41 @@ void allDone(void *) {
   pass(passWhat);
 }
 void onRound(void *, CmiCounter) {
-  for (int o = 0; o < npes(); o++)
-    expect(mem.data() + (size_t)o * kPiece, round, o, 0, size(round), "piece");
+  for (size_t i = 0; i < regs.size(); i++)
+    for (int o = 0; o < npes(); o++)
+      expect(regs[i].mem + (size_t)o * kPiece, round, originOf(o, (int)i), 0,
+             size(round), "piece");
   if (round == g_rounds) {
     for (int o = 0; o < npes(); o++) sendOp(o, OP_END, o, nullptr, 0);
     return;
   }
   round++;
-  CmiCounterRearm(c, npes());
+  CmiCounterRearm(c, npes() * (int)regs.size());
   sendRound(round);
 }
 void onLocal(void *, CmiCounter) { CpvAccess(pd)->completions++; }
+void putOne(int slot, const CmiTarget &t, int round, int origin, int which) {
+  PeData *p = CpvAccess(pd);
+  CmiAttachment &a = att(slot);
+  if (a == nullptr) a = CmiAttachTarget(&t);
+  int n = size(round);
+  unsigned char *b = buf(n, which);
+  fill(b, round, origin, 0, n);
+  int rc = CmiPut(a, 0, b, n, nullptr, p->local, nullptr);
+  if (rc != CMI_REGION_OK) fail("CmiPut returned %d", rc);
+  p->issued++;
+}
 void onCtl(Ctl *m) {
   PeData *p = CpvAccess(pd);
   if (m->op == OP_GO) {
     if (p->local == nullptr)
       p->local = CmiCounterCreate(1, CmiCounterActionFn(onLocal, nullptr),
                                   CMI_COUNTER_AUTO_REARM);
-    int n = size(m->round);
-    unsigned char *b = buf(n);
-    fill(b, m->round, m->slot, 0, n);
-    int rc = CmiPut(attOf(m), 0, b, n, nullptr, p->local, nullptr);
-    if (rc != CMI_REGION_OK) fail("CmiPut returned %d", rc);
-    p->issued++;
+    // a buffer per region: a put with signal reads its source until its
+    // local completion
+    putOne(m->slot, m->t, m->round, originOf(m->slot, 0), 0);
+    if (m->arg)
+      putOne(m->slot + npes(), m->t2, m->round, originOf(m->slot, 1), 1);
   } else if (m->op == OP_END || m->op == OP_POLL) {
     // every source completion has run before the detach
     if (p->completions < p->issued) {
@@ -333,8 +419,11 @@ void onCtl(Ctl *m) {
     }
     if (p->completions != p->issued)
       fail("%d source completions for %d puts", p->completions, p->issued);
-    CmiDetachTarget(att(m->slot), nullptr, nullptr);
-    att(m->slot) = nullptr;
+    for (int s : {m->slot, m->slot + npes()})
+      if (att(s) != nullptr) {
+        CmiDetachTarget(att(s), nullptr, nullptr);
+        att(s) = nullptr;
+      }
     CmiCounterDestroy(p->local, 0, nullptr, nullptr);
     p->local = nullptr;
     Ctl *a = newCtl(OP_ACK);
@@ -346,7 +435,7 @@ void onCtl(Ctl *m) {
 void onAck(Ctl *m) {
   if (m->tag == OP_END) ipcSent += m->arg;
   if (m->tag == OP_END && ++acks == npes()) {
-    CmiRegionDestroy(r, 0, allDone, nullptr);
+    for (Reg &g : regs) CmiRegionDestroy(g.r, 0, allDone, nullptr);
     CmiCounterDestroy(c, 0, allDone, nullptr);
   }
 }
@@ -362,12 +451,18 @@ void start() {
   if (thresholdMode)
     CmiPrintf("region_counter_mixed threshold: puts of %zu and %zu bytes\n",
               CmiRegionPutMessageMaxBytes(), CmiRegionPutMessageMaxBytes() + 1);
-  mem.assign((size_t)npes() * kPiece, 0);
-  r = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
-  for (int o = 0; o < npes(); o++)
-    CmiRegionAddPiece(r, (size_t)o * kPiece, kPiece, nullptr, 0);
-  c = CmiCounterCreate(npes(), CmiCounterActionFn(onRound, nullptr), 0);
-  for (int o = 0; o < npes(); o++) t.push_back(CmiTargetMake(r, o, c));
+  regs.resize(numRegs());
+  // one counter for every region: the round is every PE's put into each
+  c = CmiCounterCreate(npes() * (int)regs.size(),
+                       CmiCounterActionFn(onRound, nullptr), 0);
+  for (size_t i = 0; i < regs.size(); i++) {
+    Reg &g = regs[i];
+    makeReg(g, (size_t)npes() * kPiece, allocAt((int)i));
+    for (int o = 0; o < npes(); o++) {
+      CmiRegionAddPiece(g.r, (size_t)o * kPiece, kPiece, nullptr, 0);
+      g.t.push_back(CmiTargetMake(g.r, o, c));
+    }
+  }
   round = 1;
   sendRound(1);
 }
@@ -430,11 +525,23 @@ void onGot(void *, CmiCounter) {
     }
   ack0(OP_GO);
 }
-void ownerDone(void *) { ack0(OP_END); }
+void ownerDone(void *) {
+  PeData *p = CpvAccess(pd);
+  if (p->ownMem) free(p->mem);
+  ack0(OP_END);
+}
 void onCtl(Ctl *m) {
   PeData *p = CpvAccess(pd);
   if (m->op == OP_SETUP) {
-    p->mem = (unsigned char *)CmiRegionAlloc(kPiece, CMI_MEM_HOST, 0, 0, &p->region);
+    // with mem=both, the even PEs' regions from CmiRegionAlloc
+    if (g_mem == MEM_ALLOC || (g_mem == MEM_BOTH && CmiMyPe() % 2 == 0)) {
+      p->mem = (unsigned char *)CmiRegionAlloc(kPiece, CMI_MEM_HOST, 0, 0,
+                                               &p->region);
+    } else {
+      p->mem = (unsigned char *)malloc(kPiece); // freed after the destroy
+      p->ownMem = true;
+      p->region = CmiRegionCreate(p->mem, kPiece, CMI_MEM_HOST, 0, 0);
+    }
     fill(p->mem, 0, CmiMyPe(), 0, kPiece);
     CmiTarget t = CmiTargetMake(p->region, CMI_PIECE_ALL, nullptr);
     // to the PEs that read it: the one before, and the one half the job away
@@ -482,47 +589,86 @@ void start() {
 // ------------------------------------------------------------- nocounter
 namespace nocount {
 const int kPuts = 64, kBytes = 512;
-std::vector<unsigned char> mem;
-CmiRegion r;
-int acks;
-void regionDone(void *) {
+std::vector<Reg> regs;
+int acks, dones, polls;
+size_t at(int o, int k) { return ((size_t)o * kPuts + k) * kBytes; }
+bool landed(const Reg &g) {
   for (int o = 0; o < npes(); o++)
     for (int k = 0; k < kPuts; k++)
-      expect(mem.data() + ((size_t)o * kPuts + k) * kBytes, k, o, 0, kBytes,
-             "a put without a counter, after the destroy");
-  pass("the destroy waited for every put without a counter");
+      for (int i = 0; i < kBytes; i++)
+        if (g.mem[at(o, k) + i] != pat(k, o, i)) return false;
+  return true;
 }
-void onCtl(Ctl *m) {
-  if (m->op != OP_GO) return;
-  CmiAttachment a = attOf(m);
+void check(const Reg &g, const char *what) {
+  for (int o = 0; o < npes(); o++)
+    for (int k = 0; k < kPuts; k++)
+      expect(g.mem + at(o, k), k, o, 0, kBytes, what);
+}
+void regionDone(void *arg) {
+  Reg *g = (Reg *)arg;
+  if (!g->alloc) check(*g, "a put without a counter, after the destroy");
+  if (++dones == (int)regs.size())
+    pass("the destroy waited for every put without a counter");
+}
+// CmiRegionAlloc's memory is freed when the destroy completes, so its puts
+// are checked before: they have landed when CmiPut returns through shared
+// memory, and land at poll time through the network
+void destroyAll(void *, double) {
+  for (Reg &g : regs)
+    if (g.alloc && !landed(g) && ++polls < 10000) {
+      CcdCallFnAfter(destroyAll, nullptr, 1.0);
+      return;
+    }
+  for (Reg &g : regs) {
+    if (g.alloc) check(g, "a put without a counter, before the destroy");
+    CmiRegionDestroy(g.r, 0, regionDone, &g);
+  }
+}
+void putAll(int slot, const CmiTarget &t, int origin) {
+  CmiAttachment a = CmiAttachTarget(&t);
   // the sources stay untouched until the end: a put with no local counter
   // may still be reading its source after CmiPut returns
   unsigned char *b = buf((size_t)kPuts * kBytes);
   for (int k = 0; k < kPuts; k++) {
-    fill(b + (size_t)k * kBytes, k, m->slot, 0, kBytes);
+    fill(b + (size_t)k * kBytes, k, origin, 0, kBytes);
     if (CmiPut(a, (size_t)k * kBytes, b + (size_t)k * kBytes, kBytes, nullptr,
                nullptr, nullptr) != CMI_REGION_OK)
       fail("CmiPut");
   }
   CmiDetachTarget(a, nullptr, nullptr);
-  att(m->slot) = nullptr;
+  (void)slot;
+}
+void onCtl(Ctl *m) {
+  if (m->op != OP_GO) return;
+  putAll(m->slot, m->t, m->slot);
+  if (m->arg) putAll(m->slot, m->t2, m->slot);
   ack0(OP_GO);
 }
 void onAck(Ctl *) {
-  if (++acks == npes()) CmiRegionDestroy(r, 0, regionDone, nullptr);
+  if (++acks == npes()) destroyAll(nullptr, 0);
 }
 void hooks() {
   g_onAck = onAck;
   g_onCtl = onCtl;
 }
 void start() {
-  mem.assign((size_t)npes() * kPuts * kBytes, 0);
-  r = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
+  regs.resize(numRegs());
+  for (size_t i = 0; i < regs.size(); i++) {
+    makeReg(regs[i], (size_t)npes() * kPuts * kBytes, allocAt((int)i));
+    for (int o = 0; o < npes(); o++) {
+      CmiRegionAddPiece(regs[i].r, at(o, 0), (size_t)kPuts * kBytes, nullptr, 0);
+      regs[i].t.push_back(CmiTargetMake(regs[i].r, o, nullptr));
+    }
+  }
   for (int o = 0; o < npes(); o++) {
-    CmiRegionAddPiece(r, (size_t)o * kPuts * kBytes, (size_t)kPuts * kBytes,
-                      nullptr, 0);
-    CmiTarget t = CmiTargetMake(r, o, nullptr);
-    sendOp(o, OP_GO, o, &t, 0);
+    Ctl *m = newCtl(OP_GO);
+    m->slot = o;
+    m->t = regs[0].t[o];
+    if (regs.size() > 1) {
+      m->t2 = regs[1].t[o];
+      m->arg = 1;
+    }
+    send(o, m);
   }
 }
 } // namespace nocount
@@ -530,10 +676,9 @@ void start() {
 // ----------------------------------------------------------------- reuse
 namespace reuse {
 const int kEach = 200;
-std::vector<unsigned char> mem;
-CmiRegion r;
+std::vector<Reg> regs;
 CmiCounter c, c2;
-CmiTarget tc, tr, t2; // on PE 0
+CmiTarget tc, t2; // on PE 0
 int acks, origins, dones;
 void never(void *, CmiCounter) {
   fail("a contribution of the destroyed counter reached the counter that "
@@ -544,7 +689,7 @@ void finish(void *, double) {
   pass("the destroy waited for every contribution in flight");
 }
 void bothDone() {
-  if (++dones < 2) return;
+  if (++dones < (int)regs.size() + 1) return;
   // the index again, with a new generation; a late contribution of the old
   // counter would decrement it
   c2 = CmiCounterCreate(1, CmiCounterActionFn(never, nullptr), 0);
@@ -558,25 +703,28 @@ void regionDone(void *) { bothDone(); }
 void counterDone(void *) { bothDone(); }
 void onCtl(Ctl *m) {
   if (m->op != OP_GO) return;
-  // m->t: a piece of the region; m->t2: the counter alone
-  CmiAttachment ar = CmiAttachTarget(&m->t);
+  // m->t: a piece of the first region, and with m->arg m->t3 one of the
+  // second; m->t2: the counter alone
+  CmiAttachment ar[2] = {CmiAttachTarget(&m->t),
+                         m->arg ? CmiAttachTarget(&m->t3) : nullptr};
   CmiAttachment as = CmiAttachTarget(&m->t2);
   // one source, never changed: puts with no local counter read it later
   unsigned char *b = buf(kSizes[kNumSizes - 1]);
   fill(b, 0, CmiMyPe(), 0, kSizes[kNumSizes - 1]);
   for (int k = 0; k < kEach; k++) {
-    if (CmiPut(ar, 0, b, kSizes[k % kNumSizes], nullptr, nullptr, nullptr) !=
-        CMI_REGION_OK)
+    if (CmiPut(ar[m->arg ? k % 2 : 0], 0, b, kSizes[k % kNumSizes], nullptr,
+               nullptr, nullptr) != CMI_REGION_OK)
       fail("CmiPut");
     if (CmiSignal(as) != CMI_REGION_OK) fail("CmiSignal");
   }
-  CmiDetachTarget(ar, nullptr, nullptr);
+  CmiDetachTarget(ar[0], nullptr, nullptr);
+  if (ar[1] != nullptr) CmiDetachTarget(ar[1], nullptr, nullptr);
   CmiDetachTarget(as, nullptr, nullptr);
   ack0(OP_GO);
 }
 void onAck(Ctl *) {
   if (++acks < origins) return;
-  CmiRegionDestroy(r, 0, regionDone, nullptr);
+  for (Reg &g : regs) CmiRegionDestroy(g.r, 0, regionDone, nullptr);
   CmiCounterDestroy(c, 0, counterDone, nullptr);
 }
 void hooks() {
@@ -589,18 +737,26 @@ void start() {
   for (int pe = 0; pe < npes(); pe++)
     if (CmiNumNodes() == 1 || CmiNodeOf(pe) != CmiMyNode()) pes.push_back(pe);
   origins = (int)pes.size();
-  mem.assign((size_t)npes() * kSizes[kNumSizes - 1], 0);
-  r = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
+  const size_t piece = kSizes[kNumSizes - 1];
   c = CmiCounterCreate(1 << 30, CmiCounterActionFn(never, nullptr), 0);
   tc = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
-  for (size_t i = 0; i < pes.size(); i++) {
-    CmiRegionAddPiece(r, (size_t)pes[i] * kSizes[kNumSizes - 1],
-                      kSizes[kNumSizes - 1], nullptr, 0);
-    tr = CmiTargetMake(r, (int)i, c);
+  regs.resize(numRegs());
+  for (size_t i = 0; i < regs.size(); i++) {
+    makeReg(regs[i], (size_t)npes() * piece, allocAt((int)i));
+    for (size_t k = 0; k < pes.size(); k++) {
+      CmiRegionAddPiece(regs[i].r, (size_t)pes[k] * piece, piece, nullptr, 0);
+      regs[i].t.push_back(CmiTargetMake(regs[i].r, (int)k, c));
+    }
+  }
+  for (size_t k = 0; k < pes.size(); k++) {
     Ctl *m = newCtl(OP_GO);
-    m->t = tr;
+    m->t = regs[0].t[k];
     m->t2 = tc;
-    send(pes[i], m);
+    if (regs.size() > 1) {
+      m->t3 = regs[1].t[k];
+      m->arg = 1;
+    }
+    send(pes[k], m);
   }
 }
 } // namespace reuse
@@ -608,7 +764,7 @@ void start() {
 // ------------------------------------------------------------------ zero
 namespace zero {
 const int kPieceBytes = 64;
-std::vector<unsigned char> mem;
+Reg reg;
 CmiRegion r;
 CmiCounter c;
 int acks, dones;
@@ -651,8 +807,10 @@ void hooks() {
   g_onCtl = onCtl;
 }
 void start() {
-  mem.assign((size_t)npes() * kPieceBytes, 0);
-  r = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
+  // mem=alloc: from the region arena with +ipc, so that a host peer's
+  // zero-byte puts and get go through shared memory
+  makeReg(reg, (size_t)npes() * kPieceBytes, allocAt(0));
+  r = reg.r;
   c = CmiCounterCreate(npes(), CmiCounterActionFn(onRound, nullptr), 0);
   for (int o = 0; o < npes(); o++) {
     CmiRegionAddPiece(r, (size_t)o * kPieceBytes, kPieceBytes, nullptr, 0);
@@ -808,7 +966,7 @@ void start() {
 namespace ddone {
 const int kPuts = 8, kBytes = 16384;
 const int32_t kBig = 1 << 30;
-std::vector<unsigned char> mem;
+Reg reg;
 std::vector<int> pes;
 CmiRegion r;
 CmiCounter c;
@@ -816,6 +974,30 @@ int acks, dones;
 double started; // on the owner: when start() sent the first OP_GO
 size_t pieceBytes() { return (size_t)kPuts * kBytes; }
 void never(void *, CmiCounter) { fail("the counter fired"); }
+const unsigned char *pieceOf(size_t i) {
+  return reg.mem + 2 * i * pieceBytes();
+}
+bool landed() {
+  for (size_t i = 0; i < pes.size(); i++)
+    for (int k = 0; k < kPuts; k++)
+      for (size_t b = 0; b < (size_t)kBytes; b++)
+        if (pieceOf(i)[(size_t)k * kBytes + b] != pat(k, (int)i, b) ||
+            pieceOf(i)[pieceBytes() + (size_t)k * kBytes + b] !=
+                pat(kPuts + k, (int)i, b))
+          return false;
+  return true;
+}
+void checkAll(const char *when) {
+  char what[96];
+  for (size_t i = 0; i < pes.size(); i++)
+    for (int k = 0; k < kPuts; k++) {
+      snprintf(what, sizeof(what), "a put without a counter, %s", when);
+      expect(pieceOf(i) + (size_t)k * kBytes, k, (int)i, 0, kBytes, what);
+      snprintf(what, sizeof(what), "a put through the counter, %s", when);
+      expect(pieceOf(i) + pieceBytes() + (size_t)k * kBytes, kPuts + k,
+             (int)i, 0, kBytes, what);
+    }
+}
 void destroyed(void *what) {
   // every origin queued its registrations after started and they were held
   // g_regDelayMs before being sent: a destroy that waited for them cannot
@@ -826,14 +1008,9 @@ void destroyed(void *what) {
          "before the registrations could arrive (held %d ms)",
          (const char *)what, ms, g_regDelayMs);
   if (++dones < 2) return;
-  for (size_t i = 0; i < pes.size(); i++)
-    for (int k = 0; k < kPuts; k++) {
-      const unsigned char *p = mem.data() + 2 * i * pieceBytes();
-      expect(p + (size_t)k * kBytes, k, (int)i, 0, kBytes,
-             "a put without a counter, after the destroy");
-      expect(p + pieceBytes() + (size_t)k * kBytes, kPuts + k, (int)i, 0,
-             kBytes, "a put through the counter, after the destroy");
-    }
+  // CmiRegionAlloc's memory is freed when the destroy completes: checked
+  // before it (destroyAll)
+  if (!reg.alloc) checkAll("after the destroy");
   static char what2[256];
   int n = snprintf(what2, sizeof(what2),
                    "origins said done from their detach callbacks; the "
@@ -872,13 +1049,27 @@ void onCtl(Ctl *m) {
   CmiDetachTargets(v, 2, originDetached, nullptr);
   CmiDetachTarget(aS, originDetached, nullptr);
 }
-void onAck(Ctl *m) {
-  if (m->tag != OP_END || ++acks < (int)pes.size()) return;
+int polls;
+void destroyAll(void *, double) {
+  // CmiRegionAlloc's memory is checked before the destroy frees it: its
+  // puts have landed when CmiPut returns through shared memory, and land at
+  // poll time through the network
+  if (reg.alloc) {
+    if (!landed() && ++polls < 10000) {
+      CcdCallFnAfter(destroyAll, nullptr, 1.0);
+      return;
+    }
+    checkAll("before the destroy");
+  }
   // every origin's notices have been applied: the destroys wait for
   // everything they reported
   CmiRegionDestroy(r, 0, destroyed, (void *)"region");
   // before its last round
   CmiCounterDestroy(c, 0, destroyed, (void *)"counter");
+}
+void onAck(Ctl *m) {
+  if (m->tag != OP_END || ++acks < (int)pes.size()) return;
+  destroyAll(nullptr, 0);
 }
 void hooks() {
   g_onAck = onAck;
@@ -889,8 +1080,10 @@ void start() {
     if (CmiNumNodes() == 1 ? pe != CmiMyPe() : CmiNodeOf(pe) != CmiMyNode())
       pes.push_back(pe);
   if (pes.empty()) fail("needs two PEs or more");
-  mem.assign(2 * pes.size() * pieceBytes(), 0);
-  r = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
+  // mem=alloc: from the region arena with +ipc, so that a host peer's puts
+  // go through shared memory
+  makeReg(reg, 2 * pes.size() * pieceBytes(), allocAt(0));
+  r = reg.r;
   c = CmiCounterCreate(kBig, CmiCounterActionFn(never, nullptr), 0);
   CmiTarget ts = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
   started = CmiWallTimer();
@@ -911,7 +1104,7 @@ void start() {
 // ------------------------------------------------------------- qd_remote
 namespace qdr {
 const int kEach = 4, kBytes = 64;
-unsigned char mem[kEach * kBytes];
+Reg reg;
 CmiRegion r;
 CmiCounter c;
 int dones;
@@ -934,9 +1127,17 @@ void onCtl(Ctl *m) {
       if (rc != CMI_REGION_OK) fail("returned %d", rc);
     }
     // issued, and counted created here; processed only where they land, in
-    // the owner's process (in one process, not counted at all)
+    // the owner's process (in one process, not counted at all). From a host
+    // peer (+ipc), a signal through the owner's counter area, and a put into
+    // the region arena (mem=alloc), have landed when the call returns and
+    // are not counted either; a put into the test's own memory goes through
+    // the network in shm mode (this case is not run in xpmem mode, where it
+    // would go through xpmem)
     long long cr = g_qdCreated.load(), pr = g_qdProcessed.load();
-    long long want = CmiNumNodes() > 1 ? 2 * kEach : 0;
+    bool sameHost = CmiIpcEnabled() && CmiIpcNumPeers() > 1;
+    long long want = 0;
+    if (CmiNumNodes() > 1)
+      want = (sameHost ? 0 : kEach) + (sameHost && allocAt(0) ? 0 : kEach);
     if (cr != want || pr != 0)
       fail("after issuing: created %lld, processed %lld in this process, "
            "expected %lld and 0", cr, pr, want);
@@ -951,7 +1152,7 @@ void onCtl(Ctl *m) {
       return;
     }
     for (int i = 0; i < kEach; i++)
-      expect(mem + (size_t)i * kBytes, 0, i, 0, kBytes, "a put");
+      expect(reg.mem + (size_t)i * kBytes, 0, i, 0, kBytes, "a put");
     sendOp(originPe(), OP_END, 0, nullptr, 0);
   }
 }
@@ -968,12 +1169,109 @@ void hooks() {
   g_onCtl = onCtl;
 }
 void start() {
-  r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
+  makeReg(reg, (size_t)kEach * kBytes, allocAt(0));
+  r = reg.r;
   c = CmiCounterCreate(2 * kEach, CmiCounterActionNone(), 0);
   CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, c);
   sendOp(originPe(), OP_GO, 0, &t, 0);
 }
 } // namespace qdr
+
+// --------------------------------------------------------------- withheld
+// The owner (PE 0) and one host peer, the first PE of process 1. The case's
+// steps on the owner must come before the held take (the delay counted from
+// start, before the peer's signal); each checks that, so that a slow run
+// fails as too slow rather than as a wrong index.
+namespace withheld {
+CmiCounter c, c2, c3;
+CmiTarget t;
+bool actionRan = false;
+double startedAt; // on the owner, before the peer's signal
+int dones;
+const char *const kBefore = "the counter created before the take";
+const char *const kAfter = "the counter created after the take";
+int originPe() { return CmiNodeFirst(1); }
+void ran(void *, CmiCounter) { actionRan = true; }
+void never(void *what, CmiCounter) { fail("%s fired", (const char *)what); }
+void beforeTake(const char *step) {
+  double ms = (CmiWallTimer() - startedAt) * 1e3;
+  if (ms >= g_takeDelayMs)
+    fail("%s came %.0f ms after the start, not before the held take (%d ms); "
+         "raise +region_test_take_delay", step, ms, g_takeDelayMs);
+}
+void done(void *) {
+  if (++dones == 2)
+    pass("a destroy while the round was on the owner's fired list withheld "
+         "the index until the round's message was handled");
+}
+void finish(void *, double) {
+  // a late decrement or firing would show on either later counter
+  if (CmiCounterValue(c2) != 1 || CmiCounterValue(c3) != 1)
+    fail("a counter created after the destroy was decremented (values %d "
+         "and %d, expected 1 and 1)", CmiCounterValue(c2), CmiCounterValue(c3));
+  CmiCounterDestroy(c2, 0, done, nullptr);
+  CmiCounterDestroy(c3, 0, done, nullptr);
+}
+void afterTake(void *, double) {
+  if (actionRan) fail("the destroyed counter's action ran");
+  // the take queued the round's message, and its handler, finding the
+  // counter gone, gave the index back: the next counter gets it
+  c3 = CmiCounterCreate(1, CmiCounterActionFn(never, (void *)kAfter), 0);
+  CmiTarget t3 = CmiTargetMake(nullptr, CMI_PIECE_ALL, c3);
+  if (t3.counterIndex != t.counterIndex || t3.counterGen != t.counterGen + 1)
+    fail("the counter created after the take has index %u generation %u, "
+         "not %u and %u: the withheld index did not come back once the "
+         "round's message was handled", t3.counterIndex, t3.counterGen,
+         t.counterIndex, t.counterGen + 1);
+  CcdCallFnAfter(finish, nullptr, 200.0);
+}
+void destroyed(void *) {
+  beforeTake("the destroy's done callback");
+  // the index is still on the fired list (or its message queued): a new
+  // counter must not get it
+  c2 = CmiCounterCreate(1, CmiCounterActionFn(never, (void *)kBefore), 0);
+  CmiTarget t2 = CmiTargetMake(nullptr, CMI_PIECE_ALL, c2);
+  if (t2.counterIndex == t.counterIndex)
+    fail("the counter created after the destroy has index %u, the destroyed "
+         "counter's, while that counter's round was still on the fired list",
+         t2.counterIndex);
+  // after the take and the message's handler, with a margin
+  double at = startedAt + (g_takeDelayMs + 300) * 1e-3;
+  CcdCallFnAfter(afterTake, nullptr, (at - CmiWallTimer()) * 1e3);
+}
+void originDetached(void *) { ack0(OP_END); }
+void onCtl(Ctl *m) {
+  if (m->op != OP_GO) return;
+  CmiAttachment a = CmiAttachTarget(&m->t);
+  // through the owner's counter area: the round completes here, and the
+  // counter goes onto the owner PE's fired list
+  if (CmiSignal(a) != CMI_REGION_OK) fail("CmiSignal");
+  CmiDetachTarget(a, originDetached, nullptr);
+}
+void onAck(Ctl *m) {
+  if (m->tag != OP_END) return;
+  // the peer's detach notice has been applied
+  beforeTake("the peer's message");
+  if (actionRan)
+    fail("the round's action ran before the destroy: the take was not held");
+  if (CmiCounterValue(c) != 0)
+    fail("the counter is at %d after the peer's signal, not 0",
+         CmiCounterValue(c));
+  CmiCounterDestroy(c, 0, destroyed, nullptr);
+}
+void hooks() {
+  g_onAck = onAck;
+  g_onCtl = onCtl;
+}
+void start() {
+  if (CmiNumNodes() < 2 || !CmiIpcEnabled() || g_takeDelayMs <= 0)
+    fail("needs two processes on one host, +ipc and +region_test_take_delay");
+  c = CmiCounterCreate(1, CmiCounterActionFn(ran, nullptr), 0);
+  t = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  startedAt = CmiWallTimer();
+  sendOp(originPe(), OP_GO, 0, &t, 0);
+}
+} // namespace withheld
 
 // ---------------------------------------------------------------- aborts
 namespace aborts {
@@ -993,7 +1291,13 @@ void countOnCtl(Ctl *m) {
 }
 void countHooks() { g_onCtl = countOnCtl; }
 void countRemote() {
-  CmiRegion r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
+  // mem=alloc: from the region arena, so that a host peer's puts copy
+  // through shared memory and the count check runs in the peer
+  CmiRegion r;
+  if (g_mem == MEM_ALLOC)
+    CmiRegionAlloc(sizeof(mem), CMI_MEM_HOST, 0, 0, &r);
+  else
+    r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
   c = CmiCounterCreate(1, CmiCounterActionFn(quiet, nullptr), 0);
   t = CmiTargetMake(r, CMI_PIECE_ALL, c);
   sendOp(remotePe(), OP_GO, 0, &t, 0);
@@ -1072,6 +1376,41 @@ void detachAllRemote() {
   CmiTarget t = CmiTargetMake(daRegion, CMI_PIECE_ALL, nullptr);
   sendOp(npes() - 1, OP_GO, 0, &t, 0);
 }
+// stale_peer: the peer attaches and detaches, the owner destroys the counter
+// once the detach's callback has told it (CmiRegionDestroy's rule) and gives
+// its index to a new one, and the peer attaches to the old target again and
+// signals at once, before the owner's detach request for that registration
+// can arrive: the line has a live counter of another generation, which the
+// peer's check reads through the shared area
+void stalePeerDetached(void *) { ack0(OP_SETUP); }
+void stalePeerOnCtl(Ctl *m) {
+  CmiAttachment a = CmiAttachTarget(&m->t);
+  if (m->op == OP_SETUP) {
+    CmiDetachTarget(a, stalePeerDetached, nullptr);
+  } else if (m->op == OP_GO) {
+    if (CmiSignal(a) != CMI_REGION_OK) fail("CmiSignal");
+    if (CmiNumNodes() > 1)
+      fail("a signal through a stale target from another process returned");
+  }
+}
+void stalePeerDone(void *) {
+  CmiCounter c2 = CmiCounterCreate(5, CmiCounterActionFn(quiet, nullptr), 0);
+  CmiTarget t2 = CmiTargetMake(nullptr, CMI_PIECE_ALL, c2);
+  if (t2.counterIndex != t.counterIndex)
+    fail("the new counter has index %u, not %u", t2.counterIndex,
+         t.counterIndex);
+  sendOp(remotePe(), OP_GO, 0, &t, 0);
+}
+void stalePeerAck(Ctl *) { CmiCounterDestroy(c, 0, stalePeerDone, nullptr); }
+void stalePeerHooks() {
+  g_onCtl = stalePeerOnCtl;
+  g_onAck = stalePeerAck;
+}
+void stalePeer() {
+  c = CmiCounterCreate(5, CmiCounterActionFn(quiet, nullptr), 0);
+  t = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  sendOp(remotePe(), OP_SETUP, 0, &t, 0);
+}
 } // namespace aborts
 
 // ------------------------------------------------------------------ main
@@ -1111,9 +1450,11 @@ static const Case kCases[] = {
     {"detach_stress", dstress::hooks, dstress::start},
     {"qd_remote", qdr::hooks, qdr::start},
     {"detach_done", ddone::hooks, ddone::start},
+    {"withheld", withheld::hooks, withheld::start},
     {"count_remote", aborts::countHooks, aborts::countRemote},
     {"stale_remote", aborts::staleHooks, aborts::staleRemote},
     {"detach_all_remote", aborts::detachAllHooks, aborts::detachAllRemote},
+    {"stale_peer", aborts::stalePeerHooks, aborts::stalePeer},
 };
 static void (*g_hooks)() = nullptr;
 
@@ -1123,6 +1464,10 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "owner=last") == 0) g_ownerLast = true;
     if (strcmp(argv[i], "+region_test_registration_delay") == 0 && i + 1 < argc)
       g_regDelayMs = atoi(argv[i + 1]);
+    if (strcmp(argv[i], "+region_test_take_delay") == 0 && i + 1 < argc)
+      g_takeDelayMs = atoi(argv[i + 1]);
+    if (strcmp(argv[i], "mem=alloc") == 0) g_mem = MEM_ALLOC;
+    if (strcmp(argv[i], "mem=both") == 0) g_mem = MEM_BOTH;
     for (const Case &c : kCases)
       if (g_start == nullptr && strcmp(argv[i], c.name) == 0) {
         g_mode = c.name;

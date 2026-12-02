@@ -135,7 +135,8 @@ set `LCT_PMI_BACKEND=local`.
 - **`++ipccutoff <bytes>`**: largest message the pool will carry. Messages above it go over the communication backend. Defaults to 32 KiB, or to a bin below `poolsize / 25` when that is smaller. At most 1 MiB; a larger value is capped there, with a notice.
 - **`+counter_table <num>`**: the most counters (`CmiCounterCreate`) a PE may have at once; at most and by default 65536. See [Regions and counters](#regions-and-counters-conv-regionh).
 - **`+put_message_max_bytes <num>`**: a `CmiPut` to another process of at most this many bytes travels as one message carrying the data and the signal, a larger one as a put with signal. Default 0 where the put with signal is one network operation (InfiniBand, cxi with native `fi_writedata`), and, where LCI emulates it with a write and a message (cxi otherwise), the most data whose message, with its 72-byte header, fits the backend's eager limit (LCI's buffer-copy size; 8044 bytes for 8116): there a put that fits one eager message is quicker as that message.
-- **`+region_verbose`**: say how a `CmiPut` to another process travels, the first time each way is used.
+- **`+region_arena_bytes <num>`**: with `+ipc`, where the process shares its host with another, `CmiRegionAlloc` takes regions from a shared-memory arena of this many bytes of address space, which the host's other processes map and copy into directly; pages are allocated when first touched (on Linux, reserved in `/dev/shm` when the region is allocated). Default 256 MiB; 0 for no arena. A region that does not fit, or whose memory `/dev/shm` cannot hold, is ordinary memory, which those processes reach through the network. See [Regions and counters](#regions-and-counters-conv-regionh).
+- **`+region_verbose`**: say how a `CmiPut`, `CmiGet` or `CmiSignal` to another process travels, the first time each way is used, and every time a shared-memory way is not used where it could have been (without it, each kind of such failure is reported once, in every build).
 - **`+region_destroy_report_s <seconds>`**: a `CmiRegionDestroy` or `CmiCounterDestroy` still waiting after this long prints one line to stderr saying what it waits for (a process that has not detached, contributions that have not landed, regions not yet destroyed). Default 30; 0 turns it off.
 - **`+randomized_msgq`**: run messages in a uniformly random order, for shaking out message-order races. See [Randomized message order](#randomized-message-order-randomized_msgq). Cannot be combined with `+old-scheduler`.
 - **`+randomized_seed <N>`**: base seed for `+randomized_msgq`. Defaults to a value taken from the wall clock; the startup banner prints the seed in use.
@@ -362,12 +363,23 @@ data. `CmiSignal` is a contribution with no data, `CmiGet` reads a piece, and
 reused.
 
 Implemented so far: contiguous host memory, with origins on the owner's PE, on
-other PEs of its process, and in other processes, which are reached through
-the network (a put with signal, or a message where the network has none) even
-on the same host. The header documents each call; the implementation is
-described in
+other PEs of its process, and in other processes. With `+ipc`, a process on
+the owner's host decrements the owner's counters through a shared counter
+area and copies straight into regions from `CmiRegionAlloc`, which then come
+from a shared region arena (`+region_arena_bytes`); in `+ipcmode xpmem` it
+copies into regions of user memory (`CmiRegionCreate`) too, through xpmem
+attachments. Everything else, including user memory in shm mode, goes
+through the network (a put with signal, or a message where the network has
+none). The header documents each call; the implementation is described in
 [doc/internals/persistent-family.md](doc/internals/persistent-family.md), and
 the design in charm's `doc/persistent-family-design.md`.
+
+Each process with `+ipc` and a host peer creates up to two POSIX shared
+memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`
+(its region arena), named by its pid and its process number, and removes
+them at exit. A run that aborts or is killed leaves them behind, as it
+leaves the IPC pool's segments; on Linux they are in `/dev/shm`, and a later
+process with the same pid and process number replaces them.
 
 **A round protocol.** The owner, on its PE:
 
@@ -429,8 +441,9 @@ Rules that the example follows:
   since nothing checks it.
 - **Source reuse.** With a local counter, `src` may be overwritten once it
   fires. Without one, `src` is free when `CmiPut` returns only within the
-  owner's process and for a put that travels as a message; a put with
-  signal reads it until its local completion.
+  owner's process, from a host peer through shared memory, and for a put
+  that travels as a message; a put with signal reads it until its local
+  completion.
 - **Teardown.** Origins detach after their last put; transfers still in
   flight are allowed, and the detach waits for them. The owner destroys
   once the action of a round that every origin's puts counted toward has
@@ -466,13 +479,16 @@ Rules that the example follows:
   several of them at once.
 
 Every build aborts on a put, get or signal through a detached attachment or
-one whose owner ended it, on an in-process put or get through a target whose
-region or counter was destroyed, and on a re-arm before the round's action
-has started. To another process the refusal is exact: a transfer through an
-attachment the owner ended either aborts or is waited for. Within the
-owner's process it is a check made before the copy, which a destroy that
-completes during the call can miss, so origins there stop before the owner
-destroys, `CMI_DESTROY_DETACH_ALL` or not. The CMake option
+one whose owner ended it, on a put or get through a target whose region or
+counter was destroyed (within the owner's process, or from a host peer
+through shared memory), and on a re-arm before the round's action has
+started. To another process the refusal is exact, through the network or
+shared memory: a transfer through an attachment the owner ended either
+aborts or is waited for. Within the owner's process it is a check made
+before the copy, which a destroy that completes during the call can miss,
+so origins there stop before the owner destroys, `CMI_DESTROY_DETACH_ALL` or
+not; a host peer's check of the region or counter before its copy through
+shared memory can miss such a destroy the same way. The CMake option
 **`RECONVERSE_ERROR_CHECKING`** (`AUTO`, the default, is on in builds where
 `CMK_OPTIMIZE` is 0, decided again at every configure; `ON` or `OFF` overrides
 it) adds the checks that cost something on every contribution: a contribution

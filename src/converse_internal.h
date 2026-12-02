@@ -97,6 +97,17 @@ void CmiPushPE(int destRank, int messageSize, void *msg);
 void CmiIpcCliInit(char **argv);
 void CmiIpcStartup(void);
 int CmiIpcRequested(void);
+// Whether the pool runs on xpmem (+ipcmode xpmem, in a build with it).
+bool CmiIpcUsesXpmem(void);
+// With xpmem: maps the pages holding [addr, addr + bytes) of host peer
+// node's address space into this process (xpmem_attach, through the access
+// id of the segment the pool exported). Returns this process's address of
+// addr and sets *attachment for CmiIpcXpmemDetach; null without xpmem, when
+// the pool holds no access id for node, or when xpmem_attach refuses (only
+// this last sets errno). Thread-safe.
+void *CmiIpcXpmemAttach(int node, uintptr_t addr, size_t bytes,
+                        void **attachment);
+void CmiIpcXpmemDetach(void *attachment);
 
 // CmiSyncSendAndFree without the CmiUsePersistentHandle() detour, used by the
 // persistent module itself for its setup, notification, and credit messages.
@@ -224,5 +235,12 @@ void RDMAInit(char **argv);
 // before the PE threads start, the PE part on each PE before the user's code.
 void CmiRegionNodeInit(char **argv);
 void CmiRegionPeInit(void);
+// The heads of this process's fired lists (conv-region-shm.cpp), one cache
+// line per rank in its shared counter area; null in a process without the
+// area. A host peer pushes a counter it completed there, and
+// CmiSchedulerPollIpc hands the owner PE's to CmiRegionTakeFired, which
+// queues their messages (persistent-family design 5.3).
+extern std::atomic<char *> CmiRegionFiredHeads;
+int CmiRegionTakeFired(void);
 
 #endif

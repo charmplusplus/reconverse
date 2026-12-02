@@ -2,34 +2,63 @@
 
 This chapter describes the Converse layer of the persistent family: regions,
 counters, targets and attachments (`include/conv-region.h`), as implemented in
-`src/conv-region.cpp` (counters, regions, targets, the data paths) and
-`src/conv-region-attach.cpp` (attachments and the attach protocol), with the
-shared definitions in `src/conv-region-internal.h`. The design, including the
-parts not built yet, is charm's `doc/persistent-family-design.md`; section
-numbers below refer to it.
+`src/conv-region.cpp` (counters, regions, targets, the data paths),
+`src/conv-region-attach.cpp` (attachments and the attach protocol) and
+`src/conv-region-shm.cpp` (the memory a process shares with the other
+processes on its host), with the shared definitions in
+`src/conv-region-internal.h`. The design, including the parts not built yet,
+is charm's `doc/persistent-family-design.md`; section numbers below refer to
+it.
 
 What exists today: contiguous host memory, with the origin on the owner's PE,
-on another PE of the owner's process, or in another process. Another process
-is reached through the network, even on the same host with `+ipc`: the
-shared-memory paths (a counter table in a shared area, xpmem attachments) are
-not built yet. Strided pieces, variable-size pieces, device memory and streams
-are refused where they would be given.
+on another PE of the owner's process, or in another process. With `+ipc`, a
+process on the owner's host (a host peer) decrements the owner's counters
+through the owner's shared counter area, and copies into the owner's regions
+directly where it can map them: regions from `CmiRegionAlloc`, which come
+from the owner's region arena, and, in `+ipcmode xpmem`, user memory through
+xpmem attachments. Everything else between processes goes through the
+network. Strided pieces, variable-size pieces, device memory and streams are
+refused where they would be given.
+
+## Paths by locality
+
+| origin | data of a `CmiPut` or `CmiGet` | decrement | firing |
+|---|---|---|---|
+| owner's PE, or another PE of its process | `memcpy` by the origin's thread | the origin's thread, on the line | `CmiPushPE` of the counter's message |
+| host peer, `+ipc`, region from `CmiRegionAlloc` | `memcpy` through the peer's mapping of the region arena | the origin's thread, on the line through its mapping of the counter area | push onto the owner PE's fired list |
+| host peer, `+ipcmode xpmem`, user region | `memcpy` through the handle's xpmem attachment | same | same |
+| host peer, `+ipc` shm mode, user region | the network, as below | at the owner, where the network is polled | `CmiPushPE` there |
+| host peer without `+ipc`, or another host | the network | same | same |
+| `CmiSignal` from a host peer, `+ipc` | none | the origin's thread, through the counter area | push onto the fired list |
+
+A host peer uses the shared memory only when every piece it needs is there:
+a put or get through shared memory needs the piece (arena or xpmem) and the
+region's slot (its generation, and for a target with no counter its landed
+count) in the owner's counter area, and a put through a target with a
+counter needs the counter's line there too. A target says what is shared
+(`kTargetCountShared`, `kTargetInArena`) and names the owner process's pid
+(`ownerPid`), which names its objects. A put or get through shared memory is
+complete when the call returns, as within a process: `local` is decremented
+then, and the source may be reused. For the owner's detach request it is a
+transfer to another process, counted in flight while it runs (see "The paths
+to another process").
 
 ## Objects
 
 | object | where it lives | who touches it |
 |---|---|---|
-| counter line (`CounterLine`) | the counter table (below) | the owner PE, and every thread that contributes |
+| counter line (`CounterLine`) | the counter table (below), in the shared counter area where the process has host peers | the owner PE, and every thread that contributes, host peers' included |
 | counter record (`CmiCounterRec`, what a `CmiCounter` points to) | heap of the owner's process | the owner PE only |
 | region record (`CmiRegionRec`) | heap of the owner's process | the owner PE only |
 | target (`CmiTarget`) | a 160-byte value, copied into messages | read by origins |
 | registration (`CmiAttachRec`) | the origin process's attachment table | its PEs, under the table lock, and its in-flight count |
-| attachment (`CmiAttachmentRec`, what a `CmiAttachment` points to) | heap of the origin's process, never freed, reused after 4096 later detaches | the origin |
+| attachment (`CmiAttachmentRec`, what a `CmiAttachment` points to) | heap of the origin's process, never freed, reused after 4096 later detaches; in a host peer it holds where its mappings reach the target | the origin |
 
 Only atomics are written by more than one thread, or read by other
 threads while their owner writes them: the fields of a counter line, a
-region slot's landed count and generation, an attachment's contribution
-count, and a registration's state and in-flight count. Everything else has one writer,
+region slot's landed count and generation, the heads of the fired lists, an
+attachment's contribution count, and a registration's state and in-flight
+count. Everything else has one writer,
 which is why the owner's calls (`CmiRegionCreate`, `CmiRegionAddPiece`,
 `CmiCounterCreate`, `CmiCounterRearm`, `CmiTargetMake`, the destroys) abort on
 any other PE.
@@ -41,14 +70,16 @@ signal can name (5.5); `+counter_table N` lowers the limit. A counter's index
 is its place in its owner's slice. A slice is a table of pointers to chunks,
 each a page of lines (64 lines of 64 bytes on a 4 KiB page, 128 lines of 128
 bytes on Apple's 16 KiB pages). The owner allocates a chunk the first time it
-needs an index in it, and publishes it with a release store; every lookup
+needs an index in it (a page of the shared counter area where the process
+has one, below, and ordinary memory otherwise), and publishes it with a
+release store; every lookup
 (`lineOf(rank, index)`) goes through the chunk table with an acquire load. No
 chunk is freed before the process exits, so a late lookup never reaches freed
 memory. Each PE has a second table of the same kind, one entry per region
 slot (up to 65536 regions): the puts without a counter that have landed in
 the region, and the slot's generation, which the destroy increments before
-it deregisters or frees the memory, and which an in-process put or get
-checks against its target's.
+it deregisters or frees the memory, and which an in-process put or get, and
+a host peer's through shared memory, checks against its target's.
 
 A line is one cache line (`CMI_CACHE_LINE_SIZE`) and holds only what a
 contribution reads or writes:
@@ -58,29 +89,150 @@ contribution reads or writes:
 | `word` | contributions still expected in the armed round |
 | `generation` | incremented when the counter's destroy completes |
 | `armedRounds` | rounds armed so far (the round check) |
-| `flags` | `LIVE` while a counter owns the line; `CHECK_ROUNDS` |
+| `flags` | `LIVE` while a counter owns the line; `CHECK_ROUNDS`; `HAS_ACTION` for a counter with an action, which host peers read |
 | `ownerRank`, `index` | where the counter's message goes, and its number; set when the chunk is allocated, never changed |
-| `fireMsg` | the counter's message; null for a counter with no action |
+| `fireMsg` | the counter's message, a pointer of the owner's process, which only it reads; null for a counter with no action |
+| `firedNext` | the next line on the owner PE's fired list, as index + 1 |
 
-Indices are reused least recently freed first (a FIFO of freed indices), and a
-reused index has a new generation.
+The line uses 36 of its 64 (or 128) bytes. Indices are reused least recently
+freed first (a FIFO of freed indices), and a reused index has a new
+generation.
+
+## The shared counter area
+
+With `+ipc`, a process that shares its host with another (`CmiIpcEnabled()`
+and `CmiIpcNumPeers() > 1`) creates, at its first `CmiCounterCreate` or
+`CmiRegionCreate`, a POSIX shared-memory object named `/cmi<pid>n<node>c`
+(design 5.1), from its pid and its process number (`CmiMyNode()`). It holds, after a header:
+
+- one cache line per rank: the head of that PE's fired list (below);
+- per rank, a slice of `+counter_table` lines;
+- per rank, its 65536 region slots (landed count and generation, 16 bytes
+  each).
+
+It is sized with `ftruncate` and mapped `MAP_SHARED`; pages are allocated
+when first written, so a PE with 100 counters uses two pages of it. On Linux
+the object is a file in tmpfs (`/dev/shm`), which may be small (64 MiB by
+default in a Docker or Kubernetes container), and a first write to a page
+that tmpfs cannot allocate is a SIGBUS, with no message. So, on Linux, the
+memory is reserved with `posix_fallocate` before it is written: the header
+and the fired lists' heads when the area is made, and each chunk page of
+lines or region slots when the owner PE takes it (`areaLines`,
+`areaSlots`). If the area cannot be made or reserved, host peers use the
+network; if a chunk page cannot be reserved, that chunk is private memory
+and its targets do not get `kTargetCountShared` (below). Each failure prints
+a notice once in every build. On macOS a POSIX shared-memory object is
+anonymous memory, not a file of a size-limited file system, so nothing is
+reserved there (and `posix_fallocate` does not exist). The header records
+the layout (ranks, line and slot sizes, slice and slot offsets) and the
+pid and process number of its maker, and is published by storing its magic
+last. From then on,
+the chunk tables of the owner's PEs point into the area, at the place fixed
+by (rank, index), so a line's place in the area is known from the target
+alone. A line or region slot made before the area existed stays private,
+and a target that names one does not get `kTargetCountShared`; with the area
+made at the first counter or region, that happens only if making the area,
+or reserving a chunk page of it, failed, which a notice reports.
+
+A host peer opens the area by name (`O_RDWR`, no create) the first time it
+attaches to a target of that process with `kTargetCountShared`, under the
+module's lock, checks the header (its magic, the line and slot sizes, the
+object's size, its maker, and that every offset of the layout lies inside the
+object, since the peer computes every line, head and slot from them), and
+keeps the mapping until exit, one per owner process. If the open or a check fails, its attachments use the network
+for the rest of the run (the failure is kept, a transient one such as EMFILE
+included), with a notice.
+
+Every way that a shared-memory path is not taken where it could have been
+prints a notice on stderr, once per kind of failure in every build and each
+time under `+region_verbose`: the area or the arena could not be made, a
+chunk page or an arena range could not be reserved, a peer's object could not
+be opened or failed its checks, an allocation did not fit the arena, an xpmem
+attachment failed. Each sends the transfers concerned through the network
+instead, a large drop in speed between processes on one host. The words are `std::atomic` and lock-free,
+hence address-free (static_asserts in `conv-region-internal.h`), so the
+peer's mapping at another address works (design 5.2). The area is not part of
+the IPC message segment: that segment is 8 MiB by default and already
+fills.
 
 ## Counting and firing
 
-A contribution of weight k (1 for a put or a signal) is `contribute()`:
+A contribution of weight k (1 for a put or a signal) is a decrement,
+`old = word.fetch_sub(k, acq_rel)`, the same code whether the line is in this
+process or in a host peer's area (`decrement()`); if `old > 0` and
+`old <= k`, it took the word from above zero to zero or below, completed the
+round, and fires. (Every contribution has k = 1 today; a batch of weight
+k > 1 may complete the round and start the next.) Within the owner's process
+(`contribute()`):
 
 1. read `fireMsg`;
-2. `old = word.fetch_sub(k, acq_rel)`;
-3. if `old > 0` and `old <= k`, it took the word from above zero to zero or
-   below and completed the round: `CmiPushPE(ownerRank, fireMsg)`. (Every
-   contribution has k = 1 today; a batch of weight k > 1 may complete the
-   round and start the next.)
+2. the decrement;
+3. if it completed the round: `CmiPushPE(ownerRank, fireMsg)`.
 
 The push is the whole of firing. It goes to the owner PE's thread queue,
 which any thread may push to, and the scheduler takes it from there; an
 action never runs inside a `CmiPut`. `fireMsg` is read before the decrement so
 that a destroy completing right after it cannot hand the contributing thread
 another counter's message.
+
+### Firing from a host peer: the fired list
+
+A host peer cannot push `fireMsg`, a pointer in the owner's process, and does
+not get an IPC block either, as an earlier version of design 5.3 (b) proposed: one preallocated
+block per counter index would take space from the owner's message pool for
+good (blocks never return to the pool's heap, which is 8 MiB by default),
+and would need an allocator variant and a relaxed `CmiPushIpcBlock`
+assertion. Instead each rank has a fired list in the area: a lock-free stack
+of line indices, whose head is one cache line in the area's header and whose
+links are the lines' `firedNext`. A host peer's contribution
+(`contributePeer()`):
+
+1. read the line's `HAS_ACTION`;
+2. the decrement;
+3. if it completed the round and the counter has an action: push the index,
+   by `firedNext = head; compare-and-swap(head, firedNext, index + 1)`, with
+   release on success.
+
+The owner PE takes its whole list with one exchange (acquire) from
+`CmiSchedulerPollIpc`, which every scheduler loop calls, and for each index
+pushes `PeState::messages[index]`, never freed, with `CmiPushPE`
+(`CmiRegionTakeFired`). An empty list costs that loop one load of the head;
+a process without the area tests one pointer (`CmiRegionFiredHeads`), and
+one without `+ipc` returns before that. Lists that are only pushed to one
+element at a time and only taken whole have no ABA problem: a take has no
+second value that can go stale (the IPC pool's lists rely on the same
+argument, see shared-memory-ipc.md, "The lists in a segment"). A line is on
+its list at most once: it fires again only after a re-arm, which is legal
+only once the round's handler has started, and the take reads the whole list
+before any of its messages can run. Memory ordering (5.4): every copy comes
+before its acq_rel decrement, the firing decrement synchronizes with all
+earlier ones, the push releases, the take acquires, and the queue push and
+pop carry that to the owner PE's handler.
+
+**Destroy while a push is pending.** A peer's firing decrement and its push
+are two steps, and the owner PE takes the index from the list later still;
+the owner may complete the counter's destroy anywhere in between.
+`completeCounter`'s test for a fired counter whose message is queued, or
+about to be, `queued = action && word <= 0 && roundsStarted <
+roundsArmed`, covers the whole window: before the push, while the index is
+on the list, and once it has been taken and its message queued. After the
+firing decrement the word stays at or below 0 and `roundsStarted` stays
+below `roundsArmed` until the message's handler starts: a re-arm is legal
+only from then on, and the handler runs only after the owner PE has taken
+the push from the list and queued the message. So the index is withheld
+until then, the handler (finding the counter gone) gives it back, and a new
+counter takes the index only after the push has been taken and handled: a
+reused index is never on a fired list. A destroy called and not yet
+complete when the handler runs is the handler's step 3 below: the round is
+consumed and no action runs, as for a firing within the process.
+region_counter_mixed's withheld case tests the window: with
+`+region_test_take_delay d` (error-checking builds) a PE leaves its fired
+list untaken for d ms from when it first finds it not empty; a host peer
+completes a round and detaches with a done callback, the owner destroys the
+counter on the peer's message while the index is on the list, and a counter
+created then must get another index, the old one coming back only once the
+round's message has been handled, with no action run. Without the `queued`
+test the case fails.
 
 The message is a `FireMsg` (rank, index, generation). Each index has one,
 made for the first counter with an action there, reused by every later one
@@ -169,11 +321,116 @@ PE (5.4). The same PE and another PE of the process run the same code.
 registration and the region as above, copies the piece into the destination
 and decrements `local`; it does not touch the target's counter.
 
+## The region arena
+
+With `+ipc` and a host peer, `CmiRegionAlloc` takes its memory from the
+process's region arena, a POSIX shared-memory object `/cmi<pid>n<node>r` made at the
+first allocation, of `+region_arena_bytes` of address space (256 MiB by
+default; pages are allocated when touched; 0 for no arena). Allocations are
+page-aligned, first fit from a free list kept in the owner's own memory
+(offsets and lengths, merged with their neighbours when freed), under the
+module's lock, since `CmiRegionAlloc` is a setup call. On Linux an
+allocation's range is reserved with `posix_fallocate` when it is handed out,
+for the reason given for the counter area, and the header page when the
+arena is made; reserving the whole arena at creation would take
+`+region_arena_bytes` of `/dev/shm` from every process with `+ipc`, whether
+or not it calls `CmiRegionAlloc`. Memory goes back when the region's destroy
+completes; its pages stay allocated in the object for the next allocation
+there, so the object's memory (on Linux, `/dev/shm`'s) stays at the arena's
+peak use until the process exits, and after an abort until someone removes
+the name. Freed pages are not returned to the system (`fallocate` with
+`FALLOC_FL_PUNCH_HOLE`, or `madvise(MADV_REMOVE)`, would). An allocation that does not fit, or whose range cannot be reserved
+(ENOSPC: `/dev/shm` is full), or any when the arena could not be made, is
+ordinary memory, as without `+ipc`, with a notice the first time; host peers
+then use the network.
+This is not the IPC message segment either, for the same capacity reason as
+the counter area (an earlier version of design 3.2 proposed the segment).
+
+The arena's header records the owner's own address of the object, so a peer
+finds a piece at `pieceAddr - ownerBase` in its own mapping; the target needs
+no other field. A peer maps the arena, by name, the first time it attaches to
+a target with `kTargetInArena`, as it maps the counter area, and uses the
+arena for a piece only if the piece lies in the arena's data, past its
+header page. Arena regions
+are still registered with the network per region, as in any job of several
+processes, for origins on other hosts.
+
+## xpmem attachments
+
+In `+ipcmode xpmem` (every process of the host runs with the same flags), a
+host peer attaching to a target whose region is not in the arena, user memory
+from `CmiRegionCreate`, attaches the pages of the piece,
+`[pieceAddr, pieceAddr + pieceBytes)` rounded out to pages, with
+`xpmem_attach`, through the access id of the segment the IPC pool exported
+for the owner, which exports the owner's whole address space
+(`CmiIpcXpmemAttach` in cmishmem.cpp; the IPC manager's maps have a lock,
+since any PE may now use them). Each handle has its own attachment. Its puts
+and gets copy through it; a put decrements the counter's line through the
+area, as for the arena.
+
+The attachment goes before the process's detach notice is sent: on
+`CmiDetachTarget(s)` the handle's own, and on the owner's detach request
+(`CMI_DESTROY_DETACH_ALL`, or a registration of a destroyed generation) every
+handle's of the registration, once its operations in flight are done
+(`releaseMappings` where the notice is sent). A copy through an attachment is
+such an operation, as every host peer's transfer through shared memory is:
+it adds itself to the registration's in-flight count and then reads the
+registration's state, and the detach request sets the state and then sets
+the notice's pending bit on the same count, all four seq_cst. Either the
+copy is counted before the detach looks, and the detach waits for it, and
+so does the release of the attachment, or the copy sees the state and
+aborts, in every build ("the owner ... destroyed this target's region and
+detached this process"), without touching the attachment. The handle keeps
+its xpmem path after the detach, so that a later put or get aborts (on that
+state, or on the detached marker of a handle the origin detached) rather
+than go to the network. Without xpmem (shm mode, or a build without
+`RECONVERSE_ENABLE_XPMEM`), user regions keep the network path (design 6:
+"put through the NIC"), and all of this compiles away. No CTest entry runs
+the xpmem path: that needs a Linux node with the xpmem kernel module and a
+build with xpmem (for example `mixed +ipc +ipcmode xpmem +region_verbose`,
+whose lines then say "through xpmem").
+
+## Lifetime of the shared-memory objects
+
+The names carry the process number as well as the pid, as the IPC pool's
+segments do (`cmi_pid<pid>_node<node>_shared_`): the processes of one job
+can run in separate PID namespaces that share `/dev/shm` (per-rank
+containers on one IPC namespace), where two of them can have the same pid.
+Both headers record the maker's pid and process number, and a peer that
+opens an object checks them against the target's (`ownerPid`,
+`ownerNode`); on a mismatch it does not use
+the object, prints a notice once in every build, and reaches that process
+through the network. Two jobs that share `/dev/shm` and whose processes have
+the same pid and process number still collide, as the pool's segments do.
+macOS limits a name to 31 characters; these have at most 26.
+
+The owner unlinks `/cmi<pid>n<node>c` and `/cmi<pid>n<node>r` at exit (an
+`atexit` function, the way the IPC pool's destructor unlinks its segments in
+cmishm.cpp). It first clears `CmiRegionFiredHeads`, which every scheduler
+loop reads, and it unmaps nothing: the kernel unmaps at exit, and an `exit()`
+called from one PE while the others still run (a user's, not `ConverseExit`,
+which parks the other ranks first) would otherwise leave them faulting in a
+mapping removed under them. A run that aborts, or is killed, leaves the
+names behind, as it leaves the pool's segments: on Linux they are files in
+`/dev/shm`, and on macOS they last until a reboot. A later process with the
+same pid and process number removes a name it finds when it creates its
+own. Peers' mappings stay valid after the owner unlinks, until their process
+exits; xpmem attachments go when their process exits.
+
 ## The paths to another process
 
-Only the decrement, and the push of the counter's message, run where the
-network is polled (W7): on whichever PE thread of the owner's process holds
-the device.
+Through shared memory, for a host peer (above), the copy and the decrement
+run in the origin's thread. It is a transfer to another process for the
+owner's detach request, counted in flight as the network's are (see
+"Attachments and the attach protocol"): the peer increments the
+registration's `outstanding` and checks its state, checks the region's
+generation in its slot through the area (puts and gets) and the counter's
+line (puts with a counter and signals), counts the contribution on the
+attachment, reports QD as within a process, copies, decrements
+(`contributePeer()`), and ends the transfer. Through the network, only the
+decrement, and the push of the counter's message, run where the network is
+polled (W7): on whichever PE thread of the owner's process holds the
+device.
 
 | call | how | at the owner |
 |---|---|---|
@@ -327,9 +584,13 @@ balance at -1 until its registration does. A destroy (`CmiRegionDestroy`,
 - for a counter, every region it was paired with has completed its destroy,
   since origins attached to those regions may still decrement it.
 
-Contributions land at poll time, on threads that know nothing of the
-destroy, so a destroy that waits only for them looks again on a timer
-(`CcdCallFnAfter`, 50 us). A destroy still waiting after 30 seconds
+Contributions through the network land at poll time, on threads that know
+nothing of the destroy, so a destroy that waits only for them looks again on
+a timer (`CcdCallFnAfter`, 50 us). A host peer's contribution through shared
+memory has landed when its call returns, before the process's notice can be
+sent; its puts without a counter count in the region slot's landed count in
+the area, which the owner compares with the notices as it does the
+network's. A destroy still waiting after 30 seconds
 (`+region_destroy_report_s`) prints one line to stderr, once, in every
 build, naming the object, its owner PE and what it waits for: processes
 that have not detached, contributions that have not landed, or, for a
@@ -409,7 +670,9 @@ region, frees runtime-allocated memory, and queues a message that runs
 `done(arg)` on the owner PE. A counter destroyed while its message is
 queued, or about to be (its round fired and its action has not started),
 withholds its index until the message's handler has run, so that no later
-counter there queues the message twice. A registration that arrives for a
+counter there queues the message twice; "about to be" includes a host peer's
+push still to be made or taken from the fired list (see "Firing from a host
+peer"). A registration that arrives for a
 generation already destroyed gets a detach request; a notice for one is
 dropped, and answered with a detach reply if it carries a reply token. An
 origin the owner had not heard of when the destroy completed is safe to
@@ -445,11 +708,21 @@ configure; `ON` or `OFF` overrides it. It adds:
   attachment contributes once per round. Across processes there is none: the
   signal names no origin and no round.
 
+A host peer's contributions through the counter area are checked in the
+peer: the stale-target check, the count check and the round check read only
+the line, so they work as within a process, and a readiness abort there names
+the owner PE from the target; its puts and gets through shared memory also
+check the region's generation in the slot through the area, before the
+copy. A transfer through shared memory on a registration the owner's detach
+request ended (the xpmem attachment removed, or about to be) aborts in every
+build.
+
 Every build checks the attachment and target (`magic`), the capacity, a
 put, get or signal through a registration its owner ended (above), the
-region's generation on an in-process put or get, the counter's generation
-on an in-process contribution and at the owner of a remote signal or
-message, a signal that names a counter or region that does
+region's generation on an in-process put or get and on a host peer's
+through shared memory, the counter's generation on an in-process
+contribution, on a host peer's through the area, and at the owner of a
+remote signal or message, a signal that names a counter or region that does
 not exist, re-arm legality, and that the owner's calls run on the owner PE.
 The readiness aborts name the counter, its generation, the owner PE and the
 round, and end with design 11's advice to use a message send.
@@ -465,8 +738,10 @@ to another process that no round processes, a put without a counter or one
 into a counter with no action, counts created when issued and processed
 where it lands (the polling PE, or the owner PE for a message); a get to
 another process, created when issued and processed at its completion. Within
-a process, a contribution into a counter with no action is not counted, nor
-is a put without a counter or a get, whose data is in place when the call
-returns. The hook is called from the scheduler and from completion
-callbacks at poll time, on any PE of the process; it must be installed
-before the first contribution, or created and processed never balance.
+a process, and from a host peer through shared memory, a contribution into
+a counter with no action is not counted, nor is a put without a counter or a
+get, whose data is in place when the call returns; a contribution into a
+counter with an action counts as created when issued, as within a process.
+The hook is called from the scheduler and from completion callbacks at poll
+time, on any PE of the process; it must be installed before the first
+contribution, or created and processed never balance.

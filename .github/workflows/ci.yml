@@ -67,7 +67,7 @@ jobs:
                 .
             cmake --build build-regions --target region_counter_local region_counter_mixed
             ctest --test-dir build-regions --extra-verbose --timeout 120 \
-                -R 'region_counter_local_(race|race_explicit|race_handler|race_data|race_data_explicit|queued_early|early|detach_all_put|detached|stale_region)_pe[0-9]|region_counter_early_(detach_all_remote|stale_remote)|region_counter_mixed_detach_stress_2proc'
+                -R 'region_counter_local_(race|race_explicit|race_handler|race_data|race_data_explicit|queued_early|early|detach_all_put|detached|stale_region)_pe[0-9]|region_counter_early_(detach_all_remote|stale_remote|stale_peer)|region_counter_mixed_detach_stress_2proc'
 
       # The shared-memory IPC pool is built unconditionally and turned on at
       # run time with +ipc, so the tests above already cover it. This build

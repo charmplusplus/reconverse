@@ -205,3 +205,15 @@ not ready (`CMI_IPC_TIMEOUT`); `CmiMsgToIpcBlock` retries a few times
 (`cmi::ipc::defaultTimeout`), then the message goes over the network.
 `CmiIpcManager::ready` is set once
 every peer segment on the host is mapped; until then sends use the network.
+
+## Regions and counters
+
+The persistent family ([Regions, counters and targets](persistent-family.md))
+keeps its shared memory apart from the pool's segments, which are too small
+for application data: a process's shared counter area and its region arena,
+each a POSIX shared-memory object of its own. Two things here serve it.
+`CmiSchedulerPollIpc` also takes the PE's fired list in its process's counter
+area, after the inbox. In xpmem mode, regions of user memory are attached
+through the access id that the pool's xpmem manager holds for each peer
+(`CmiIpcXpmemAttach`, `CmiIpcXpmemDetach`), which is why that manager's maps
+have a lock: any PE may now use them, not only the first PE at start-up.

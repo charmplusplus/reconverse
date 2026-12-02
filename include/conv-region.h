@@ -12,7 +12,10 @@
   * Contiguous host memory only: layouts (strided pieces), device memory,
     streams and variable-size pieces are refused.
   * Origins on the owner's PE, on other PEs of its process, and in other
-    processes (through the network, also on the same host).
+    processes. With +ipc, a process on the owner's host decrements the
+    counter through shared memory, and copies into a region from
+    CmiRegionAlloc directly (into user memory too in +ipcmode xpmem);
+    otherwise it, and a process on another host, uses the network.
 
   The owner's calls (create, add a piece, make a target, re-arm, destroy) run
   on the owner PE; an origin's calls run on any PE. Readiness is the
@@ -25,11 +28,13 @@
   through a target whose region or counter was destroyed; on a re-arm
   before the round's action has started; and on an owner's call made on
   another PE. A transfer to another process through an attachment the
-  owner ended either aborts or is waited for, never neither; one that names
-  a destroyed counter or region is caught where it lands, in most cases but
-  not all. Within the owner's process these are checks made before the
-  copy: a destroy that completes during the call is not caught, so origins
-  there must have stopped before the owner destroys.
+  owner ended either aborts or is waited for, never neither, through shared
+  memory as well; one that names a destroyed counter or region is caught
+  where it lands, in most cases but not all, or, from a host peer through
+  shared memory, by a check before the copy, which a destroy that completes
+  during the call can miss. Within the owner's process these are checks
+  made before the copy: a destroy that completes during the call is not
+  caught, so origins there must have stopped before the owner destroys.
   Builds with error checking (the CMake option RECONVERSE_ERROR_CHECKING, on
   by default where CMK_OPTIMIZE is 0) also abort on a contribution that
   arrives after its round fired and before the re-arm, and, for
@@ -125,7 +130,7 @@ typedef struct CmiLayout CmiLayout;
    rounds. Use it only when each attachment contributes once per round. The
    count starts at the attach: an origin that attaches after round r can run
    r rounds ahead undetected, and a handle attached again starts again from
-   zero. Within a process only. */
+   zero. Within a process, and from a host peer through shared memory, only. */
 #define CMI_COUNTER_AUTO_REARM 0x1
 #define CMI_COUNTER_CHECK_ROUNDS 0x2
 /* CmiRegionDestroy/CmiCounterDestroy flags: ask every attached process to
@@ -211,7 +216,8 @@ typedef struct CmiTarget {
   uint32_t regionSlot, regionGen;
   uint32_t counterIndex, counterGen;
   uint16_t sigKind, sigValue; /* how a put with signal names the counter */
-  uint32_t reserved0;
+  uint32_t ownerPid; /* the owner process's id, which names its shared
+                        memory on its host */
   uint64_t pieceAddr;  /* the owner's address of the piece's first byte */
   uint64_t pieceDisp;  /* the same, as an offset from the region's base */
   uint64_t pieceBytes; /* the piece's capacity */
@@ -225,7 +231,12 @@ static_assert(sizeof(CmiTarget) == 160, "CmiTarget is 160 bytes");
 _Static_assert(sizeof(CmiTarget) == 160, "CmiTarget is 160 bytes");
 #endif
 
-/* Regions (owner PE). kind is CMI_MEM_HOST and devId 0; flags is 0. */
+/* Regions (owner PE). kind is CMI_MEM_HOST and devId 0; flags is 0.
+   CmiRegionCreate takes the program's memory; CmiRegionAlloc allocates it,
+   page-aligned from the process's shared region arena (+region_arena_bytes)
+   where the process has host peers with +ipc, so that they copy into it
+   directly, and from ordinary memory otherwise, or when the arena is full
+   or (on Linux) /dev/shm cannot hold the region, with a notice. */
 CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
                           int flags);
 /* Allocates the memory too, and returns it; *out receives the region (out
@@ -322,11 +333,21 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c);
 /* Origins (any PE). An attachment is one origin's handle on a target; the
    attachments of one process to one region (or counter) share one
    registration with the owner. Any PE of the process may use an
-   attachment, several at once. */
+   attachment, several at once. In a host peer of the owner (+ipc), the
+   first attachment to a target of that process maps its shared counter area
+   and, for a region from CmiRegionAlloc, its region arena; in +ipcmode
+   xpmem, each attachment to a region of user memory attaches the piece's
+   pages, until it is detached or the owner's destroy detaches it. */
 CmiAttachment CmiAttachTarget(const CmiTarget *t);
-/* Ends the attachment. Transfers through it still in flight are allowed:
-   the detach notice waits for them to complete locally, and their sources
-   are read until then, so keep them unchanged. The handle is invalid
+/* Ends the attachment. Every CmiPut, CmiGet and CmiSignal through it, on
+   any PE, must have returned before it is detached: a detach while such a
+   call is still running through the handle is an error that no check
+   catches (the call can use the registration after the notice has freed
+   it, or, in +ipcmode xpmem, copy through an attachment the detach has just
+   removed, and fault). Transfers those calls issued that are still in
+   flight are allowed: the detach notice waits for them to complete
+   locally, and their sources are read until then, so keep them unchanged.
+   The handle is invalid
    afterwards: a put, get, signal or detach through it aborts ("detached
    already") until 4096 later detaches in the process have passed, after
    which the handle may be reused for another attachment.
@@ -365,23 +386,27 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
 
 /* Writes bytes from src at offset within the target's piece, and decrements
    the target's counter, if it has one. srcLayout and stream must be NULL.
-   Returns CMI_REGION_OK, or an error code and does nothing.
+   Returns CMI_REGION_OK, or an error code and does nothing. Within the
+   owner's process and from a host peer through shared memory, the data are
+   in place and the counter decremented when CmiPut returns.
    When src may be reused: local, if not NULL, is a counter of this process
    decremented once src may be overwritten; a completion that comes before
    the local counter's re-arm is not an error, and counts toward its next
-   round. Without local: within the owner's process, and to another process
-   when the put travels as a message (CmiRegionPutMessageMaxBytes), src may
-   be reused when CmiPut returns; a put with signal reads src until its local
-   completion, which only local shows. So without local, change src only
-   when something else says the put has landed (for example the owner's next
-   round of data, design 4.5), or keep a separate buffer per round. */
+   round. Without local: within the owner's process, from a host peer
+   through shared memory, and to another process when the put travels as a
+   message (CmiRegionPutMessageMaxBytes), src may be reused when CmiPut
+   returns; a put with signal reads src until its local completion, which
+   only local shows. So without local, change src only when something else
+   says the put has landed (for example the owner's next round of data,
+   design 4.5), or keep a separate buffer per round. */
 CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
                                   const void *src, size_t bytes,
                                   const CmiLayout *srcLayout, CmiCounter local,
                                   void *stream);
 /* Reads bytes at offset within the target's piece into dst; decrements local
-   once they are in place (within the owner's process, and for 0 bytes,
-   before CmiGet returns). The target's counter is not touched. */
+   once they are in place (within the owner's process, from a host peer
+   through shared memory, and for 0 bytes, before CmiGet returns). The
+   target's counter is not touched. */
 CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                                   const CmiLayout *dstLayout, CmiAttachment a,
                                   size_t offset, CmiCounter local,
@@ -400,13 +425,17 @@ size_t CmiRegionPutMessageMaxBytes(void);
 /* Quiescence detection (design 4.8), for Charm++: fn(created, processed) is
    called with what this process created and processed. Created: a put or
    signal when issued, into a counter with an action, or to another process
-   (plus one for a local counter with an action); a get to another process
-   when issued. Processed: a round's N when its action starts, or when the
-   counter's message drops it after CmiCounterDestroy; a contribution to
-   another process with no round (a put without a counter, or into a counter
-   with no action) where it lands; a get at its completion; the unconsumed
-   contributions of a counter destroyed in a partly filled round. Within a
-   process, a contribution with no round is not counted. The two balance,
+   through the network (plus one for a local counter with an action); a get
+   from another process through the network when issued. Processed: a
+   round's N when its action starts, or when the counter's message drops it
+   after CmiCounterDestroy; a contribution through the network with no round
+   (a put without a counter, or into a counter with no action) where it
+   lands; such a get at its completion; the unconsumed contributions of a
+   counter destroyed in a partly filled round, or with a fired round whose
+   action had not started. Within a process, and from a host peer through
+   shared memory (+ipc), a contribution with no round and a get are not
+   counted: they have landed when the call returns; a contribution into a
+   counter with an action is counted as above. The two balance,
    summed over the processes, once nothing is in flight and every fired
    round's action has started or been dropped. fn runs on any PE thread of
    the process, from the scheduler and from completion callbacks at poll

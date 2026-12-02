@@ -37,6 +37,11 @@ enum TargetFlags : uint16_t {
   kTargetHasCounter = 2,
   kTargetQdCounted = 4, // the counter has an action, so QD counts its rounds
   kTargetHasRkey = 8,   // the region is registered with the network
+  // the counter's line and the region's slot (its landed count and
+  // generation), whichever the target has, are in the owner process's
+  // shared counter area, which its host peers map (design 5.1)
+  kTargetCountShared = 16,
+  kTargetInArena = 32, // the region is in the owner process's region arena
 };
 
 // CmiTarget::sigKind: what a put with signal's 16-bit signal names.
@@ -48,11 +53,14 @@ enum SignalKind : uint16_t {
 enum LineFlags : uint32_t {
   kLineLive = 1,        // a counter owns the line
   kLineCheckRounds = 2, // CMI_COUNTER_CHECK_ROUNDS
+  kLineHasAction = 4,   // the counter has an action (a host peer cannot read
+                        // fireMsg, a pointer of the owner's process)
 };
 
 // One counter. Everything a contributing thread reads or writes is on this
-// line and nothing else is: in phase 3 the line moves into memory that other
-// processes map (design 5.1, 5.2).
+// line and nothing else is, so that the line can sit in the shared counter
+// area, where host peers in other processes write it through their own
+// mappings (design 5.1, 5.2).
 struct alignas(CMI_CACHE_LINE_SIZE) CounterLine {
   std::atomic<int32_t> word;         // contributions still expected this round
   std::atomic<uint32_t> generation;  // incremented when a destroy completes
@@ -60,26 +68,37 @@ struct alignas(CMI_CACHE_LINE_SIZE) CounterLine {
   std::atomic<uint32_t> flags;       // LineFlags
   int32_t ownerRank; // set when the chunk is allocated, never changed
   uint32_t index;    // likewise
-  std::atomic<void *> fireMsg; // the counter's message; null for no action
+  // the counter's message, in the owner's process; null for no action. Only
+  // the owner's process reads it.
+  std::atomic<void *> fireMsg;
+  // the next line on the owner PE's fired list, as index + 1; 0 ends it
+  std::atomic<uint32_t> firedNext;
 };
+// address-free, so that two mappings of one page work (design 5.2)
 static_assert(std::atomic<int32_t>::is_always_lock_free,
               "the counter word must be lock-free");
+static_assert(std::atomic<uint32_t>::is_always_lock_free &&
+                  std::atomic<uint64_t>::is_always_lock_free,
+              "the shared area's atomics must be lock-free");
 static_assert(sizeof(CounterLine) == CMI_CACHE_LINE_SIZE,
               "one counter per cache line");
 
 // What threads other than the owner read of a region slot: the puts without
 // a counter that have landed in it, and its generation (the live region's,
 // or the next region's once the destroy has completed), which an in-process
-// put or get checks against its target's.
+// put or get checks against its target's. Where the process has the shared
+// counter area, the slots are there too, for host peers (design 5.1).
 struct RegionSlot {
   std::atomic<uint64_t> landed;
   std::atomic<uint32_t> generation;
   uint32_t pad;
 };
+static_assert(sizeof(RegionSlot) == 16, "a region slot is 16 bytes");
 
 // A PE's counters, in chunks of a page of lines, allocated by the owner PE
-// on first use and never freed. A lookup goes through the chunk table, so
-// that phase 3 can place the chunks in a shared area.
+// on first use and never freed. A lookup goes through the chunk table; where
+// the process has the shared counter area, the chunks are pages of the area
+// at fixed places (conv-region-shm.cpp).
 struct CounterSlice {
   std::atomic<CounterLine *> *chunks; // kMaxCountersPerPe / linesPerChunk
   // the region slots, in chunks of the same kind
@@ -95,6 +114,9 @@ struct FireMsg {
 };
 
 enum class ObjState : int { Live, Destroying };
+
+// How a host peer reaches a target's piece (CmiAttachmentRec::peerData).
+enum PeerData : uint8_t { kDataNetwork = 0, kDataArena = 1, kDataXpmem = 2 };
 
 // Attach-protocol message: registrations or detach notices for objects of
 // one owner process, from one origin process (design 10.1). A notice says
@@ -173,6 +195,11 @@ struct PeState {
   std::vector<CmiRegionRec *> regions;
   std::vector<uint32_t> regionGen; // outlives the records
   std::deque<uint32_t> freeRegions;
+#if CMI_REGION_CHECKS
+  // +region_test_take_delay: when this PE first found its fired list not
+  // empty and left it untaken; below 0 when it is not holding one
+  double takeHeldSince = -1;
+#endif
 };
 
 PeState *peState();
@@ -211,6 +238,40 @@ void sendDetachReply(int toNode, uint64_t token);
 void attachNodeInit();
 void attachPeInit();
 
+// conv-region-shm.cpp: memory shared with the processes on this host
+// (design 5.1, 6).
+void shmNodeInit(char **argv, uint32_t linesPerRank, bool verbose);
+size_t arenaLimit(); // +region_arena_bytes
+uint32_t processId(); // names this process's shared objects
+// whether this process shares memory with other processes on its host (+ipc)
+bool hostPeers();
+// This process's shared counter area, made on first use where it has host
+// peers; false where it has none or the area could not be made.
+bool ensureCounterArea();
+// The area's page for one chunk of a rank's lines, or of its region slots,
+// its memory reserved (on Linux, where a full /dev/shm would otherwise be a
+// SIGBUS at the first touch); null without the area, or if the page could
+// not be reserved. The owner PE calls these once per chunk.
+CounterLine *areaLines(int rank, uint32_t chunk);
+RegionSlot *areaSlots(int rank, uint32_t chunk);
+bool inCounterArea(const void *p);
+// This process's region arena (CmiRegionAlloc where it has host peers):
+// page-aligned memory for bytes, reserved, or null if there is no arena, it
+// does not fit, or its memory could not be reserved (/dev/shm full);
+// arenaFree returns it.
+void *arenaAlloc(size_t bytes);
+void arenaFree(void *p, size_t bytes);
+// The head of a rank's fired list in this process's area (design 5.3): the
+// index + 1 of the line a host peer pushed last, 0 when empty.
+std::atomic<uint32_t> *firedHeadOf(int rank);
+// At attach, in a host peer of the target's owner: where this process
+// reaches the target's counter (and, from the arena or xpmem, its piece)
+// through its mappings; each stays null where the network is used.
+void attachSameHost(CmiAttachmentRec *a);
+// Detaches a handle's xpmem attachment; it keeps peerData, so that a put or
+// get through it aborts rather than use the network. Under the table lock.
+void releaseSameHost(CmiAttachmentRec *a);
+
 // A transfer to another process through a registration has completed
 // locally (origin side), or, for one a message carries, has been sent; the
 // last one of a registration whose notice waits sends it.
@@ -233,6 +294,7 @@ struct CmiRegionRec {
   size_t bytes;
   CmiMemKind kind;
   bool runtimeAllocated;
+  bool inArena; // from the region arena (CmiRegionAlloc with host peers)
   int32_t ownerPe;
   uint32_t slot, generation;
   std::vector<Piece> pieces;
@@ -281,8 +343,10 @@ struct CmiAttachRec {
   bool noticeSent;
   std::atomic<int> state; // AttachState
   // transfers to another process issued and not yet locally complete (one
-  // that a message carries: until just after its send), plus
-  // kNoticePending once the notice waits for them to reach zero
+  // that a message carries: until just after its send; a host peer's copy
+  // or decrement through shared memory, an xpmem attachment's included:
+  // while it is under way), plus kNoticePending once the notice waits for
+  // them to reach zero
   std::atomic<uint64_t> outstanding;
   // the PE that sends the notice that waited, and the message that tells it
   // to: set before kNoticePending, and read only by the completion that sees
@@ -315,6 +379,21 @@ struct alignas(CMI_CACHE_LINE_SIZE) CmiAttachmentRec {
   CmiAttachRec *rec;
   // contributions through this handle; also the round check's k
   std::atomic<uint64_t> contributions;
+  // A host peer's view of the target (design 5.2 (b), 6), set at attach;
+  // null where this process uses the network. In the owner's shared
+  // counter area: the counter's line and the owner PE's fired list, and the
+  // region's slot (its generation, and, for a target with no counter, its
+  // landed count).
+  CounterLine *peerLine;
+  std::atomic<uint32_t> *peerFired;
+  cmi_region::RegionSlot *peerSlot;
+  // the piece's first byte through this process's mapping of the owner's
+  // region arena (peerData kDataArena) or through this handle's own xpmem
+  // attachment of the piece's pages (kDataXpmem, `xpmem`); null where the
+  // network carries data, and once an xpmem attachment has been detached
+  char *peerPiece;
+  void *xpmem;
+  uint8_t peerData; // cmi_region::PeerData
 };
 
 #endif // CONV_REGION_INTERNAL_H
