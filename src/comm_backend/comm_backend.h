@@ -148,6 +148,15 @@ bool progress(void);
  */
 bool threadMustPoll(void);
 /**
+ * @brief Make progress until the backend has handed the network every
+ * operation issued so far by this process and none of them still needs this
+ * process to poll. Arriving messages are queued for their PEs as progress()
+ * does; no Converse handler runs. Whenever the destinations take nothing for
+ * 60 seconds it prints what is held, and then returns if mayGiveUp. Not to
+ * be called from a completion handler.
+ */
+void flushSends(bool mayGiveUp);
+/**
  * @brief Block until all nodes have reached this point. Thread-safe.
  */
 void barrier(void);

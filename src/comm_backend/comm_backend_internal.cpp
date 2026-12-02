@@ -237,6 +237,13 @@ bool threadMustPoll(void) {
   return gCommBackend->threadMustPoll();
 }
 
+void flushSends(bool mayGiveUp) {
+  if (gCommBackend == nullptr) {
+    return;
+  }
+  gCommBackend->flushSends(mayGiveUp);
+}
+
 void barrier(void) {
   if (gCommBackend == nullptr) {
     return;

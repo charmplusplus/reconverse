@@ -427,6 +427,9 @@ void ConverseExit(int exitcode)
   static std::atomic<int> barrier_done{0};
 
   if (CmiMyRank() == 0) {
+    // hand the network the sends the backend still holds, so that messages
+    // sent just before exit are not dropped
+    comm_backend::flushSends(true);
     // participate in the global barrier (blocks until other nodes arrive)
     comm_backend::barrier();
     // let other local threads know barrier has completed
@@ -2177,6 +2180,13 @@ void StartInteropScheduler() {
     CsdScheduler(-1);
   CpvAccess(interopExitFlag) = 0;
   CmiNodeAllBarrier();
+  // Rank 0 goes back to the program, which may not poll the network before
+  // the next pass, so the sends the backend still holds go out first. Not
+  // after ConverseExit, which has flushed and may have given up.
+  if (CmiMyRank() == 0 &&
+      std::atomic_load_explicit(&numPEsReadyForExit,
+                                std::memory_order_acquire) == 0)
+    comm_backend::flushSends(false);
 }
 
 // Ends the current StartInteropScheduler pass on this PE. Classic Converse's
