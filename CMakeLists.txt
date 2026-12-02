@@ -41,8 +41,7 @@ option(RECONVERSE_AUTOFETCH_LCI2
         "whether to autofetch LCIv2 if LCI2 cannot be found" OFF)
 set(RECONVERSE_AUTOFETCH_LCI2_TAG
     "f54e1d863c409a74bf96bfefe0df5aef6ee55143"
-    CACHE STRING "The tag to fetch for LCIv2") # uiuc-hpc/lci master: a rendezvous transfer holds no packet while in flight (#227); the allocator can supply the mr for a rendezvous AM's receive buffer (#226), which CommBackendLCI's allocator uses (an older installed LCI builds without it; see src/comm_backend/lci/CMakeLists.txt); the putImms fallback sends the signal after the put completes (#228); the TCP PMI listens on a caller-bound socket given in LCT_MASTER_FD (#222), which Charm++'s MPI interop uses
-
+    CACHE STRING "The tag to fetch for LCIv2") 
 option(RECONVERSE_TRY_ENABLE_COMM_LCW "whether to enable the LCW backend" ON)
 option(RECONVERSE_AUTOFETCH_LCW
         "whether to autofetch LCW if LCW cannot be found" OFF)
