@@ -1341,7 +1341,10 @@ void staleRemote() {
 // (region_counter_local detach_all_put) waits one scheduler pass instead,
 // which is enough within a process.
 // PE 0 tells the origin once the destroy is done, and an origin still
-// running 3 s later fails itself. The timer runs on the origin, not on PE 0,
+// running 3 s later fails itself. The destroy completes only after the
+// origin's process has marked its registration detached
+// (detachRequestHandler), so once OP_END arrives the origin's next put must
+// abort. The timer runs on the origin, not on PE 0,
 // because after one process aborts the launcher may take long to end the
 // others, so PE 0 can still be running when the origin has correctly aborted.
 CmiRegion daRegion;
