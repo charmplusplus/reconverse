@@ -1,7 +1,8 @@
 if(RECONVERSE_TRY_ENABLE_COMM_LCW)
-  # Try to find LCW externally
+  # Try to find LCW externally. The name must be LCW: LCW installs
+  # LCWConfig.cmake, and find_package sets LCW_FOUND for that name.
   find_package(
-    lcw
+    LCW
     CONFIG
     HINTS
     ${LCI_ROOT}
