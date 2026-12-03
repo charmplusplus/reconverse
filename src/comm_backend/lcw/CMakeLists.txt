@@ -1,7 +1,6 @@
 if(RECONVERSE_TRY_ENABLE_COMM_LCW)
-  # Try to find LCW externally
   find_package(
-    lcw
+    LCW
     CONFIG
     HINTS
     ${LCI_ROOT}
