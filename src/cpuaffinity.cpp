@@ -57,6 +57,14 @@ static int cpuPhyNodeAffinityRecvHandlerIdx;
 // CmiNumCores
 static hwloc_topology_t topology, legacy_topology;
 
+// The CPUs the process was started on, when they are fewer than the topology
+// holds: a launcher bound it (srun --cpu-bind, taskset, numactl, mpirun's
+// binding). nullptr when the process may use every CPU of the topology, or
+// when the platform cannot say. +setcpuaffinity places the process's PEs
+// only within these CPUs (reconverse#347). Set in CmiInitHwlocTopology on the
+// main thread before the PE threads exist, and never changed afterwards.
+static hwloc_cpuset_t start_binding = nullptr;
+
 int CmiNumCores(void)
 {
   // PU count is the intended output here rather than literal cores
@@ -274,6 +282,40 @@ void CmiInitHwlocTopology(void) {
       depth != HWLOC_TYPE_DEPTH_UNKNOWN
           ? hwloc_get_nbobjs_by_depth(legacy_topology, depth)
           : 1;
+
+  // The CPUs the launcher gave the process. ConverseInit calls this on the
+  // main thread before it creates the PE threads, so nothing has been bound
+  // by +setcpuaffinity yet, and ConverseInit has already undone any binding
+  // made while the network was opened (reconverse#320). The topology already
+  // leaves out CPUs the cgroup does not allow, but not CPUs outside this
+  // binding.
+  hwloc_cpuset_t binding = hwloc_bitmap_alloc();
+  hwloc_const_cpuset_t all = hwloc_get_root_obj(topology)->cpuset;
+  if (hwloc_get_cpubind(topology, binding, HWLOC_CPUBIND_THREAD) == 0)
+  {
+    hwloc_bitmap_and(binding, binding, all);
+    if (!hwloc_bitmap_iszero(binding) && !hwloc_bitmap_isequal(binding, all))
+    {
+      start_binding = binding;
+      binding = nullptr;
+    }
+  }
+  if (binding != nullptr) hwloc_bitmap_free(binding);
+}
+
+unsigned long long CmiStartBindingFingerprint(void)
+{
+  if (start_binding == nullptr) return 0;
+  // FNV-1a over the CPU indices. Equal on two processes of one host only if
+  // they were started on the same CPUs, short of a 64-bit collision.
+  unsigned long long h = 14695981039346656037ULL;
+  for (int i = hwloc_bitmap_first(start_binding); i != -1;
+       i = hwloc_bitmap_next(start_binding, i))
+  {
+    h ^= (unsigned long long)i;
+    h *= 1099511628211ULL;
+  }
+  return h != 0 ? h : 1;
 }
 
 static int set_process_affinity(hwloc_cpuset_t cpuset)
@@ -429,13 +471,30 @@ static int set_default_affinity(void){
  * The caller then sorts this list so that PE number locality implies PU locality,
  * while still spreading the work units as much as possible: 0 1 2 4 6
  * With +p8, the result would be: 0 1 2 3 4 5 6 7
+ *
+ * Given a cpuset `within`, the function skips every child that holds none of
+ * its CPUs, so the round robin runs over the part of the tree that holds them
+ * and returns only PUs in `within`.
  */
-static std::vector<hwloc_obj_t> getPUListForAutoAffinity(hwloc_obj_t container, unsigned int numranks)
+static std::vector<hwloc_obj_t> getPUListForAutoAffinity(hwloc_obj_t container, unsigned int numranks,
+                                                         hwloc_const_cpuset_t within = nullptr)
 {
   std::vector<hwloc_obj_t> pu_list;
   std::map<int, std::queue<std::pair<hwloc_obj_t, unsigned int>>> depthqueues;
 
-  depthqueues[container->depth].emplace(container, 0);
+  // The index of the first child at or after i that holds a CPU in `within`,
+  // or obj->arity if there is none.
+  auto nextChild = [within](hwloc_obj_t obj, unsigned int i) -> unsigned int
+  {
+    if (within != nullptr)
+      while (i < obj->arity &&
+             (obj->children[i]->cpuset == nullptr ||
+              !hwloc_bitmap_intersects(obj->children[i]->cpuset, within)))
+        ++i;
+    return i;
+  };
+
+  depthqueues[container->depth].emplace(container, nextChild(container, 0));
 
   do
   {
@@ -463,7 +522,9 @@ static std::vector<hwloc_obj_t> getPUListForAutoAffinity(hwloc_obj_t container, 
       if (childindex < obj->arity)
       {
         // Push one child at a time into its queue.
-        depthqueues[obj->depth].emplace(obj->children[childindex++], 0);
+        hwloc_obj_t child = obj->children[childindex];
+        depthqueues[obj->depth].emplace(child, nextChild(child, 0));
+        childindex = nextChild(obj, childindex + 1);
 
         // If this node has more children, re-add it to the end of the current queue.
         if (childindex < obj->arity)
@@ -529,8 +590,51 @@ static int set_auto_affinity(void)
 
   hwloc_obj_t obj;
   int numranks, myrank;
+  hwloc_const_cpuset_t within = nullptr;
 
-  if (nodes_on_host > 1 && package_count > 1)
+  if (start_binding != nullptr)
+  {
+    // The launcher bound this process to some of the host's CPUs: its PEs go
+    // within them and nowhere else (reconverse#347). Processes on this host
+    // started on the same CPUs divide them, as processes divide a package
+    // below: Open MPI binds each process to a socket when it starts more than
+    // two, and taskset or numactl around a launcher binds them all alike.
+    // Without the topology gather, the group is this process alone.
+    const int mygroup = CmiStartBindingGroup(CmiMyPe());
+    const int mynode = CmiMyNode();
+    int first = 0, pes = 0, processes = 0;
+    for (int n = 0; n < CmiNumNodes(); n++)
+    {
+      if (n != mynode && (mygroup < 0 || CmiStartBindingGroup(CmiNodeFirst(n)) != mygroup))
+        continue;
+      if (n < mynode) first += CmiNodeSize(n);
+      pes += CmiNodeSize(n);
+      ++processes;
+    }
+
+    obj = hwloc_get_root_obj(topology);
+    within = start_binding;
+    numranks = pes;
+    myrank = first + CmiMyRank();
+
+    const int cpus = hwloc_bitmap_weight(start_binding);
+    if (CmiMyRank() == 0 && pes > cpus)
+    {
+      char *str;
+      hwloc_bitmap_list_asprintf(&str, start_binding);
+      if (processes == 1)
+        CmiPrintf("Reconverse> WARNING: +setcpuaffinity: process %d has %d PEs but was started "
+                  "on %d CPU(s) (%s), so some of its PEs share a CPU.\n",
+                  mynode, pes, cpus, str);
+      else
+        CmiPrintf("Reconverse> WARNING: +setcpuaffinity: process %d and %d other process(es) "
+                  "were started on the same %d CPU(s) (%s) and have %d PEs between them, so "
+                  "some PEs share a CPU.\n",
+                  mynode, processes - 1, cpus, str, pes);
+      free(str);
+    }
+  }
+  else if (nodes_on_host > 1 && package_count > 1)
   {
     // If multiple processes are running on a machine with multiple packages, divide the
     // packages among the processes, and bind each process to its package.
@@ -574,7 +678,7 @@ static int set_auto_affinity(void)
     myrank = CmiPhysicalRank(CmiMyPe());
   }
 
-  std::vector<hwloc_obj_t> pu_list = getPUListForAutoAffinity(obj, numranks);
+  std::vector<hwloc_obj_t> pu_list = getPUListForAutoAffinity(obj, numranks, within);
 
   if (pu_list.size() == 0)
     CmiAbort("CmiInitCPUAffinity: no PUs available for auto affinity!");
@@ -635,6 +739,13 @@ void CmiInitCPUAffinity(char **argv) {
      if (pemap!=NULL)
        CmiPrintf("Charm++> cpuaffinity PE-core map (%s): %s\n",
            pemap_logical_flag ? "logical indices" : "OS indices", pemap);
+     else if (start_binding != nullptr) {
+       char *str;
+       hwloc_bitmap_list_asprintf(&str, start_binding);
+       CmiPrintf("Reconverse> +setcpuaffinity: each process's PEs are placed within "
+                 "the CPUs it was started on (process 0: %s)\n", str);
+       free(str);
+     }
     }
     // If no pemap provided (+setcpuaffinity) make sure topology is ready
     if (pemap == NULL) CmiInitCPUTopology(argv);
@@ -853,6 +964,9 @@ void CmiInitCPUAffinity(char **argv) {
 }
 
 void CmiCheckAffinity(void) {}
+
+// Without hwloc there is no binding to read; every process counts as unbound.
+unsigned long long CmiStartBindingFingerprint(void) { return 0; }
 
 // Declared unconditionally in converse.h too. Binding is unsupported without
 // hwloc, which the -1 says, as in classic Converse's unsupported platforms.

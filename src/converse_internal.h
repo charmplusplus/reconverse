@@ -140,6 +140,15 @@ extern CmiHwlocTopology CmiHwlocTopologyLocal;
 extern void CmiInitHwlocTopology(void);
 extern int CmiSetCPUAffinity(int);
 
+// Which CPUs the process was started on, for grouping the processes of a host
+// by binding (reconverse#347). The fingerprint is 0 for a process that may use
+// every CPU of its host, and is otherwise equal on two processes of one host
+// only if they were started on the same CPUs. The group of a PE's process is
+// the same for every PE of processes on one host with the same fingerprint,
+// or -1 when the CPU topology gather has not run.
+extern unsigned long long CmiStartBindingFingerprint(void);
+extern int CmiStartBindingGroup(int pe);
+
 // REDUCTION RELATED FUNCTIONS/DEFINITIONS
 
 #define CMI_REDUCTION_ID_MULTIPLIER 4
