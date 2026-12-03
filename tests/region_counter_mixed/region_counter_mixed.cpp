@@ -1340,11 +1340,18 @@ void staleRemote() {
 // memory. It has not been seen to fail. The single-process version
 // (region_counter_local detach_all_put) waits one scheduler pass instead,
 // which is enough within a process.
+// PE 0 tells the origin once the destroy is done, and an origin still
+// running 3 s later fails itself. The destroy completes only after the
+// origin's process has marked its registration detached
+// (detachRequestHandler), so once OP_END arrives the origin's next put must
+// abort. The timer runs on the origin, not on PE 0,
+// because after one process aborts the launcher may take long to end the
+// others, so PE 0 can still be running when the origin has correctly aborted.
 CmiRegion daRegion;
 void daFailLater(void *, double) {
   fail("the origin kept putting after the owner ended its attachment");
 }
-void daDone(void *) { CcdCallFnAfter(daFailLater, nullptr, 3000.0); }
+void daDone(void *) { sendOp(npes() - 1, OP_END, 0, nullptr, 0); }
 void daPuts() {
   unsigned char *b = buf(16384);
   for (int i = 0; i < 16; i++) {
@@ -1361,6 +1368,8 @@ void daOnCtl(Ctl *m) {
   } else if (m->op == OP_STEP) {
     daPuts();
     sendOp(CmiMyPe(), OP_STEP, 0, nullptr, 0);
+  } else if (m->op == OP_END) {
+    CcdCallFnAfter(daFailLater, nullptr, 3000.0);
   }
 }
 void daOnAck(Ctl *m) {
