@@ -370,7 +370,7 @@ holds the data by the time the acknowledgement is delivered.
 An owner PE registers a buffer once as a region, divided into pieces if it
 likes, and creates a counter: a count of the contributions it expects in a
 round and an action to run when they have all arrived. It sends each origin a
-target, a plain 160-byte value naming one piece and one counter. The origin
+target, a plain 256-byte value naming one piece and one counter. The origin
 attaches to the target once (`CmiAttachTarget`) and then, every round,
 `CmiPut` copies its data into the piece and decrements the counter; the
 contribution that completes the round queues the action on the owner PE,
