@@ -107,6 +107,14 @@
                objects; with +region_test_notice_first, the origin's notices
                arrive first, after the destroys, and are dropped and
                answered
+    move       CmiCounterMove and CmiCounterCreateFrom: a counter paired
+               with a region migrates to the last PE in a partly filled round
+               (two of four puts landed; the region destroyed first), and
+               the round completes there as round 2 with every byte, landed
+               counts that start again at 0, and QD balanced; then a counter
+               migrates from inside its action with an early contribution
+    late_move  (error-checking builds) late_registration with the counter
+               ended by CmiCounterMove instead of its destroy
     contribute_early  an early owner-side contribution to a counter named in
                a target: counted toward the next round in production builds,
                an abort in error-checking builds (below)
@@ -137,6 +145,21 @@
     contribute_destroying  a contribution to a counter whose destroy waits
     contribute_zero  a contribution of weight 0
     contribute_early  (error-checking builds) above
+    action_pending_wrong_pe, move_wrong_pe  CmiCounterActionPending and
+                 CmiCounterMove on a PE that does not own the counter
+    move_pending   CmiCounterMove while the round's action is pending
+    move_paired    CmiCounterMove while a region paired with the counter is
+                   live
+    move_destroying  CmiCounterMove of a counter whose destroy waits
+    move_null      CmiCounterMove with no place for the state
+    create_from_flags, create_from_action, create_from_state,
+    create_from_auto, create_from_null  CmiCounterCreateFrom with other
+                 flags, without the moved counter's action, with states
+                 CmiCounterMove does not write (N 0; CMI_COUNTER_AUTO_REARM
+                 with no round open), and with no state
+    move_contribute_early  (error-checking builds) an early owner-side
+                 contribution to a counter named in a target, after its migration:
+                 still count-checked (production builds: counted, PASS)
   With +randomized_msgq, teardown does not check that a destroy waits for
   origins it may not have heard of yet: that relies on the default
   scheduler serving the urgent queue first.
@@ -177,11 +200,14 @@ struct Ctl {
   int tag;    // OP_ACK: what is acknowledged
   double time; // done_order: when the origin attached (CmiWallTimer)
   CmiTarget t, t2, t3;
+  CmiCounterState cs;       // move: a counter's state
+  unsigned char data[128];  // move: the pieces of a partly filled round
 };
 
 CpvDeclare(int, ctlIdx);
 CpvDeclare(int, firedIdx);
 CpvDeclare(int, autoFiredIdx);
+CpvDeclare(int, movedIdx);
 
 // Each PE's origin state.
 struct PeData {
@@ -2279,6 +2305,10 @@ void start() {
 //   and answered, and the new objects' destroys, called from the callback's
 //   message, must complete before the registrations can arrive.
 namespace lateReg {
+// late_move: the round's action destroys the region and migrates the
+// counter
+// (CmiCounterMove) instead of destroying it
+bool moveMode = false;
 alignas(64) unsigned char mem[64], mem2[64];
 CmiRegion r, r2;
 CmiCounter c, c2;
@@ -2288,6 +2318,7 @@ int dones, dones2;
 bool finished;
 double delayS() { return g_regDelayMs * 1e-3; }
 void origin(int op) { sendOp(npes() - 1, op, 0, nullptr, 0); }
+void start();
 void lateFail(void *, double) {
   if (!finished)
     fail("the destroys of the new objects in the old slot and index did not "
@@ -2344,7 +2375,13 @@ void onRound(void *, CmiCounter) {
   // every contribution of the round has landed: rule (1) of
   // CmiRegionDestroy, whatever the registrations
   CmiRegionDestroy(r, 0, oldDone, nullptr);
-  CmiCounterDestroy(c, 0, oldDone, nullptr);
+  if (!moveMode) {
+    CmiCounterDestroy(c, 0, oldDone, nullptr);
+    return;
+  }
+  CmiCounterState st;
+  CmiCounterMove(c, &st); // ended at once; the state is not used here
+  oldDone(nullptr);
 }
 void originDetached(void *) { ack0(OP_DETACH_DONE); }
 void onCtl(Ctl *m) {
@@ -2366,6 +2403,10 @@ void onAck(Ctl *m) {
   if (g_noticeFirst) destroyNew(nullptr, 0);
   else finish(nullptr, 0);
 }
+void startMove() {
+  moveMode = true;
+  start();
+}
 void start() {
   g_onCtl = onCtl;
   g_onAck = onAck;
@@ -2381,6 +2422,213 @@ void start() {
   send(npes() - 1, m);
 }
 } // namespace lateReg
+
+// ----------------------------------------------------------------- move
+// CmiCounterMove and CmiCounterCreateFrom, with the QD hook. PE 0's counter
+// C (a handler action, N = 4) is paired with a region of a piece per
+// origin. Round 1 takes four puts. In round 2 two have landed when the
+// owner destroys the region and migrates the counter; the state, and the two
+// pieces, go to the last PE (PE 0 itself with one PE). There the counter
+// continues with a new region holding the two pieces and new targets for
+// the two origins that have not put: the round fires there as round 2,
+// with every byte in place; CmiCounterLanded counts only the two puts made
+// after the migration, and QD balances once the action has started, the
+// round's N processed on the new PE although two of its contributions
+// were created before the migration. The old region's destroy completes once
+// its origins detach, the migrated counter's count no longer part of it.
+// Then a counter E never named in a target (a function action, N = 2)
+// migrates from inside its action, after an early contribution: the new
+// counter starts at -1, and its re-arm and one contribution complete
+// round 2.
+namespace movem {
+std::atomic<long> created{0}, processed{0};
+void hook(int c, int p) {
+  created += c;
+  processed += p;
+}
+long pending() { return created.load() - processed.load(); }
+const int kN = 4, kBytes = 32;
+alignas(64) unsigned char mem[kN * kBytes];
+unsigned char *mem2 = nullptr; // on the new PE
+CmiRegion R, R2;
+CmiCounter C, C2, E, E2;
+CmiTarget tOld[kN];
+int acks, newDones, eRuns, e2Runs;
+bool oldRegionDone, newSideDone;
+int newPe() { return npes() - 1; }
+int originPe(int o) { return o % npes(); }
+void expectPending(long want, const char *when) {
+  if (pending() != want)
+    fail("%s: created %ld, processed %ld; expected %ld apart", when,
+         created.load(), processed.load(), want);
+}
+void sendPut(int o, const CmiTarget &t, int slot, int round) {
+  Ctl *m = newCtl(OP_GO);
+  m->t = t;
+  m->slot = slot;
+  m->offset = o;
+  m->round = round;
+  send(originPe(o), m);
+}
+void maybePass() {
+  if (!oldRegionDone || !newSideDone) return;
+  expectPending(0, "after the destroys");
+  pass("a counter migrated with a partly filled round, and one with an early "
+       "contribution; round numbers, landed counts and QD continue");
+}
+void oldRegionDestroyed(void *) {
+  oldRegionDone = true;
+  maybePass();
+}
+// on the new PE
+void newDestroyed(void *) {
+  if (++newDones == 3) ack0(OP_END);
+}
+void onE2(void *, CmiCounter) {
+  if (++e2Runs != 1) fail("E ran %d times after the migration", e2Runs);
+  if (CmiCounterLanded(E2) != 1)
+    fail("E's landed count is %lld after the migration, expected 1 (the early "
+         "contribution landed before it)", (long long)CmiCounterLanded(E2));
+  expectPending(0, "in E's round 2, after the migration");
+  ack0(OP_CHECK);
+}
+void onCtl(Ctl *m) {
+  if (m->op == OP_GO) { // an origin: one put through its piece
+    if (att(m->slot) == nullptr) att(m->slot) = CmiAttachTarget(&m->t);
+    unsigned char *b = buf(kBytes);
+    fill(b, m->round, m->offset, 0, kBytes);
+    ok(CmiPut(att(m->slot), 0, b, kBytes, nullptr, nullptr, nullptr),
+       "CmiPut");
+    ack0(OP_GO, m->round, nullptr, m->slot);
+  } else if (m->op == OP_SETUP) { // the new PE: C continues here
+    C2 = CmiCounterCreateFrom(&m->cs, CmiCounterActionHandler(CpvAccess(movedIdx)), 0);
+    if (CmiCounterValue(C2) != 2 || CmiCounterLanded(C2) != 0 ||
+        CmiCounterActionPending(C2) != 0)
+      fail("after the migration: value %d, landed %lld, action pending %d; "
+           "expected 2, 0, 0", CmiCounterValue(C2),
+           (long long)CmiCounterLanded(C2), CmiCounterActionPending(C2));
+    mem2 = (unsigned char *)calloc(kN, kBytes);
+    memcpy(mem2, m->data, 2 * kBytes); // the pieces that landed before
+    R2 = CmiRegionCreate(mem2, (size_t)kN * kBytes, CMI_MEM_HOST, 0, 0);
+    for (int o = 0; o < kN; o++)
+      CmiRegionAddPiece(R2, (size_t)o * kBytes, kBytes, nullptr, 0);
+    for (int o = 2; o < kN; o++)
+      sendPut(o, CmiTargetMake(R2, o, C2), kN + o, 2);
+  } else if (m->op == OP_STEP) { // the new PE: E continues here
+    E2 = CmiCounterCreateFrom(&m->cs, CmiCounterActionFn(onE2, nullptr), 0);
+    if (CmiCounterValue(E2) != -1 || CmiCounterLanded(E2) != 0)
+      fail("E after the migration: value %d, landed %lld; expected -1, 0",
+           CmiCounterValue(E2), (long long)CmiCounterLanded(E2));
+    CmiCounterRearm(E2, 2); // the early contribution counts toward round 2
+    if (CmiCounterValue(E2) != 1)
+      fail("E's re-arm after the migration left %d", CmiCounterValue(E2));
+    CmiCounterContribute(E2, 1);
+  } else if (m->op == OP_END) { // the new PE: tear down
+    CmiRegionDestroy(R2, 0, newDestroyed, nullptr);
+    CmiCounterDestroy(C2, 0, newDestroyed, nullptr);
+    CmiCounterDestroy(E2, 0, newDestroyed, nullptr);
+  }
+}
+void onE(void *, CmiCounter) {
+  if (++eRuns != 1) fail("E ran %d times before the migration", eRuns);
+  CmiCounterContribute(E, 1); // early: toward round 2
+  expectPending(1, "E's early contribution");
+  if (CmiCounterActionPending(E) != 0)
+    fail("E's action is running, but CmiCounterActionPending is 1");
+  Ctl *m = newCtl(OP_STEP);
+  CmiCounterMove(E, &m->cs); // from inside the action
+  if (m->cs.word != -1 || m->cs.curN != 2 || m->cs.roundsArmed != 1 ||
+      m->cs.roundsStarted != 1)
+    fail("E's state: word %d, N %d, rounds armed %u, started %u",
+         (int)m->cs.word, (int)m->cs.curN, m->cs.roundsArmed,
+         m->cs.roundsStarted);
+  expectPending(1, "E's migration");
+  send(newPe(), m);
+}
+// which counter's action comes next: C's round 1 on PE 0, then the migrated
+// counter's on the new PE (a counter record can take the address of one
+// ended before it, so the pointers do not tell)
+std::atomic<int> stage{1};
+void moved(CmiCounterFiredMsg *f) {
+  if (stage.load() == 1 && f->counter == C) { // round 1, on PE 0
+    if (f->round != 1) fail("C's first action has round %u", f->round);
+    for (int o = 0; o < kN; o++)
+      expect(mem + o * kBytes, 1, o, 0, kBytes, "round 1");
+    CmiCounterRearm(C, kN);
+    acks = 0;
+    stage = 2;
+    for (int o = 0; o < 2; o++) sendPut(o, tOld[o], o, 2);
+  } else if (stage.load() == 2 && f->counter == C2) { // round 2, new PE
+    if (f->round != 2) fail("the migrated counter's action has round %u", f->round);
+    if (CmiCounterLanded(C2) != 2)
+      fail("the migrated counter's landed count is %lld, expected 2",
+           (long long)CmiCounterLanded(C2));
+    for (int o = 0; o < kN; o++)
+      expect(mem2 + o * kBytes, 2, o, 0, kBytes, "round 2, after the migration");
+    expectPending(0, "the migrated counter's action");
+    stage = 3;
+    ack0(OP_STEP); // E next
+  } else {
+    fail("an action of an unknown counter");
+  }
+}
+void onAck(Ctl *m) {
+  if (m->tag == OP_GO && m->round == 2 && m->slot < 2 && ++acks == 2) {
+    // two of round 2's four puts have landed (within the process, when
+    // CmiPut returns)
+    if (CmiCounterLanded(C) != kN + 2 || CmiCounterValue(C) != 2)
+      fail("before the migration: landed %lld, value %d; expected %d, 2",
+           (long long)CmiCounterLanded(C), CmiCounterValue(C), kN + 2);
+    if (CmiCounterActionPending(C) != 0)
+      fail("CmiCounterActionPending is 1 in a partly filled round");
+    expectPending(2, "a partly filled round, before the migration");
+    CmiRegionDestroy(R, 0, oldRegionDestroyed, nullptr);
+    Ctl *s = newCtl(OP_SETUP);
+    CmiCounterMove(C, &s->cs);
+    if (s->cs.word != 2 || s->cs.curN != kN || s->cs.roundsArmed != 2 ||
+        s->cs.roundsStarted != 1)
+      fail("C's state: word %d, N %d, rounds armed %u, started %u",
+           (int)s->cs.word, (int)s->cs.curN, s->cs.roundsArmed,
+           s->cs.roundsStarted);
+    expectPending(2, "the migration"); // not reported processed
+    memcpy(s->data, mem, 2 * kBytes);
+    send(newPe(), s);
+    // the old region's destroy completes once its origins detach
+    for (int o = 0; o < kN; o++) sendOp(originPe(o), OP_DETACH, o, nullptr, 1);
+  } else if (m->tag == OP_STEP) {
+    E = CmiCounterCreate(2, CmiCounterActionFn(onE, nullptr), 0);
+    CmiCounterContribute(E, 2);
+  } else if (m->tag == OP_CHECK) {
+    // every origin detaches; the new PE then destroys what it owns
+    acks = 0;
+    for (int o = 2; o < kN; o++)
+      sendOp(originPe(o), OP_DETACH, kN + o, nullptr, 1);
+  } else if (m->tag == OP_DETACH && m->slot >= kN && ++acks == 2) {
+    sendOp(newPe(), OP_END, 0, nullptr, 0);
+  } else if (m->tag == OP_END) {
+    newSideDone = true;
+    maybePass();
+  }
+}
+void start() {
+  g_onCtl = onCtl;
+  g_onAck = onAck;
+  CmiRegionSetQdHook(hook);
+  R = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
+  C = CmiCounterCreate(kN, CmiCounterActionHandler(CpvAccess(movedIdx)), 0);
+  for (int o = 0; o < kN; o++) {
+    CmiRegionAddPiece(R, (size_t)o * kBytes, kBytes, nullptr, 0);
+    tOld[o] = CmiTargetMake(R, o, C);
+  }
+  for (int o = 0; o < kN; o++) sendPut(o, tOld[o], o, 1);
+}
+} // namespace movem
+
+static void movedHandler(void *vm) {
+  auto *f = (CmiCounterFiredMsg *)vm;
+  movem::moved(f);
+  CmiFree(f);
+}
 
 static void autoFiredHandler(void *vm) {
   if (strncmp(g_mode, "race", 4) == 0) race::firedHandler(vm);
@@ -2564,9 +2812,12 @@ void tableLimit() {
 CmiRegion wrongRegion;
 void wrongNewOnCtl(Ctl *m) {
   if (m->op != OP_GO) return;
+  CmiCounterState st;
   if (m->round == 0) CmiCounterContribute(c, 1);
   else if (m->round == 1) (void)CmiCounterLanded(c);
-  else (void)CmiRegionLandedUncounted(wrongRegion);
+  else if (m->round == 2) (void)CmiRegionLandedUncounted(wrongRegion);
+  else if (m->round == 3) (void)CmiCounterActionPending(c);
+  else CmiCounterMove(c, &st);
   fail("an owner call on PE %d was not refused", CmiMyPe());
 }
 void wrongPeNew(int which) {
@@ -2579,6 +2830,113 @@ void wrongPeNew(int which) {
 void contributeWrongPe() { wrongPeNew(0); }
 void landedWrongPe() { wrongPeNew(1); }
 void landedUncountedWrongPe() { wrongPeNew(2); }
+void actionPendingWrongPe() { wrongPeNew(3); }
+void moveWrongPe() { wrongPeNew(4); }
+// A round fired and its action not started yet: CmiCounterMove refuses.
+void movePending() {
+  c = CmiCounterCreate(1, CmiCounterActionFn(never, nullptr), 0);
+  CmiCounterContribute(c, 1);
+  if (CmiCounterActionPending(c) != 1)
+    fail("CmiCounterActionPending is 0 after the round fired");
+  CmiCounterState st;
+  CmiCounterMove(c, &st);
+  fail("CmiCounterMove with the round's action pending was not refused");
+}
+// A region the counter was paired with is still live.
+void movePaired() {
+  CmiRegion r;
+  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &r);
+  c = CmiCounterCreate(1, CmiCounterActionFn(never, nullptr), 0);
+  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  (void)t;
+  CmiCounterState st;
+  CmiCounterMove(c, &st);
+  fail("CmiCounterMove with a live paired region was not refused");
+}
+// The counter's destroy waits for the region it was paired with.
+void moveDestroying() {
+  CmiRegion r;
+  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &r);
+  c = CmiCounterCreate(1, CmiCounterActionFn(never, nullptr), 0);
+  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  (void)t;
+  CmiCounterDestroy(c, 0, nullptr, nullptr);
+  CmiCounterState st;
+  CmiCounterMove(c, &st);
+  fail("CmiCounterMove of a counter being destroyed was not refused");
+}
+void moveNull() {
+  c = CmiCounterCreate(1, CmiCounterActionFn(never, nullptr), 0);
+  CmiCounterMove(c, nullptr);
+  fail("CmiCounterMove with no place for the state was not refused");
+}
+// A counter of flags 0 with an action, migrated; each case gets one thing
+// wrong in its CmiCounterCreateFrom.
+CmiCounterState movedState() {
+  CmiCounterState st;
+  c = CmiCounterCreate(2, CmiCounterActionFn(never, nullptr), 0);
+  CmiCounterMove(c, &st);
+  return st;
+}
+void createFromFlags() {
+  CmiCounterState st = movedState();
+  CmiCounterCreateFrom(&st, CmiCounterActionFn(never, nullptr),
+                       CMI_COUNTER_CHECK_ROUNDS);
+  fail("CmiCounterCreateFrom with other flags was not refused");
+}
+void createFromAction() {
+  CmiCounterState st = movedState();
+  CmiCounterCreateFrom(&st, CmiCounterActionNone(), 0);
+  fail("CmiCounterCreateFrom without the migrated counter's action was not "
+       "refused");
+}
+void createFromState() {
+  CmiCounterState st = movedState();
+  st.curN = 0;
+  CmiCounterCreateFrom(&st, CmiCounterActionFn(never, nullptr), 0);
+  fail("CmiCounterCreateFrom with N 0 was not refused");
+}
+// A counter with CMI_COUNTER_AUTO_REARM always has a round open: the next
+// round is armed before its action runs.
+void createFromAuto() {
+  CmiCounterState st;
+  c = CmiCounterCreate(2, CmiCounterActionFn(never, nullptr),
+                       CMI_COUNTER_AUTO_REARM);
+  CmiCounterMove(c, &st);
+  st.word = 0;
+  st.roundsStarted = st.roundsArmed;
+  CmiCounterCreateFrom(&st, CmiCounterActionFn(never, nullptr),
+                       CMI_COUNTER_AUTO_REARM);
+  fail("CmiCounterCreateFrom of a CMI_COUNTER_AUTO_REARM counter with no "
+       "round open was not refused");
+}
+// A counter named in a target keeps its count check across a migration: in
+// its action it migrates, and an owner-side contribution to the new counter before
+// its re-arm is early. Error-checking builds abort; production builds count
+// it toward the next round.
+CmiCounter movedEarly;
+void earlyMoveAction(void *, CmiCounter cc) {
+  CmiCounterState st;
+  CmiCounterMove(cc, &st);
+  movedEarly = CmiCounterCreateFrom(&st, CmiCounterActionFn(never, nullptr), 0);
+  CmiCounterContribute(movedEarly, 1); // early
+  if (CmiCounterValue(movedEarly) != -1)
+    fail("the value is %d after an early contribution",
+         CmiCounterValue(movedEarly));
+  pass("an early owner-side contribution after a migration counted toward "
+       "the "
+       "next round");
+}
+void moveContributeEarly() {
+  c = CmiCounterCreate(1, CmiCounterActionFn(earlyMoveAction, nullptr), 0);
+  CmiTarget t = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  (void)t;
+  CmiCounterContribute(c, 1); // the round fires; its action migrates c
+}
+void createFromNull() {
+  CmiCounterCreateFrom(nullptr, CmiCounterActionFn(never, nullptr), 0);
+  fail("CmiCounterCreateFrom with no state was not refused");
+}
 // The counter's destroy waits for the region it was paired with, so the
 // counter is being destroyed when the contribution is made.
 void contributeDestroying() {
@@ -2633,6 +2991,8 @@ CmiStartFn mymain(int argc, char **argv) {
   CpvAccess(firedIdx) = CmiRegisterHandler(actions::firedHandler);
   CpvInitialize(int, autoFiredIdx);
   CpvAccess(autoFiredIdx) = CmiRegisterHandler(autoFiredHandler);
+  CpvInitialize(int, movedIdx);
+  CpvAccess(movedIdx) = CmiRegisterHandler(movedHandler);
   CpvInitialize(PeData *, pd);
   CpvAccess(pd) = new PeData();
   CmiNodeBarrier();
@@ -2691,6 +3051,19 @@ static const Case kCases[] = {
     {"contribute_destroying", aborts::contributeDestroying},
     {"contribute_zero", aborts::contributeZero},
     {"contribute_early", aborts::contributeEarly},
+    {"move", movem::start},         {"late_move", lateReg::startMove},
+    {"action_pending_wrong_pe", aborts::actionPendingWrongPe},
+    {"move_wrong_pe", aborts::moveWrongPe},
+    {"move_pending", aborts::movePending},
+    {"move_paired", aborts::movePaired},
+    {"move_destroying", aborts::moveDestroying},
+    {"move_null", aborts::moveNull},
+    {"create_from_flags", aborts::createFromFlags},
+    {"create_from_action", aborts::createFromAction},
+    {"create_from_state", aborts::createFromState},
+    {"create_from_auto", aborts::createFromAuto},
+    {"create_from_null", aborts::createFromNull},
+    {"move_contribute_early", aborts::moveContributeEarly},
 };
 
 int main(int argc, char **argv) {

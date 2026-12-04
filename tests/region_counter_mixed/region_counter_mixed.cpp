@@ -115,6 +115,12 @@
               with +region_test_notice_first notices, that reach the owner
               after their objects' destroys are dropped, and do not count
               for the new objects in the same slot and index
+    move      CmiCounterMove and CmiCounterCreateFrom between processes:
+              in round 2 the even PEs' signals land, the counter migrates
+              to the last PE, and the odd PEs complete the round there through
+              a new target; round numbers, landed counts (from 0 after the
+              migration) and QD continue, and round 3 runs on the new PE
+    late_move  late_registration with the counter ended by CmiCounterMove
   These must abort (the CTest entry matches the message):
     count_remote  a remote origin's second contribution before the re-arm
                   (error-checking builds)
@@ -163,9 +169,11 @@ struct Ctl {
   CmiTarget t, t2, t3;
   CmiAttachment h[2]; // OP_HANDOFF: attachments for this PE to detach
   long long created, processed; // OP_QD's answer: this process's counts
+  CmiCounterState cs; // move: a counter's state
 };
 
 CpvDeclare(int, ctlIdx);
+CpvDeclare(int, movedIdx);
 
 struct PeData {
   std::vector<CmiAttachment> atts;
@@ -1484,6 +1492,9 @@ void start() {
 // be dropped and answered before the new objects' destroys, which must
 // complete before the registrations arrive.
 namespace latex {
+// late_move: the round's action destroys the region and migrates the
+// counter
+bool moveMode = false;
 alignas(64) unsigned char mem[64], mem2[64];
 CmiRegion r, r2;
 CmiCounter c, c2;
@@ -1546,7 +1557,13 @@ void oldDone(void *) {
 }
 void onRound(void *, CmiCounter) {
   CmiRegionDestroy(r, 0, oldDone, nullptr);
-  CmiCounterDestroy(c, 0, oldDone, nullptr);
+  if (!moveMode) {
+    CmiCounterDestroy(c, 0, oldDone, nullptr);
+    return;
+  }
+  CmiCounterState st;
+  CmiCounterMove(c, &st); // ended at once; the state is not used here
+  oldDone(nullptr);
 }
 void originDetached(void *) { ack0(OP_STEP); }
 void onCtl(Ctl *m) {
@@ -1575,6 +1592,7 @@ void hooks() {
 }
 void start() {
   if (g_regDelayMs <= 0) fail("needs +region_test_registration_delay");
+  moveMode = strcmp(g_mode, "late_move") == 0;
   r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
   c = CmiCounterCreate(2, CmiCounterActionFn(onRound, nullptr), 0);
   tr = CmiTargetMake(r, CMI_PIECE_ALL, c);
@@ -1585,6 +1603,133 @@ void start() {
   send(originPe(), m);
 }
 } // namespace latex
+
+// ------------------------------------------------------------------ move
+// CmiCounterMove and CmiCounterCreateFrom between processes. The owner's
+// counter (a handler action, N = PEs) takes a signal from every PE in round
+// 1. In round 2 the even PEs signal; once CmiCounterLanded shows their
+// contributions, the owner migrates the counter to the last PE (in the other
+// process with two), which makes it there with a new counter-only target
+// for the odd PEs. Round 2 fires on the last PE as round 2, with a landed
+// count of the odd PEs' contributions only; round 3 takes every PE's signal
+// through the new target. QD balances over the processes: round 2's
+// contributions made before the migration are created in their processes and
+// processed with the round's N on the last PE.
+namespace movex {
+CmiCounter c, c2;
+CmiTarget t, t2;
+int polls, acks;
+// per process: the owner's, then the new PE's (set as the state arrives)
+std::atomic<int> stage{1};
+int newPe() { return npes() - 1; }
+int nEven() { return (npes() + 1) / 2; }
+int nOdd() { return npes() / 2; }
+void poll() {
+  int64_t l = CmiCounterLanded(c);
+  if (l < npes() + nEven()) {
+    if (++polls > 2000000)
+      fail("%lld contributions landed before the migration, expected %d",
+           (long long)l, npes() + nEven());
+    sendOp(CmiMyPe(), OP_POLL, 0, nullptr, 0);
+    return;
+  }
+  if (l != npes() + nEven() || CmiCounterActionPending(c) != 0)
+    fail("before the migration: landed %lld, action pending %d", (long long)l,
+         CmiCounterActionPending(c));
+  Ctl *m = newCtl(OP_SETUP);
+  CmiCounterMove(c, &m->cs);
+  if (m->cs.word != nOdd() || m->cs.curN != npes() || m->cs.roundsArmed != 2 ||
+      m->cs.roundsStarted != 1)
+    fail("the state: word %d, N %d, rounds armed %u, started %u",
+         (int)m->cs.word, (int)m->cs.curN, m->cs.roundsArmed,
+         m->cs.roundsStarted);
+  stage = 2;
+  send(newPe(), m);
+}
+void done(void *) { ack0(OP_END); }
+// a round after the migration: the new counter's action, on the new PE
+void expectMoved(CmiCounterFiredMsg *f) {
+  if (f->counter != c2)
+    fail("round %u's action names another counter than the migrated one",
+         f->round);
+  if (CmiMyPe() != newPe())
+    fail("round %u's action ran on PE %d, not on the new PE %d", f->round,
+         CmiMyPe(), newPe());
+}
+void fired(CmiCounterFiredMsg *f) {
+  int st = stage.load();
+  if (st == 1) { // round 1, on the owner
+    if (f->round != 1) fail("round %u, expected 1", f->round);
+    CmiCounterRearm(c, npes());
+    for (int pe = 0; pe < npes(); pe += 2) sendOp(pe, OP_SIGNAL, 0, &t, 0);
+    sendOp(CmiMyPe(), OP_POLL, 0, nullptr, 0);
+  } else if (st == 2) { // round 2, on the new PE
+    expectMoved(f);
+    if (f->round != 2) fail("round %u after the migration, expected 2", f->round);
+    if (CmiCounterLanded(c2) != nOdd())
+      fail("%lld landed after the migration, expected %d",
+           (long long)CmiCounterLanded(c2), nOdd());
+    stage = 3;
+    CmiCounterRearm(c2, npes());
+    for (int pe = 0; pe < npes(); pe++) sendOp(pe, OP_SIGNAL, 1, &t2, 0);
+  } else if (st == 3) { // round 3, on the new PE
+    expectMoved(f);
+    if (f->round != 3) fail("round %u, expected 3", f->round);
+    if (CmiCounterLanded(c2) != nOdd() + npes())
+      fail("%lld landed after round 3, expected %d",
+           (long long)CmiCounterLanded(c2), nOdd() + npes());
+    stage = 4;
+    ack0(OP_STEP);
+  } else {
+    fail("an action in stage %d", st);
+  }
+}
+void onCtl(Ctl *m) {
+  if (m->op == OP_POLL) {
+    poll();
+  } else if (m->op == OP_SETUP) { // the new PE, perhaps in another process
+    stage = 2;
+    c2 = CmiCounterCreateFrom(&m->cs,
+                              CmiCounterActionHandler(CpvAccess(movedIdx)), 0);
+    if (CmiCounterValue(c2) != nOdd() || CmiCounterLanded(c2) != 0)
+      fail("after the migration: value %d, landed %lld", CmiCounterValue(c2),
+           (long long)CmiCounterLanded(c2));
+    t2 = CmiTargetMake(nullptr, CMI_PIECE_ALL, c2);
+    for (int pe = 1; pe < npes(); pe += 2) sendOp(pe, OP_SIGNAL, 1, &t2, 0);
+  } else if (m->op == OP_END) { // the new PE
+    CmiCounterDestroy(c2, 0, done, nullptr);
+  }
+}
+void onAck(Ctl *m) {
+  if (m->tag == OP_STEP) {
+    acks = 0;
+    for (int pe = 0; pe < npes(); pe++)
+      for (int slot = 0; slot < 2; slot++)
+        sendOp(pe, OP_DETACH, slot, nullptr, 1);
+  } else if (m->tag == OP_DETACH && ++acks == 2 * npes()) {
+    sendOp(newPe(), OP_END, 0, nullptr, 0);
+  } else if (m->tag == OP_END) {
+    pass("a counter migrated between processes in a partly filled round; round "
+         "numbers and landed counts continue");
+  }
+}
+void hooks() {
+  g_onAck = onAck;
+  g_onCtl = onCtl;
+}
+void start() {
+  c = CmiCounterCreate(npes(), CmiCounterActionHandler(CpvAccess(movedIdx)),
+                       0);
+  t = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  for (int pe = 0; pe < npes(); pe++) sendOp(pe, OP_SIGNAL, 0, &t, 0);
+}
+} // namespace movex
+
+static void movedHandler(void *vm) {
+  auto *f = (CmiCounterFiredMsg *)vm;
+  movex::fired(f);
+  CmiFree(f);
+}
 
 // --------------------------------------------------------------- withheld
 // The owner (PE 0) and one host peer, the first PE of process 1. The case's
@@ -1843,6 +1988,8 @@ CmiStartFn mymain(int argc, char **argv) {
   CmiRegionSetQdHook(qdHook);
   CpvInitialize(int, ctlIdx);
   CpvAccess(ctlIdx) = CmiRegisterHandler(ctlHandler);
+  CpvInitialize(int, movedIdx);
+  CpvAccess(movedIdx) = CmiRegisterHandler(movedHandler);
   CpvInitialize(PeData *, pd);
   CpvAccess(pd) = new PeData();
   CmiNodeBarrier();
@@ -1873,6 +2020,8 @@ static const Case kCases[] = {
     {"contribute_destroy", contribDestroy::hooks, contribDestroy::start},
     {"landed", landedx::hooks, landedx::start},
     {"late_registration", latex::hooks, latex::start},
+    {"late_move", latex::hooks, latex::start},
+    {"move", movex::hooks, movex::start},
     {"count_remote", aborts::countHooks, aborts::countRemote},
     {"stale_remote", aborts::staleHooks, aborts::staleRemote},
     {"detach_all_remote", aborts::detachAllHooks, aborts::detachAllRemote},

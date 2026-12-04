@@ -325,6 +325,10 @@ struct CmiCounterRec {
   // N summed over the rounds armed and over those whose action started; the
   // contributions that have reached the word are sumArmed - word
   uint64_t sumArmed, sumStarted;
+  // of those, the ones that had reached the word before CmiCounterCreateFrom
+  // made this counter; CmiCounterLanded and the destroy leave them out, QD
+  // still counts them (0 for a counter from CmiCounterCreate)
+  int64_t landedBase;
   std::vector<CmiRegionRec *> pairedRegions;
   std::unordered_map<int, int> balance; // counter-only attachments
   // contributions reported by the notices and made by the owner itself
@@ -336,6 +340,12 @@ struct CmiCounterRec {
   CmiDoneFn done;
   void *doneArg;
 };
+
+// CmiCounterState::flags: the counter's CmiCounterCreate flags, and these
+// bits of the runtime's, which CmiCounterCreateFrom checks against what it
+// is given and restores.
+constexpr int kStateHasAction = 1 << 30; // the counter had an action
+constexpr int kStateInTarget = 1 << 29;  // it was named in a CmiTargetMake
 
 // An origin process's registration with one region (or counter) of one
 // generation, shared by its attachments (design 3.1, 10.1). Fields other
