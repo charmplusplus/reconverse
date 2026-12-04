@@ -18,7 +18,11 @@ directly where it can map them: regions from `CmiRegionAlloc`, which come
 from the owner's region arena, and, in `+ipcmode xpmem`, user memory through
 xpmem attachments. Everything else between processes goes through the
 network. Strided pieces, variable-size pieces, device memory and streams are
-refused where they would be given.
+refused where they would be given. For a runtime that migrates the owners
+and origins of regions and counters (Charm++, design 10.3) there are
+owner-side contributions, landed counts, the migration of a counter's state
+to another PE, and a count of the transfers in flight through each attachment;
+targets have room for the device handle that device regions will need.
 
 ## Paths by locality
 
@@ -57,8 +61,8 @@ to another process").
 Only atomics are written by more than one thread, or read by other
 threads while their owner writes them: the fields of a counter line, a
 region slot's landed count and generation, the heads of the fired lists, an
-attachment's contribution count, and a registration's state and in-flight
-count. Everything else has one writer,
+attachment's contribution count and in-flight count, and a registration's
+state and in-flight count. Everything else has one writer,
 which is why the owner's calls (`CmiRegionCreate`, `CmiRegionAddPiece`,
 `CmiCounterCreate`, `CmiCounterRearm`, `CmiTargetMake`, the destroys) abort on
 any other PE.
@@ -596,6 +600,27 @@ buffer-copy size), at poll time otherwise. A local counter is not
 count-checked: a completion that arrives before its re-arm is no readiness
 error and counts toward its next round.
 
+**Transfers in flight per attachment.** Each attachment counts its own
+transfers that complete after their call returns (`inFlight`, on the
+attachment's cache line beside its contribution count). A put with signal
+raises it before `issueRputSignal`, and its local completion
+(`putLocalDone`) lowers it; a get from another process, one-sided or a
+request and a reply, raises it before the issue, and `getDone` lowers it.
+Each completion lowers the count with release after its decrement of the
+local counter, and `CmiAttachmentInFlight` reads it with acquire, so a PE
+that reads 0 also sees every local-counter decrement of those transfers.
+Nothing else counts: a transfer within the owner's process, a host peer's
+through shared memory, and a put or signal that a message carries are
+complete when the call returns. A transfer the backend completes inside the
+issue runs its completion there, so the count is back to 0 when the call
+returns: a put LCI copies into a packet, and on Anvil even 1 MiB gets with
+LCI's ofi backend between two processes of one node, where libfabric picks
+its shared-memory provider. The count is the attachment's, not the
+registration's `outstanding`, which every attachment of the process to the
+region shares and which a notice waits for: Charm++ will defer the migration
+of an origin object only for that object's own transfers (design 10.3; its
+attachments are its own), and look again every 50 us.
+
 ## Attachments and the attach protocol
 
 The attachments of one process to one region (or, for a counter-only target,
@@ -606,7 +631,9 @@ the target and a reference to the registration. A detached attachment is
 marked detached and goes to the end of a FIFO; it is never freed, so that
 the check of an attachment detached already reads memory that is still the
 runtime's. An attach takes the oldest one only once more than 4096 wait, and
-allocates a new one otherwise. A put, get, signal or detach through a
+allocates a new one otherwise; an oldest one whose last attachment still has
+a transfer in flight goes to the end of the FIFO instead, since its
+completion will lower the count of whichever attachment holds the handle. A put, get, signal or detach through a
 detached attachment therefore aborts ("the attachment was detached
 already") until 4096 later detaches in the process have passed; after that
 the handle may belong to a later attachment, and a stale use is not caught.

@@ -3,7 +3,7 @@ add_reconverse_executable(region_counter_local region_counter_local.cpp)
 # Every case in one process: one PE (origins on the owner's PE) and four.
 set(_cases signal put rounds auto local get nocounter combos actions teardown
     batch errors qd early_local queued queued_destroying auto_handler
-    contribute landed move)
+    contribute landed move inflight)
 foreach(_case ${_cases})
   foreach(_pes 1 4)
     add_test(NAME region_counter_local_${_case}_pe${_pes}
@@ -180,6 +180,8 @@ foreach(_pes 1 4)
     "CmiCounterCreateFrom: not a state CmiCounterMove writes \\(word 0, N 2, rounds armed 1, started 1, flags 0x40000001\\)")
   region_counter_abort_test(create_from_null ${_pes}
     "CmiCounterCreateFrom: the state is NULL")
+  region_counter_abort_test(inflight_detached ${_pes}
+    "CmiAttachmentInFlight: the attachment was detached already")
   region_counter_abort_test(late_attach ${_pes}
     "destroyed this target's region and detached this process")
   if(RECONVERSE_REGION_CHECKS)

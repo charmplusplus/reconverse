@@ -484,9 +484,10 @@ CmiAttachment CmiAttachTarget(const CmiTarget *t);
    flight are allowed: the detach notice waits for them to complete
    locally, and their sources are read until then, so keep them unchanged.
    The handle is invalid
-   afterwards: a put, get, signal or detach through it aborts ("detached
-   already") until 4096 later detaches in the process have passed, after
-   which the handle may be reused for another attachment.
+   afterwards: a put, get, signal, detach or CmiAttachmentInFlight through it
+   aborts ("detached already") until 4096 later detaches in the process have
+   passed, after which the handle may be reused for another attachment, once
+   its transfers in flight have completed.
    done, if not NULL, says when the owner has taken the detach into account:
    * done waits for the whole process, not only for a. The process sends
      one notice per region (or counter), when its last attachment to it is
@@ -549,6 +550,25 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                                   void *stream);
 /* A contribution with no data: decrements the target's counter. */
 CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a);
+
+/* The transfers through a that were issued and have not completed locally:
+   a put with signal to another process until its local completion (its
+   source is read until then), and a get from another process until its data
+   is in dst. A transfer that is complete when its call returns is never
+   counted: one within the owner's process, one from a host peer through
+   shared memory, a put or signal that travels as a message, and one the
+   network completes during the call (a put it copies into its own buffer;
+   any transfer through libfabric's shared-memory provider, which LCI's ofi
+   backend uses between two processes of one node). The count is a's
+   own: transfers through other attachments of the process, to the same
+   region or not, do not change it. Any PE of the process; an acquire load,
+   so once it returns 0, every transfer through a has completed locally and
+   has decremented its local counter. For a runtime that migrates the
+   object that issued the transfers (Charm++ will not pack an origin object
+   while this is above 0 for one of its attachments, since the pack frees
+   the transfers' sources and destinations; design 10.3). Every build aborts
+   on an attachment that was detached, as for CmiPut. */
+int CmiAttachmentInFlight(CmiAttachment a);
 
 /* Between processes, a CmiPut of at most this many bytes travels as one
    message carrying the data and the signal, a larger one as a put with

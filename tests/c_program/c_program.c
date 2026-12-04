@@ -128,6 +128,13 @@ static void runtimeCheck(void) {
                (int)CmiCounterValue(m), (long long)CmiCounterLanded(m));
     c = m;
   }
+  {
+    CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, NULL);
+    CmiAttachment a = CmiAttachTarget(&t);
+    if (CmiAttachmentInFlight(a) != 0)
+      CmiAbort("c_program: a new attachment has transfers in flight\n");
+    CmiDetachTarget(a, NULL, NULL);
+  }
   /* teardown */
   CmiRegionDestroy(r, 0, NULL, NULL);
   CmiCounterDestroy(c, 0, NULL, NULL);

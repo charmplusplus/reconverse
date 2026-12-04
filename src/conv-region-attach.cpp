@@ -486,13 +486,18 @@ void CmiAttachTargets(const CmiTarget *t, int n, CmiAttachment *out) {
       owed[t[i].ownerNode].push_back(Pending{e, {}});
     }
     rec->refs++;
-    CmiAttachmentRec *a;
+    CmiAttachmentRec *a = nullptr;
     if (g_freeHandles->size() > kDetachedHandlesKept) {
       a = g_freeHandles->front();
       g_freeHandles->pop_front();
-    } else {
-      a = new CmiAttachmentRec();
+      // a transfer of its last attachment still in flight would count
+      // against this one when it completes: it waits for another turn
+      if (a->inFlight.load(std::memory_order_acquire) != 0) {
+        g_freeHandles->push_back(a);
+        a = nullptr;
+      }
     }
+    if (a == nullptr) a = new CmiAttachmentRec(); // zeroed: inFlight 0
     a->magic.store(CMI_TARGET_MAGIC, std::memory_order_relaxed);
     a->target = t[i];
     a->rec = rec;

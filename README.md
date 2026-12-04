@@ -508,7 +508,10 @@ in progress, early contributions, the round numbers), and
 `CmiCounterCreateFrom(&state, action, flags)` continues it on another PE,
 in any process of the program, with a new index; `CmiCounterActionPending(c)`
 says whether a fired round's action has yet to start, which
-`CmiCounterMove` refuses.
+`CmiCounterMove` refuses. `CmiAttachmentInFlight(a)` counts the transfers through one
+attachment that have been issued and have not completed locally (puts with
+signal and gets from another process), so that a runtime can wait for an
+object's own transfers before it migrates the object.
 
 Every build aborts on a put, get or signal through a detached attachment or
 one whose owner ended it, on a put or get through a target whose region or

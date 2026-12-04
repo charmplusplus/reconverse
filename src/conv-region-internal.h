@@ -395,6 +395,12 @@ struct alignas(CMI_CACHE_LINE_SIZE) CmiAttachmentRec {
   CmiAttachRec *rec;
   // contributions through this handle; also the round check's k
   std::atomic<uint64_t> contributions;
+  // transfers through this handle issued and not yet locally complete: a
+  // put with signal until its local completion, a get from another process
+  // until its data is in place (CmiAttachmentInFlight). Raised before the
+  // issue, lowered with release after the completion's other work; a
+  // detached handle is reused only once it is 0.
+  std::atomic<int32_t> inFlight;
   // A host peer's view of the target (design 5.2 (b), 6), set at attach;
   // null where this process uses the network. In the owner's shared
   // counter area: the counter's line and the owner PE's fired list, and the
