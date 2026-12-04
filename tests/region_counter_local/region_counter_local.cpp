@@ -113,6 +113,8 @@
                the round completes there as round 2 with every byte, landed
                counts that start again at 0, and QD balanced; then a counter
                migrates from inside its action with an early contribution
+    inflight   CmiAttachmentInFlight: every PE puts, gets and signals
+               within the process, and the count is 0 after every call
     late_move  (error-checking builds) late_registration with the counter
                ended by CmiCounterMove instead of its destroy
     contribute_early  an early owner-side contribution to a counter named in
@@ -157,6 +159,7 @@
                  flags, without the moved counter's action, with states
                  CmiCounterMove does not write (N 0; CMI_COUNTER_AUTO_REARM
                  with no round open), and with no state
+    inflight_detached  CmiAttachmentInFlight of a detached attachment
     move_contribute_early  (error-checking builds) an early owner-side
                  contribution to a counter named in a target, after its migration:
                  still count-checked (production builds: counted, PASS)
@@ -2630,6 +2633,62 @@ static void movedHandler(void *vm) {
   CmiFree(f);
 }
 
+// ------------------------------------------------------------- inflight
+// CmiAttachmentInFlight within one process: every PE puts, gets and signals
+// through attachments to PE 0's region and counter; each transfer is
+// complete when its call returns, so the count is 0 after every call.
+namespace inflightm {
+const int kBytes = 4096, kTimes = 50;
+CmiRegion R;
+CmiCounter C;
+std::vector<unsigned char> mem;
+int acks, dones;
+void check(CmiAttachment a, const char *after) {
+  int n = CmiAttachmentInFlight(a);
+  if (n != 0) fail("%d transfers in flight after %s within the process", n, after);
+}
+void allDone(void *) {
+  if (++dones == 2) pass("no transfer within the process is ever in flight");
+}
+void onCtl(Ctl *m) {
+  if (m->op != OP_GO) return;
+  CmiAttachment a = CmiAttachTarget(&m->t), s = CmiAttachTarget(&m->t2);
+  check(a, "the attach");
+  unsigned char *b = buf(2 * kBytes);
+  for (int i = 0; i < kTimes; i++) {
+    fill(b, i, CmiMyPe(), 0, kBytes);
+    ok(CmiPut(a, 0, b, kBytes, nullptr, nullptr, nullptr), "CmiPut");
+    check(a, "a put");
+    ok(CmiGet(b + kBytes, kBytes, nullptr, a, 0, nullptr, nullptr), "CmiGet");
+    check(a, "a get");
+    ok(CmiSignal(s), "CmiSignal");
+    check(s, "a signal");
+  }
+  CmiDetachTarget(a, nullptr, nullptr);
+  CmiDetachTarget(s, nullptr, nullptr);
+  ack0(OP_GO);
+}
+void onAck(Ctl *m) {
+  if (m->tag != OP_GO || ++acks < npes()) return;
+  CmiRegionDestroy(R, 0, allDone, nullptr);
+  CmiCounterDestroy(C, 0, allDone, nullptr);
+}
+void start() {
+  g_onCtl = onCtl;
+  g_onAck = onAck;
+  mem.assign((size_t)npes() * kBytes, 0);
+  R = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
+  C = CmiCounterCreate(1 << 30, CmiCounterActionNone(), 0);
+  for (int pe = 0; pe < npes(); pe++) {
+    int p = CmiRegionAddPiece(R, (size_t)pe * kBytes, kBytes, nullptr, 0);
+    Ctl *m = newCtl(OP_GO);
+    m->t = CmiTargetMake(R, p, nullptr);
+    m->t2 = CmiTargetMake(nullptr, CMI_PIECE_ALL, C);
+    send(pe, m);
+  }
+}
+} // namespace inflightm
+
 static void autoFiredHandler(void *vm) {
   if (strncmp(g_mode, "race", 4) == 0) race::firedHandler(vm);
   else autoHandler::fired(vm);
@@ -2933,6 +2992,15 @@ void moveContributeEarly() {
   (void)t;
   CmiCounterContribute(c, 1); // the round fires; its action migrates c
 }
+void inflightDetached() {
+  unsigned char mem[64];
+  CmiRegion r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
+  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, nullptr);
+  CmiAttachment a = CmiAttachTarget(&t);
+  CmiDetachTarget(a, nullptr, nullptr);
+  int n = CmiAttachmentInFlight(a);
+  fail("CmiAttachmentInFlight of a detached attachment returned %d", n);
+}
 void createFromNull() {
   CmiCounterCreateFrom(nullptr, CmiCounterActionFn(never, nullptr), 0);
   fail("CmiCounterCreateFrom with no state was not refused");
@@ -3064,6 +3132,8 @@ static const Case kCases[] = {
     {"create_from_auto", aborts::createFromAuto},
     {"create_from_null", aborts::createFromNull},
     {"move_contribute_early", aborts::moveContributeEarly},
+    {"inflight", inflightm::start},
+    {"inflight_detached", aborts::inflightDetached},
 };
 
 int main(int argc, char **argv) {

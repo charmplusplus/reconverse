@@ -35,7 +35,9 @@
               transfer, so that the last detach of a registration finds it
               in flight and its notice waits for its completion, which runs
               on another PE, one that polls; every other cycle the next PE
-              of the process does the detach
+              of the process does the detach. Each new attachment must have
+              no transfer in flight (CmiAttachmentInFlight), reused handles
+              included
     qd_remote  an origin in another process signals and puts 4 times each
               into a counter with no action: its process counts 8 created
               and none processed before they land, and the owner's process
@@ -121,6 +123,19 @@
               a new target; round numbers, landed counts (from 0 after the
               migration) and QD continue, and round 3 runs on the new PE
     late_move  late_registration with the counter ended by CmiCounterMove
+    inflight  CmiAttachmentInFlight: puts and gets of 1 MiB through one
+              attachment to the owner's region; the count stays between
+              the transfers issued less those completed (the local
+              counter's landed count) and those issued, another attachment
+              to the same region counts 0, and 0 means every completion
+              has run. Puts as messages (+nordma) and transfers within the
+              process or through the region arena must never be seen in
+              flight; how many puts with signal and gets were seen is
+              reported
+    reuse_inflight  (two processes, gets as a request and a reply: +nordma
+              or LCW) a handle detached with a get in flight is not given
+              to a new attachment until the get has completed, and comes
+              back at 0 after it
   These must abort (the CTest entry matches the message):
     count_remote  a remote origin's second contribution before the re-arm
                   (error-checking builds)
@@ -186,6 +201,10 @@ struct PeData {
   long gets = 0;
   int detachDones = 0; // detach_done
   bool ownMem = false; // mem is the test's, not CmiRegionAlloc's
+  // inflight, on an origin: the gets' local counter (local is the puts'),
+  // the phase (0 puts, 1 gets), the most seen in flight, the puts' most
+  CmiCounter local2 = nullptr;
+  int phase = 0, seen = 0, maxPut = 0;
 };
 CpvDeclare(PeData *, pd);
 
@@ -891,6 +910,11 @@ void detachBoth(CmiAttachment a, CmiAttachment b, bool batch) {
 }
 void cycle(PeData *p, int k) {
   CmiAttachment a = CmiAttachTarget(&p->t), b = CmiAttachTarget(&p->t2);
+  // a handle comes back for reuse after 4096 detaches, and only with no
+  // transfer of its last attachment still in flight
+  if (CmiAttachmentInFlight(a) != 0 || CmiAttachmentInFlight(b) != 0)
+    fail("a new attachment has %d and %d transfers in flight",
+         CmiAttachmentInFlight(a), CmiAttachmentInFlight(b));
   unsigned char *src = buf(kBytes); // filled once; read until local completion
   int kind = k % 8 == 7 ? -1 : k % 3;
   int rc = CMI_REGION_OK;
@@ -1731,6 +1755,280 @@ static void movedHandler(void *vm) {
   CmiFree(f);
 }
 
+// -------------------------------------------------------------- inflight
+// CmiAttachmentInFlight with large transfers to another process. Each
+// origin (the PEs of the other processes; every PE but the owner's with one
+// process) attaches three times to the owner's region: A to its put piece,
+// B to a small piece it never uses, G to a piece the owner filled. It puts
+// kPuts times kBytes through A with a local counter that has no action, so
+// that CmiCounterLanded of the local counter counts the completions; after
+// each put the count of A is between the puts issued less those completed
+// and the puts issued, and B's is 0, since the count is the handle's, not
+// the registration's. It then polls until A's count is 0, when every
+// completion must have been counted, and gets kGets times kBytes through G
+// in the same way, checking the data once G's count is 0. Puts with signal
+// and gets from another process are counted until they complete, which the
+// network may do during the call; puts that travel as messages (+nordma),
+// and transfers within the process or through the region arena, are
+// complete when the call returns and must never be seen in flight. Each
+// origin reports the most it saw, and the PASS line says how many.
+namespace inflightx {
+const int kPuts = 4, kGets = 4, kBytes = 1 << 20;
+Reg reg;
+std::vector<int> pes;
+int acks, dones, maxPut, maxGet; // on the owner
+size_t perOrigin() { return 2 * (size_t)kPuts * kBytes + 64; }
+size_t putAt(size_t i) { return i * perOrigin(); }
+size_t getAt(size_t i) { return putAt(i) + (size_t)kPuts * kBytes; }
+size_t freeAt(size_t i) { return getAt(i) + (size_t)kGets * kBytes; }
+void bounds(CmiAttachment a, CmiCounter local, int n, const char *what) {
+  int v = CmiAttachmentInFlight(a); // first: completions lower it last
+  int64_t completed = CmiCounterLanded(local);
+  if (v < 0 || v > n || v < n - completed)
+    fail("%s: %d in flight with %d issued and %lld completed", what, v, n,
+         (long long)completed);
+  PeData *p = CpvAccess(pd);
+  if (v > p->seen) p->seen = v;
+  if (CmiAttachmentInFlight(att(1)) != 0)
+    fail("%s: an attachment with no transfers of its own counts %d", what,
+         CmiAttachmentInFlight(att(1)));
+}
+void pollOrigin() {
+  PeData *p = CpvAccess(pd);
+  CmiAttachment a = att(p->phase == 0 ? 0 : 2);
+  CmiCounter local = p->phase == 0 ? p->local : p->local2;
+  const char *what = p->phase == 0 ? "puts" : "gets";
+  bounds(a, local, p->issued, what);
+  if (CmiAttachmentInFlight(a) != 0) {
+    sendOp(CmiMyPe(), OP_POLL, 0, nullptr, 0);
+    return;
+  }
+  // 0 read with acquire: every completion has decremented the local counter
+  if (CmiCounterLanded(local) != p->issued)
+    fail("%s: none in flight, but %lld of %d completed", what,
+         (long long)CmiCounterLanded(local), p->issued);
+  if (p->phase == 0) {
+    p->maxPut = p->seen;
+    p->phase = 1;
+    p->issued = p->seen = 0;
+    p->dst.assign((size_t)kGets * kBytes, 0);
+    for (int k = 0; k < kGets; k++) {
+      if (CmiGet(p->dst.data() + (size_t)k * kBytes, kBytes, nullptr, att(2),
+                 (size_t)k * kBytes, p->local2, nullptr) != CMI_REGION_OK)
+        fail("CmiGet");
+      bounds(att(2), p->local2, ++p->issued, "a get just issued");
+    }
+    sendOp(CmiMyPe(), OP_POLL, 0, nullptr, 0);
+    return;
+  }
+  for (int k = 0; k < kGets; k++)
+    expect(p->dst.data() + (size_t)k * kBytes, 100 + k, CmiMyPe(), 0, kBytes,
+           "a get");
+  Ctl *r = newCtl(OP_ACK);
+  r->tag = OP_GO;
+  r->round = p->maxPut;
+  r->arg = p->seen;
+  send(owner(), r);
+}
+void done(void *) {
+  if (++dones < 1) return;
+  char *what = (char *)malloc(200);
+  snprintf(what, 200, "at most %d puts and %d gets of 1 MiB in flight through "
+           "one attachment", maxPut, maxGet);
+  pass(what);
+}
+void onCtl(Ctl *m) {
+  if (m->op == OP_POLL) {
+    pollOrigin();
+  } else if (m->op == OP_GO) {
+    att(0) = CmiAttachTarget(&m->t);
+    att(1) = CmiAttachTarget(&m->t2);
+    att(2) = CmiAttachTarget(&m->t3);
+    PeData *p = CpvAccess(pd);
+    p->local = CmiCounterCreate(1 << 30, CmiCounterActionNone(), 0);
+    p->local2 = CmiCounterCreate(1 << 30, CmiCounterActionNone(), 0);
+    p->phase = p->issued = p->seen = 0;
+    // sources that stay untouched until their local completion
+    unsigned char *b = buf((size_t)kPuts * kBytes);
+    for (int k = 0; k < kPuts; k++) {
+      fill(b + (size_t)k * kBytes, k, CmiMyPe(), 0, kBytes);
+      if (CmiPut(att(0), (size_t)k * kBytes, b + (size_t)k * kBytes, kBytes,
+                 nullptr, p->local, nullptr) != CMI_REGION_OK)
+        fail("CmiPut");
+      bounds(att(0), p->local, ++p->issued, "a put just issued");
+    }
+    sendOp(CmiMyPe(), OP_POLL, 0, nullptr, 0);
+  } else if (m->op == OP_END) {
+    for (int slot = 0; slot < 3; slot++) {
+      CmiDetachTarget(att(slot), nullptr, nullptr);
+      att(slot) = nullptr;
+    }
+    PeData *p = CpvAccess(pd);
+    CmiCounterDestroy(p->local, 0, nullptr, nullptr);
+    CmiCounterDestroy(p->local2, 0, nullptr, nullptr);
+    p->local = p->local2 = nullptr;
+    ack0(OP_END);
+  }
+}
+// Whether an origin's gets, and its puts, go through the network: from
+// another process, unless it is a host peer copying through the region
+// arena (+ipc, mem=alloc); puts only as puts with signal, not as messages.
+bool getCounted(int pe) {
+  bool remote = CmiNodeOf(pe) != CmiMyNode();
+  bool arena = CmiIpcEnabled() && CmiIpcNumPeers() > 1 && allocAt(0);
+  return remote && !arena;
+}
+bool putCounted(int pe) {
+  return getCounted(pe) && (size_t)kBytes > CmiRegionPutMessageMaxBytes();
+}
+void onAck(Ctl *m) {
+  if (m->tag == OP_GO) {
+    if (!putCounted(m->from) && m->round != 0)
+      fail("PE %d saw %d puts in flight; none should count", m->from, m->round);
+    if (!getCounted(m->from) && m->arg != 0)
+      fail("PE %d saw %d gets in flight; none should count", m->from, m->arg);
+    if (m->round > maxPut) maxPut = m->round;
+    if (m->arg > maxGet) maxGet = m->arg;
+    if (++acks < (int)pes.size()) return;
+    // How many were seen in flight through the network is reported, not
+    // required: a network may complete even a 1 MiB transfer during the call
+    // (libfabric's shared-memory provider, between two processes of one
+    // node, reads and writes the other process's memory directly).
+    acks = 0;
+    for (int pe : pes) sendOp(pe, OP_END, 0, nullptr, 0);
+  } else if (m->tag == OP_END && ++acks == (int)pes.size()) {
+    CmiRegionDestroy(reg.r, 0, done, nullptr);
+  }
+}
+void hooks() {
+  g_onAck = onAck;
+  g_onCtl = onCtl;
+}
+void start() {
+  for (int pe = 0; pe < npes(); pe++)
+    if (CmiNumNodes() == 1 ? pe != CmiMyPe() : CmiNodeOf(pe) != CmiMyNode())
+      pes.push_back(pe);
+  if (pes.empty()) fail("needs two PEs or more");
+  makeReg(reg, pes.size() * perOrigin(), allocAt(0));
+  for (size_t i = 0; i < pes.size(); i++) {
+    for (int k = 0; k < kGets; k++)
+      fill(reg.mem + getAt(i) + (size_t)k * kBytes, 100 + k, pes[i], 0, kBytes);
+    int pp = CmiRegionAddPiece(reg.r, putAt(i), (size_t)kPuts * kBytes,
+                               nullptr, 0);
+    int pf = CmiRegionAddPiece(reg.r, freeAt(i), 64, nullptr, 0);
+    int pg = CmiRegionAddPiece(reg.r, getAt(i), (size_t)kGets * kBytes,
+                               nullptr, 0);
+    Ctl *m = newCtl(OP_GO);
+    m->t = CmiTargetMake(reg.r, pp, nullptr);
+    m->t2 = CmiTargetMake(reg.r, pf, nullptr);
+    m->t3 = CmiTargetMake(reg.r, pg, nullptr);
+    send(pes[i], m);
+  }
+}
+} // namespace inflightx
+
+// -------------------------------------------------------- reuse_inflight
+// A detached handle is reused only once its transfers have completed
+// (CmiAttachTargets). Two processes or more, with +nordma (or a backend
+// without one-sided gets): a get from another process is then a request
+// and a reply, and the reply runs on the origin's PE only after the
+// handler that issued the get returns. The origin, the first PE of
+// process 1, attaches K to the owner's region (K keeps the registration,
+// so the cycles below send nothing), then H, gets through H, and detaches
+// H with the get in flight. 4096 attach-detach cycles follow, none of
+// which may return H; the free list's front is then H, and the next
+// attachment, Y, must not be H and must count 0. Once the reply has run,
+// Y must still count 0, and 4097 more cycles must bring H back, at 0.
+namespace reuseInflight {
+const int kBytes = 64, kKept = 4096; // kKept: CmiDetachTarget's 4096
+Reg reg;
+CmiAttachment K, H, Y;
+int polls;
+int originPe() { return CmiNodeFirst(1); }
+void done(void *) {
+  pass("a detached handle with a get in flight was not reused, and came "
+       "back once the get had completed");
+}
+void onCtl(Ctl *m) {
+  PeData *p = CpvAccess(pd);
+  if (m->op == OP_GO) {
+    p->t = m->t;
+    K = CmiAttachTarget(&p->t);
+    H = CmiAttachTarget(&p->t);
+    p->local = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+    p->dst.assign(kBytes, 0);
+    if (CmiGet(p->dst.data(), kBytes, nullptr, H, 0, p->local, nullptr) !=
+        CMI_REGION_OK)
+      fail("CmiGet");
+    if (CmiAttachmentInFlight(H) != 1)
+      fail("the get counts %d in flight when CmiGet returns; run with "
+           "+nordma, where its reply runs after this handler",
+           CmiAttachmentInFlight(H));
+    CmiDetachTarget(H, nullptr, nullptr); // allowed with the get in flight
+    for (int i = 0; i < kKept; i++) {
+      CmiAttachment x = CmiAttachTarget(&p->t);
+      if (x == H)
+        fail("the detached handle came back after %d later detaches", i);
+      if (CmiAttachmentInFlight(x) != 0)
+        fail("a new attachment counts %d in flight", CmiAttachmentInFlight(x));
+      CmiDetachTarget(x, nullptr, nullptr);
+    }
+    // 4097 detached handles wait; the oldest is H, whose get is in flight
+    Y = CmiAttachTarget(&p->t);
+    if (Y == H)
+      fail("a detached handle was reused while its get was in flight: the "
+           "new attachment counts %d in flight", CmiAttachmentInFlight(Y));
+    if (CmiAttachmentInFlight(Y) != 0)
+      fail("the new attachment counts %d in flight", CmiAttachmentInFlight(Y));
+    if (CmiCounterValue(p->local) != 1)
+      fail("the get completed inside the handler that issued it; the case "
+           "tested nothing");
+    sendOp(CmiMyPe(), OP_POLL, 0, nullptr, 0);
+  } else if (m->op == OP_POLL) {
+    if (CmiCounterValue(p->local) > 0) {
+      if (++polls > 2000000) fail("the get never completed");
+      sendOp(CmiMyPe(), OP_POLL, 0, nullptr, 0);
+      return;
+    }
+    expect(p->dst.data(), 1, owner(), 0, kBytes, "the get");
+    if (CmiAttachmentInFlight(Y) != 0)
+      fail("the get's completion changed another attachment's count to %d",
+           CmiAttachmentInFlight(Y));
+    bool back = false;
+    for (int i = 0; i <= kKept && !back; i++) {
+      CmiAttachment x = CmiAttachTarget(&p->t);
+      if (x == H) {
+        back = true;
+        if (CmiAttachmentInFlight(x) != 0)
+          fail("the handle came back counting %d", CmiAttachmentInFlight(x));
+      }
+      CmiDetachTarget(x, nullptr, nullptr);
+    }
+    if (!back) fail("the handle never came back after its get completed");
+    CmiDetachTarget(Y, nullptr, nullptr);
+    CmiDetachTarget(K, nullptr, nullptr);
+    CmiCounterDestroy(p->local, 0, nullptr, nullptr);
+    p->local = nullptr;
+    ack0(OP_END);
+  }
+}
+void onAck(Ctl *m) {
+  if (m->tag == OP_END) CmiRegionDestroy(reg.r, 0, done, nullptr);
+}
+void hooks() {
+  g_onAck = onAck;
+  g_onCtl = onCtl;
+}
+void start() {
+  if (CmiNumNodes() < 2) fail("needs two processes or more");
+  makeReg(reg, kBytes, allocAt(0));
+  fill(reg.mem, 1, owner(), 0, kBytes);
+  Ctl *m = newCtl(OP_GO);
+  m->t = CmiTargetMake(reg.r, CMI_PIECE_ALL, nullptr);
+  send(originPe(), m);
+}
+} // namespace reuseInflight
+
 // --------------------------------------------------------------- withheld
 // The owner (PE 0) and one host peer, the first PE of process 1. The case's
 // steps on the owner must come before the held take (the delay counted from
@@ -2022,6 +2320,8 @@ static const Case kCases[] = {
     {"late_registration", latex::hooks, latex::start},
     {"late_move", latex::hooks, latex::start},
     {"move", movex::hooks, movex::start},
+    {"inflight", inflightx::hooks, inflightx::start},
+    {"reuse_inflight", reuseInflight::hooks, reuseInflight::start},
     {"count_remote", aborts::countHooks, aborts::countRemote},
     {"stale_remote", aborts::staleHooks, aborts::staleRemote},
     {"detach_all_remote", aborts::detachAllHooks, aborts::detachAllRemote},

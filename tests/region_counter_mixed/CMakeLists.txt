@@ -3,7 +3,7 @@
 add_reconverse_executable(region_counter_mixed region_counter_mixed.cpp)
 
 set(_cases mixed signal get nocounter reuse zero detach_done contribute landed
-    move)
+    move inflight)
 set(_tests)
 foreach(_case ${_cases})
   add_test(NAME region_counter_mixed_${_case}_1proc
@@ -124,6 +124,25 @@ add_test(NAME region_counter_mixed_nordma
           mixed +pe 4 +nordma +region_verbose)
 set_tests_properties(region_counter_mixed_nordma PROPERTIES TIMEOUT 120
   PASS_REGULAR_EXPRESSION "in one message with its signal.*mixed PASS")
+# The count of transfers in flight per attachment when every put is a
+# message (never counted) and every get a request and a reply (counted until
+# the reply, which runs after the handler that issued the origin's 4 gets,
+# so all 4 are seen in flight).
+add_test(NAME region_counter_mixed_inflight_nordma
+  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+          inflight +pe 4 +nordma)
+set_tests_properties(region_counter_mixed_inflight_nordma PROPERTIES
+  TIMEOUT 120
+  PASS_REGULAR_EXPRESSION "inflight PASS: .*at most 0 puts and 4 gets")
+# A detached handle is reused only once its transfers have completed: with
+# +nordma a get is a request and a reply, whose reply runs on the origin's
+# PE only after the handler that issued the get, so the get is in flight
+# through the 4096 detaches after which its handle would come back.
+add_test(NAME region_counter_mixed_reuse_inflight_nordma
+  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+          reuse_inflight +pe 4 +nordma)
+set_tests_properties(region_counter_mixed_reuse_inflight_nordma PROPERTIES
+  TIMEOUT 120 PASS_REGULAR_EXPRESSION "reuse_inflight PASS")
 # The get fallback (a request and a reply) and puts without a counter in
 # messages: no one-sided support.
 add_test(NAME region_counter_mixed_get_nordma
@@ -255,6 +274,14 @@ if(NOT WIN32)
   # A counter migrated to the host peer: the other process's signals reach
   # the migrated counter through the host peer's counter area.
   region_counter_samehost_test(move_samehost move "${_shsig}")
+  # A host peer's puts and gets through the region arena are complete when
+  # the call returns: never in flight.
+  region_counter_samehost_test(inflight_samehost inflight "${_arena}"
+    mem=alloc)
+  region_any_order(_pass "${_arena}"
+    "inflight PASS: [^\n]*at most 0 puts and 0 gets")
+  set_tests_properties(region_counter_mixed_inflight_samehost PROPERTIES
+    PASS_REGULAR_EXPRESSION "${_pass}")
   # qd_remote from a host peer: its signals through the counter area count
   # nothing, its puts into the test's memory go through the network and
   # count as there (4), and with mem=alloc its puts through the arena count
@@ -382,9 +409,10 @@ if(RECONVERSE_ENABLE_COMM_LCW)
   # message, and CmiSignal is a Converse message, since LCW takes one
   # active-message handler. detach_done adds the owner's replies to the
   # notices, which are node-level Converse messages. contribute_destroy's
-  # put is a message there too.
+  # put is a message there too, and reuse_inflight's get a request and a
+  # reply.
   foreach(_case mixed signal get nocounter qd_remote detach_done
-          contribute_destroy)
+          contribute_destroy reuse_inflight)
     add_test(NAME region_counter_mixed_lcw_${_case}
       COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
               $<TARGET_FILE:region_counter_mixed> ${_case} +pe 4 +backend lcw

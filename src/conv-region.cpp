@@ -831,6 +831,7 @@ struct GetCtx {
   CmiAttachRec *rec;
   CmiCounter local;
   void *dst;
+  CmiAttachmentRec *handle; // its in-flight count
 };
 struct GetRequestMsg {
   char core[CmiMsgHeaderSizeBytes];
@@ -862,10 +863,13 @@ void getRequestHandler(void *vmsg) {
   CmiFree(m);
 }
 
-// A get has completed at the reader: by the network, or by the reply.
+// A get has completed at the reader: by the network, or by the reply. The
+// handle's count goes down after the local counter's decrement, so a PE
+// that reads it 0 sees that decrement too. The handle is never freed.
 void getDone(GetCtx *ctx) {
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiGet");
   qdCount(0, 1);
+  ctx->handle->inFlight.fetch_sub(1, std::memory_order_release);
   operationDone(ctx->rec);
   delete ctx;
 }
@@ -885,11 +889,13 @@ void getLocalDone(comm_backend::Status status) {
 struct PutCtx {
   CmiAttachRec *rec;
   CmiCounter local;
+  CmiAttachmentRec *handle; // its in-flight count
 };
 
 void putLocalDone(comm_backend::Status status) {
   auto *ctx = static_cast<PutCtx *>(status.user_context);
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiPut");
+  ctx->handle->inFlight.fetch_sub(1, std::memory_order_release); // as getDone
   operationDone(ctx->rec);
   delete ctx;
 }
@@ -1676,11 +1682,14 @@ void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
   const CmiTarget &t = a->target;
   if (g_usePutSignal && (t.flags & kTargetHasRkey) && bytes > g_putMessageMax) {
     showPath(kPathPutSignal, bytes, t);
+    // in flight through this handle until its local completion, which may
+    // run inside the issue (a put the backend copies into a packet)
+    a->inFlight.fetch_add(1, std::memory_order_relaxed);
     comm_backend::issueRputSignal(
         CmiNodeToGlobal(t.ownerNode), src, bytes, comm_backend::MR_NULL,
         (uintptr_t)(t.pieceDisp + offset), const_cast<uint8_t *>(t.rkey),
         CmiRankOf(t.ownerPe), g_putKinds[t.sigKind], t.sigValue, putLocalDone,
-        new PutCtx{rec, local});
+        new PutCtx{rec, local, a});
     return;
   }
   if (bytes > (size_t)INT_MAX - sizeof(PutDataMsg))
@@ -1830,7 +1839,9 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   // created here, processed at its completion (design 4.8)
   qdCount(1, 0);
   qdIssued(tg, false, local);
-  auto *ctx = new GetCtx{rec, local, dst};
+  // in flight through this handle until the data is in dst (getDone)
+  a->inFlight.fetch_add(1, std::memory_order_relaxed);
+  auto *ctx = new GetCtx{rec, local, dst, a};
   if (rma) {
     comm_backend::issueRget(CmiNodeToGlobal(tg.ownerNode), dst, bytes,
                             comm_backend::MR_NULL,
@@ -1893,6 +1904,14 @@ CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a) {
   qdIssued(tg, true, nullptr);
   contribute(L, 1, "CmiSignal");
   return CMI_REGION_OK;
+}
+
+// The transfers through a that complete after their call returns, and have
+// not yet (design 10.3: an origin object waits for them before it
+// migrates). The count is the handle's, not its registration's.
+int CmiAttachmentInFlight(CmiAttachment a) {
+  checkHandle(a, "CmiAttachmentInFlight");
+  return a->inFlight.load(std::memory_order_acquire);
 }
 
 // The owner PE's counters that host peers completed (design 5.3): takes the

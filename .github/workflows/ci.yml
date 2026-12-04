@@ -51,8 +51,10 @@ jobs:
 
       # Regions and counters without error checking: the tests of early
       # contributions racing the re-arm, which error-checking builds abort
-      # on (design 4.2), and the refusals every build must make. Only the
-      # two region test programs are built.
+      # on (design 4.2), and the refusals every build must make. The second
+      # and third lines of the pattern add the cases of CmiCounterContribute,
+      # CmiCounterLanded, CmiCounterMove, CmiCounterCreateFrom and
+      # CmiAttachmentInFlight. Only the two region test programs are built.
       - name: Region tests without error checking
         shell: bash
         run: |
@@ -66,8 +68,10 @@ jobs:
                 -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
                 .
             cmake --build build-regions --target region_counter_local region_counter_mixed
-            ctest --test-dir build-regions --extra-verbose --timeout 120 \
-                -R 'region_counter_local_(race|race_explicit|race_handler|race_data|race_data_explicit|queued_early|early|detach_all_put|detached|stale_region)_pe[0-9]|region_counter_early_(detach_all_remote|stale_remote|stale_peer)|region_counter_mixed_detach_stress_2proc'
+            r='region_counter_local_(race|race_explicit|race_handler|race_data|race_data_explicit|queued_early|early|detach_all_put|detached|stale_region)_pe[0-9]|region_counter_early_(detach_all_remote|stale_remote|stale_peer)|region_counter_mixed_detach_stress_2proc'
+            r+='|region_counter_local_(contribute|landed|move|action_pending|create_from|inflight)[a-z_]*_pe[0-9]'
+            r+='|region_counter_mixed_(contribute|landed|move|inflight|reuse_inflight)'
+            ctest --test-dir build-regions --extra-verbose --timeout 120 -R "$r"
 
       # The shared-memory IPC pool is built unconditionally and turned on at
       # run time with +ipc, so the tests above already cover it. This build
