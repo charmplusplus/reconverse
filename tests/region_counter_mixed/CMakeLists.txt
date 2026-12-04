@@ -2,7 +2,7 @@
 # the other process's PEs (with two processes).
 add_reconverse_executable(region_counter_mixed region_counter_mixed.cpp)
 
-set(_cases mixed signal get nocounter reuse zero detach_done)
+set(_cases mixed signal get nocounter reuse zero detach_done contribute landed)
 set(_tests)
 foreach(_case ${_cases})
   add_test(NAME region_counter_mixed_${_case}_1proc
@@ -56,6 +56,24 @@ if(RECONVERSE_REGION_CHECKS)
     PASS_REGULAR_EXPRESSION "detach_done PASS" TIMEOUT 120)
 endif()
 
+# Registrations, or notices first, that reach the owner after their
+# objects' destroys (error-checking builds, each registration held 200 ms).
+if(RECONVERSE_REGION_CHECKS)
+  foreach(_n 1 2)
+    add_test(NAME region_counter_mixed_late_registration_${_n}proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n ${_n}
+              $<TARGET_FILE:region_counter_mixed> late_registration +pe 4
+              +region_test_registration_delay 200)
+    add_test(NAME region_counter_mixed_late_notice_first_${_n}proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n ${_n}
+              $<TARGET_FILE:region_counter_mixed> late_registration +pe 4
+              +region_test_registration_delay 200 +region_test_notice_first)
+    set_tests_properties(region_counter_mixed_late_registration_${_n}proc
+      region_counter_mixed_late_notice_first_${_n}proc PROPERTIES
+      PASS_REGULAR_EXPRESSION "late_registration PASS" TIMEOUT 120)
+  endforeach()
+endif()
+
 # QD counts a contribution to another process's counter with no action as
 # created at issue and processed where it lands: through a put with signal
 # (or a message where there is none) and a CmiSignal, then all as messages.
@@ -68,6 +86,21 @@ add_test(NAME region_counter_mixed_qd_remote_nordma
 set_tests_properties(region_counter_mixed_qd_remote_2proc
   region_counter_mixed_qd_remote_nordma PROPERTIES
   PASS_REGULAR_EXPRESSION "qd_remote PASS.*QD balanced at 8" TIMEOUT 60)
+
+# A destroy after an owner-side contribution (CmiCounterContribute) waits
+# for the put that the origin's notice reported. The put travels as a
+# message, with +nordma or within +put_message_max_bytes, and waits behind
+# a backlog on the owner PE while the notice and the origin's done message,
+# both urgent, are handled first.
+add_test(NAME region_counter_mixed_contribute_destroy_nordma
+  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+          contribute_destroy +pe 4 +nordma)
+add_test(NAME region_counter_mixed_contribute_destroy_message
+  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+          contribute_destroy +pe 4 +put_message_max_bytes 4096)
+set_tests_properties(region_counter_mixed_contribute_destroy_nordma
+  region_counter_mixed_contribute_destroy_message PROPERTIES
+  TIMEOUT 120 PASS_REGULAR_EXPRESSION "contribute_destroy PASS")
 
 # The ways data travels between processes, on the case that uses them all.
 # Every put a message: no one-sided support.
@@ -197,6 +230,13 @@ if(NOT WIN32)
       "${_arena};${_shsig}" mem=alloc
       +region_test_registration_delay 50 +region_test_completion_delay 50)
   endif()
+  # Owner-side contributions beside a host peer's signals through the
+  # counter area; the landed counts with a host peer's puts, with and
+  # without a counter, through the region arena and its signals through the
+  # counter area, all counted where they land in the owner's area.
+  region_counter_samehost_test(contribute_samehost contribute "${_shsig}")
+  region_counter_samehost_test(landed_samehost landed "${_arena};${_shsig}"
+    mem=alloc)
   # qd_remote from a host peer: its signals through the counter area count
   # nothing, its puts into the test's memory go through the network and
   # count as there (4), and with mem=alloc its puts through the arena count
@@ -323,8 +363,10 @@ if(RECONVERSE_ENABLE_COMM_LCW)
   # one-sided transfers, so every put and get to another process is a
   # message, and CmiSignal is a Converse message, since LCW takes one
   # active-message handler. detach_done adds the owner's replies to the
-  # notices, which are node-level Converse messages.
-  foreach(_case mixed signal get nocounter qd_remote detach_done)
+  # notices, which are node-level Converse messages. contribute_destroy's
+  # put is a message there too.
+  foreach(_case mixed signal get nocounter qd_remote detach_done
+          contribute_destroy)
     add_test(NAME region_counter_mixed_lcw_${_case}
       COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
               $<TARGET_FILE:region_counter_mixed> ${_case} +pe 4 +backend lcw
