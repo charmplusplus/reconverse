@@ -503,6 +503,12 @@ be. `CmiCounterLanded(c)` returns how many contributions have reached a
 counter, and `CmiRegionLandedUncounted(r)` how many puts without a counter
 from other processes have landed in a region, so that a runtime that knows
 how many its origins made can tell when they have all landed.
+`CmiCounterMove(c, &state)` ends a counter and writes its state (the round
+in progress, early contributions, the round numbers), and
+`CmiCounterCreateFrom(&state, action, flags)` continues it on another PE,
+in any process of the program, with a new index; `CmiCounterActionPending(c)`
+says whether a fired round's action has yet to start, which
+`CmiCounterMove` refuses.
 
 Every build aborts on a put, get or signal through a detached attachment or
 one whose owner ended it, on a put or get through a target whose region or

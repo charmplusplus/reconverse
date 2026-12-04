@@ -2,7 +2,8 @@
 # the other process's PEs (with two processes).
 add_reconverse_executable(region_counter_mixed region_counter_mixed.cpp)
 
-set(_cases mixed signal get nocounter reuse zero detach_done contribute landed)
+set(_cases mixed signal get nocounter reuse zero detach_done contribute landed
+    move)
 set(_tests)
 foreach(_case ${_cases})
   add_test(NAME region_counter_mixed_${_case}_1proc
@@ -71,6 +72,20 @@ if(RECONVERSE_REGION_CHECKS)
     set_tests_properties(region_counter_mixed_late_registration_${_n}proc
       region_counter_mixed_late_notice_first_${_n}proc PROPERTIES
       PASS_REGULAR_EXPRESSION "late_registration PASS" TIMEOUT 120)
+  endforeach()
+  # the same with the counter ended by CmiCounterMove
+  foreach(_first "" +region_test_notice_first)
+    if(_first)
+      set(_name region_counter_mixed_late_move_notice_first_2proc)
+    else()
+      set(_name region_counter_mixed_late_move_2proc)
+    endif()
+    add_test(NAME ${_name}
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+              $<TARGET_FILE:region_counter_mixed> late_move +pe 4
+              +region_test_registration_delay 200 ${_first})
+    set_tests_properties(${_name} PROPERTIES
+      PASS_REGULAR_EXPRESSION "late_move PASS" TIMEOUT 120)
   endforeach()
 endif()
 
@@ -237,6 +252,9 @@ if(NOT WIN32)
   region_counter_samehost_test(contribute_samehost contribute "${_shsig}")
   region_counter_samehost_test(landed_samehost landed "${_arena};${_shsig}"
     mem=alloc)
+  # A counter migrated to the host peer: the other process's signals reach
+  # the migrated counter through the host peer's counter area.
+  region_counter_samehost_test(move_samehost move "${_shsig}")
   # qd_remote from a host peer: its signals through the counter area count
   # nothing, its puts into the test's memory go through the network and
   # count as there (4), and with mem=alloc its puts through the arena count

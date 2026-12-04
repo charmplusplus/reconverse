@@ -3,7 +3,7 @@ add_reconverse_executable(region_counter_local region_counter_local.cpp)
 # Every case in one process: one PE (origins on the owner's PE) and four.
 set(_cases signal put rounds auto local get nocounter combos actions teardown
     batch errors qd early_local queued queued_destroying auto_handler
-    contribute landed)
+    contribute landed move)
 foreach(_case ${_cases})
   foreach(_pes 1 4)
     add_test(NAME region_counter_local_${_case}_pe${_pes}
@@ -96,6 +96,17 @@ if(RECONVERSE_REGION_CHECKS)
     set_tests_properties(region_counter_local_late_registration_pe${_pes}
       region_counter_local_late_notice_first_pe${_pes} PROPERTIES
       PASS_REGULAR_EXPRESSION "late_registration PASS" TIMEOUT 60)
+    # the same with the counter ended by CmiCounterMove
+    add_test(NAME region_counter_local_late_move_pe${_pes}
+             COMMAND region_counter_local late_move +pe ${_pes}
+                     +region_test_registration_delay 200)
+    add_test(NAME region_counter_local_late_move_notice_first_pe${_pes}
+             COMMAND region_counter_local late_move +pe ${_pes}
+                     +region_test_registration_delay 200
+                     +region_test_notice_first)
+    set_tests_properties(region_counter_local_late_move_pe${_pes}
+      region_counter_local_late_move_notice_first_pe${_pes} PROPERTIES
+      PASS_REGULAR_EXPRESSION "late_move PASS" TIMEOUT 60)
   endforeach()
 endif()
 
@@ -151,6 +162,24 @@ foreach(_pes 1 4)
     "CmiCounterContribute: counter [0-9]+ of PE 0 is being destroyed")
   region_counter_abort_test(contribute_zero ${_pes}
     "CmiCounterContribute: a contribution of weight 0 to counter [0-9]+ of PE 0; the weight is at least 1")
+  region_counter_abort_test(move_pending ${_pes}
+    "CmiCounterMove: counter [0-9]+ \\(generation [0-9]+\\) of PE 0, round 1: the round fired and its action has not started")
+  region_counter_abort_test(move_paired ${_pes}
+    "CmiCounterMove: counter [0-9]+ of PE 0 was paired in CmiTargetMake with region slot [0-9]+, which is not being destroyed")
+  region_counter_abort_test(move_destroying ${_pes}
+    "CmiCounterMove: counter [0-9]+ of PE 0 is being destroyed")
+  region_counter_abort_test(move_null ${_pes}
+    "CmiCounterMove: out is NULL")
+  region_counter_abort_test(create_from_flags ${_pes}
+    "CmiCounterCreateFrom: flags 0x2, but the migrated counter had 0x0; a counter keeps its flags")
+  region_counter_abort_test(create_from_action ${_pes}
+    "CmiCounterCreateFrom: the migrated counter had an action, and this one would have none")
+  region_counter_abort_test(create_from_state ${_pes}
+    "CmiCounterCreateFrom: not a state CmiCounterMove writes \\(word 2, N 0, rounds armed 1, started 0")
+  region_counter_abort_test(create_from_auto ${_pes}
+    "CmiCounterCreateFrom: not a state CmiCounterMove writes \\(word 0, N 2, rounds armed 1, started 1, flags 0x40000001\\)")
+  region_counter_abort_test(create_from_null ${_pes}
+    "CmiCounterCreateFrom: the state is NULL")
   region_counter_abort_test(late_attach ${_pes}
     "destroyed this target's region and detached this process")
   if(RECONVERSE_REGION_CHECKS)
@@ -162,13 +191,18 @@ foreach(_pes 1 4)
     # target
     region_counter_abort_test(contribute_early ${_pes}
       "CmiCounterContribute: counter [0-9]+ \\(generation [0-9]+\\) of PE 0, round 1: a contribution arrived after the round fired and before the owner re-armed it")
+    # and keeps the check across a migration (CmiCounterCreateFrom)
+    region_counter_abort_test(move_contribute_early ${_pes}
+      "CmiCounterContribute: counter [0-9]+ \\(generation [0-9]+\\) of PE 0, round 1: a contribution arrived after the round fired and before the owner re-armed it")
   else()
     # where the checks are off, the early contribution counts toward the
     # next round
-    add_test(NAME region_counter_local_contribute_early_pe${_pes}
-             COMMAND region_counter_local contribute_early +pe ${_pes})
-    set_tests_properties(region_counter_local_contribute_early_pe${_pes}
-      PROPERTIES PASS_REGULAR_EXPRESSION "contribute_early PASS" TIMEOUT 60)
+    foreach(_case contribute_early move_contribute_early)
+      add_test(NAME region_counter_local_${_case}_pe${_pes}
+               COMMAND region_counter_local ${_case} +pe ${_pes})
+      set_tests_properties(region_counter_local_${_case}_pe${_pes}
+        PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 60)
+    endforeach()
   endif()
 endforeach()
 foreach(_pes 2 4)
@@ -180,6 +214,10 @@ foreach(_pes 2 4)
     "CmiCounterLanded: the counter belongs to PE 0; call this on that PE")
   region_counter_abort_test(landed_uncounted_wrong_pe ${_pes}
     "CmiRegionLandedUncounted: the region belongs to PE 0; call this on that PE")
+  region_counter_abort_test(action_pending_wrong_pe ${_pes}
+    "CmiCounterActionPending: the counter belongs to PE 0; call this on that PE")
+  region_counter_abort_test(move_wrong_pe ${_pes}
+    "CmiCounterMove: the counter belongs to PE 0; call this on that PE")
   # either refusal: see the test's comment
   region_counter_abort_test(detach_all_put ${_pes}
     "CmiPut: (the owner, PE 0, destroyed this target's region and detached this process|region slot 0 .generation 0. of PE 0 was destroyed)")

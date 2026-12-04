@@ -323,6 +323,66 @@ counts with release (acq_rel for the word), so the data of every
 contribution counted is in place. Both run on the owner PE, since the
 record's fields are the owner PE's.
 
+## Migrating a counter
+
+Charm++ will migrate an object that owns counters (design 10.3) by migrating
+each counter's state: `CmiCounterMove(c, &state)` on the old PE, and
+`CmiCounterCreateFrom(&state, action, flags)` on the new one. The state
+holds the counter word, the armed round's N, `roundsArmed` and
+`roundsStarted`, and the counter's flags with two bits of the runtime's
+(`kStateHasAction`, `kStateInTarget`). `CmiCounterCreate` cannot express a
+round in progress: it needs N >= 1 and starts the round with the word at N.
+
+`CmiCounterMove` aborts, in every build, on another PE, on a counter being
+destroyed, on a counter paired with a region whose destroy has not been
+called, and on a counter whose action is pending.
+`CmiCounterActionPending` is `word <= 0 && roundsStarted < roundsArmed` for a
+counter with an action, the condition under which a destroy withholds the
+index; a pending round's message names the counter by index and
+generation, so a migration then would lose the round's action. With no action
+pending, the counter's message is not queued and no host peer's push of it
+can be on the fired list, so `CmiCounterMove` frees the index at once. It writes
+the state, unlinks the counter from its paired regions, whose destroys stop
+waiting for its count and are tried again, and ends it as a destroy
+completes, except that it does not report the unconsumed contributions to
+the QD hook.
+
+`CmiCounterCreateFrom` aborts, in every build, on a state `CmiCounterMove`
+does not write: N below 1; more than one round open; for a counter with an
+action, the word above 0 while no round is open, or 0 or less while one is
+(a pending action, which `CmiCounterMove` refuses); for a counter with no action, no
+round open, since its re-arm marks the previous round started; for a counter
+with `CMI_COUNTER_AUTO_REARM`, no round open, since `fireHandler` arms its
+next round before the action runs. It also
+aborts unless the flags are the migrated counter's and it has an action exactly
+when the migrated counter had one. It then makes the counter as
+`CmiCounterCreate` does, with a new index and generation on the calling PE,
+the word, N and round counts from the state, `sumArmed` N while a round is
+open and 0 otherwise, and `sumStarted` 0. `sumArmed - word` is then the
+number of contributions the counter carries that no started round has
+consumed. QD counted them created on the old PE, and the next action's N,
+or a destroy's report of unconsumed contributions, processes them on the
+new one. `landedBase` keeps that number, and `landedOf()` (so
+`CmiCounterLanded` and the destroy) leaves it out: they count only
+contributions made to the new counter, which are what its notices report
+and its own `CmiCounterContribute` calls add to `expected`.
+
+Contributions in flight when the counter migrates are the caller's to rule
+out: Charm++ will wait until the transfers its origin objects report have
+landed (the landed counts above) before it migrates the counter. A contribution that
+arrives later finds the line's generation changed and aborts, except a put
+with signal from another process, which names the counter by index only and
+decrements whichever counter has the index then: `CmiCounterMove` frees the
+index at once, and the next counter made on the PE takes it if no other
+index was free. A local completion holds the record's pointer
+(`PutCtx::local`, `GetCtx::local`), so a counter passed as `local` must not
+migrate while one of those transfers is in flight, as it must not be
+destroyed then. Processes still attached to
+the migrated counter are not waited for, and their later notices and
+registrations are dropped as after a destroy (see "Late registrations and
+notices"); the late_move cases of region_counter_local and
+region_counter_mixed test that.
+
 ## Regions and targets
 
 A region record holds the base, size and kind, its pieces (offset and size,
@@ -753,8 +813,9 @@ Nothing of either reaches the object that took the slot or index: its
 balances and expected counts start empty, and the counts any notice
 carries reach a counter only if its index and generation match. In Charm++
 such messages can come from a process that an origin object has left,
-after the owner's destroy, or after a migration ended the region or counter
-(design 10.1); the same lookup drops them. The late_registration cases of
+after the owner's destroy, or after a migration ended the region (its
+destroy) or the counter (`CmiCounterMove`, below) (design 10.1); the same
+lookup drops them. The late_registration cases of
 region_counter_local and region_counter_mixed test both kinds under
 `+region_test_registration_delay`: a new region and counter take the old
 slot and index, and their destroys must complete at once.
@@ -819,8 +880,12 @@ through shared memory, the counter's generation on an in-process
 contribution, on a host peer's through the area, and at the owner of a
 remote signal or message, a signal that names a counter or region that does
 not exist, re-arm legality, the weight of an owner-side contribution and
-that its counter is not being destroyed, and that the owner's calls
-(`CmiCounterContribute` and the landed counts among them) run on the owner
+that its counter is not being destroyed, the conditions of `CmiCounterMove`
+(no pending action, paired regions being destroyed, the counter not being
+destroyed) and of `CmiCounterCreateFrom` (a state `CmiCounterMove` writes,
+the same flags, an action exactly when the migrated counter had one), and that the
+owner's calls (`CmiCounterContribute`, the landed counts,
+`CmiCounterActionPending` and `CmiCounterMove` among them) run on the owner
 PE.
 The readiness aborts name the counter, its generation, the owner PE and the
 round, and end with design 11's advice to use a message send.
@@ -834,7 +899,10 @@ once more for a `local` counter with an action), processed(N) when a round's
 action starts, and the unconsumed contributions at a destroy.
 `CmiCounterContribute` of weight k into a counter with an action counts
 created(k), processed with its round; into a counter with no action it is
-not counted, as a contribution within a process is not. A contribution
+not counted, as a contribution within a process is not. A counter's migration
+counts nothing: its unconsumed contributions stay created on the old PE and
+are processed on the new one, with the round that consumes them or at the
+destroy. A contribution
 to another process that no round processes, a put without a counter or one
 into a counter with no action, counts created when issued and processed
 where it lands (the polling PE, or the owner PE for a message); a get to

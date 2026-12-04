@@ -369,12 +369,23 @@ void doneHandler(void *vmsg) {
   fn(arg);
 }
 
-void completeCounter(CmiCounterRec *c) {
+// A round of the counter has fired and its action has not started: its
+// message is queued, or about to be (design 4.2). With no action, never.
+bool actionPending(const CmiCounterRec *c) {
+  return c->action.kind != CMI_ACTION_NONE &&
+         c->line->word.load(std::memory_order_acquire) <= 0 &&
+         c->roundsStarted < c->roundsArmed;
+}
+
+// Ends the counter: by its destroy (reportQd), or by CmiCounterMove, which
+// leaves the contributions it carries created and not processed, for the
+// counter CmiCounterCreateFrom makes to process.
+void completeCounter(CmiCounterRec *c, bool reportQd = true) {
   PeState *ps = peState();
   CounterLine *L = c->line;
   int32_t word = L->word.load(std::memory_order_acquire);
   bool hasAction = c->action.kind != CMI_ACTION_NONE;
-  if (hasAction) {
+  if (hasAction && reportQd) {
     // contributions counted as created whose rounds QD has not seen consumed
     // (design 4.8): a partly filled round, or a fired one whose action had
     // not started
@@ -394,7 +405,7 @@ void completeCounter(CmiCounterRec *c) {
   // throughout, the handler, finding the counter gone, gives the index back,
   // and a new counter takes it only after the push has been taken and
   // handled; no reused index is ever on a fired list.
-  bool queued = hasAction && word <= 0 && c->roundsStarted < c->roundsArmed;
+  bool queued = actionPending(c);
   L->flags.store(0, std::memory_order_release);
   L->fireMsg.store(nullptr, std::memory_order_relaxed);
   L->word.store(0, std::memory_order_relaxed);
@@ -410,10 +421,11 @@ void completeCounter(CmiCounterRec *c) {
   delete c;
 }
 
-// The contributions that have reached the counter's word (design 10.2).
+// The contributions that have reached the counter's word (design 10.2),
+// since it was created (by CmiCounterCreateFrom: since then).
 int64_t landedOf(const CmiCounterRec *c) {
   return (int64_t)c->sumArmed -
-         c->line->word.load(std::memory_order_acquire);
+         c->line->word.load(std::memory_order_acquire) - c->landedBase;
 }
 
 void scheduleRecheck(ObjKind kind, uint32_t slot, uint32_t gen, bool &flag);
@@ -1016,30 +1028,38 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn) {
 // ---------------------------------------------------------------------------
 // Counters (design 3.2, 4.2)
 
-CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
-  checkFlags(flags, CMI_COUNTER_AUTO_REARM | CMI_COUNTER_CHECK_ROUNDS,
-             "CmiCounterCreate");
-  if (n < 1)
-    CmiAbort("CmiCounterCreate: N is %d; a round needs at least one "
-             "contribution\n", (int)n);
+namespace {
+
+void checkCounterArgs(CmiCounterAction action, int flags, const char *call) {
+  checkFlags(flags, CMI_COUNTER_AUTO_REARM | CMI_COUNTER_CHECK_ROUNDS, call);
   switch (action.kind) {
   case CMI_ACTION_NONE:
     if (flags & CMI_COUNTER_AUTO_REARM)
-      CmiAbort("CmiCounterCreate: CMI_COUNTER_AUTO_REARM needs an action, "
-               "which re-arms the counter as it starts\n");
+      CmiAbort("%s: CMI_COUNTER_AUTO_REARM needs an action, which re-arms "
+               "the counter as it starts\n", call);
     break;
   case CMI_ACTION_FN:
     if (action.fn == nullptr)
-      CmiAbort("CmiCounterCreate: a function action with no function\n");
+      CmiAbort("%s: a function action with no function\n", call);
     break;
   case CMI_ACTION_HANDLER:
     if (action.handler < 0)
-      CmiAbort("CmiCounterCreate: a handler action with handler %d\n",
+      CmiAbort("%s: a handler action with handler %d\n", call,
                action.handler);
     break;
   default:
-    CmiAbort("CmiCounterCreate: unknown action kind %d\n", (int)action.kind);
+    CmiAbort("%s: unknown action kind %d\n", call, (int)action.kind);
   }
+}
+
+// A counter on this PE whose armed round has N curN and word contributions
+// still expected, after roundsArmed rounds armed and roundsStarted started;
+// sumArmed is what the word counts down from (design 10.2), so that the
+// contributions it has already received, sumArmed - word, are landedBase.
+CmiCounterRec *newCounter(CmiCounterAction action, int flags, int32_t word,
+                          int32_t curN, uint32_t roundsArmed,
+                          uint32_t roundsStarted, uint64_t sumArmed,
+                          const char *call) {
   PeState *ps = peState();
   // host peers decrement this process's counters through the area (5.1)
   ensureCounterArea();
@@ -1049,8 +1069,9 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
     ps->freeCounters.pop_front();
   } else {
     if (ps->nextCounter >= g_counterLimit)
-      CmiAbort("CmiCounterCreate: PE %d already has %u counters, the limit "
-               "(+counter_table, at most 65536)\n", CmiMyPe(), g_counterLimit);
+      CmiAbort("%s: PE %d already has %u counters, the limit "
+               "(+counter_table, at most 65536)\n", call, CmiMyPe(),
+               g_counterLimit);
     index = ps->nextCounter++;
   }
   CounterLine *L = allocLine(ps, index);
@@ -1063,11 +1084,12 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
   c->action = action;
   c->flags = flags;
   c->inTarget = false;
-  c->curN = n;
-  c->roundsStarted = 0;
-  c->roundsArmed = 1;
-  c->sumArmed = (uint64_t)n;
+  c->curN = curN;
+  c->roundsStarted = roundsStarted;
+  c->roundsArmed = roundsArmed;
+  c->sumArmed = sumArmed;
   c->sumStarted = 0;
+  c->landedBase = (int64_t)sumArmed - word;
   c->expected = 0;
   c->state = ObjState::Live;
   c->destroyFlags = 0;
@@ -1089,8 +1111,8 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
     }
     fire->generation = c->generation;
   }
-  L->word.store(n, std::memory_order_relaxed);
-  L->armedRounds.store(1, std::memory_order_relaxed);
+  L->word.store(word, std::memory_order_relaxed);
+  L->armedRounds.store(roundsArmed, std::memory_order_relaxed);
   L->fireMsg.store(fire, std::memory_order_relaxed);
   uint32_t lineFlags = kLineLive;
   if (flags & CMI_COUNTER_CHECK_ROUNDS) lineFlags |= kLineCheckRounds;
@@ -1098,6 +1120,110 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
   L->flags.store(lineFlags, std::memory_order_release);
   if (ps->counters.size() <= index) ps->counters.resize(index + 1, nullptr);
   ps->counters[index] = c;
+  return c;
+}
+
+} // namespace
+
+CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
+  checkCounterArgs(action, flags, "CmiCounterCreate");
+  if (n < 1)
+    CmiAbort("CmiCounterCreate: N is %d; a round needs at least one "
+             "contribution\n", (int)n);
+  return newCounter(action, flags, n, n, 1, 0, (uint64_t)n,
+                    "CmiCounterCreate");
+}
+
+// Migrating a counter (Charm++'s migration of its owner, design 10.3): the
+// state carries the word, N and the round counts. The contributions it has
+// received and no started round has consumed stay created and not
+// processed for QD (CmiCounterMove does not report them, as a destroy
+// would), and
+// the round that consumes them after CreateFrom processes them with its N.
+int CmiCounterActionPending(CmiCounter c) {
+  checkOwner(c->ownerPe, "CmiCounterActionPending", "counter");
+  return actionPending(c) ? 1 : 0;
+}
+
+void CmiCounterMove(CmiCounter c, CmiCounterState *out) {
+  checkOwner(c->ownerPe, "CmiCounterMove", "counter");
+  if (out == nullptr)
+    CmiAbort("CmiCounterMove: out is NULL, so the counter's state would be "
+             "lost\n");
+  if (c->state != ObjState::Live)
+    CmiAbort("CmiCounterMove: counter %u of PE %d is being destroyed\n",
+             c->index, c->ownerPe);
+  for (CmiRegionRec *r : c->pairedRegions)
+    if (r->state == ObjState::Live)
+      CmiAbort("CmiCounterMove: counter %u of PE %d was paired in "
+               "CmiTargetMake with region slot %u, which is not being "
+               "destroyed; a put into it would decrement the counter. Call "
+               "CmiRegionDestroy on the region first\n", c->index,
+               c->ownerPe, r->slot);
+  // the round's message is queued, or about to be: it names this counter
+  if (actionPending(c))
+    CmiAbort("CmiCounterMove: counter %u (generation %u) of PE %d, round %u: "
+             "the round fired and its action has not started; call "
+             "CmiCounterMove once it has (CmiCounterActionPending)\n", c->index,
+             c->generation, c->ownerPe, c->roundsArmed);
+  out->word = c->line->word.load(std::memory_order_acquire);
+  out->curN = c->curN;
+  out->roundsArmed = c->roundsArmed;
+  out->roundsStarted = c->roundsStarted;
+  out->flags = c->flags |
+               (c->action.kind != CMI_ACTION_NONE ? kStateHasAction : 0) |
+               (c->inTarget ? kStateInTarget : 0);
+  // the paired regions' destroys stop waiting for this counter's count
+  std::vector<CmiRegionRec *> paired;
+  paired.swap(c->pairedRegions);
+  for (CmiRegionRec *r : paired) {
+    auto &v = r->pairedCounters;
+    v.erase(std::remove(v.begin(), v.end(), c), v.end());
+  }
+  completeCounter(c, false);
+  for (CmiRegionRec *r : paired) tryCompleteRegion(r);
+}
+
+CmiCounter CmiCounterCreateFrom(const CmiCounterState *s,
+                                CmiCounterAction action, int flags) {
+  if (s == nullptr) CmiAbort("CmiCounterCreateFrom: the state is NULL\n");
+  checkCounterArgs(action, flags, "CmiCounterCreateFrom");
+  const int counterFlags = CMI_COUNTER_AUTO_REARM | CMI_COUNTER_CHECK_ROUNDS;
+  bool hasAction = action.kind != CMI_ACTION_NONE;
+  bool hadAction = (s->flags & kStateHasAction) != 0;
+  // a state CmiCounterMove writes: N at least 1; the armed round either in
+  // progress (a counter with no action is always so: its re-arm starts the
+  // round before; so is one with CMI_COUNTER_AUTO_REARM, re-armed before
+  // its action runs) with contributions still expected where there is an
+  // action, or, with an action, complete and its action started
+  uint32_t open = s->roundsArmed - s->roundsStarted;
+  bool valid = (s->flags & ~(counterFlags | kStateHasAction | kStateInTarget)) == 0 &&
+               s->curN >= 1 && s->roundsArmed >= 1 && open <= 1 &&
+               s->word <= s->curN &&
+               (hadAction ? (open == 1) == (s->word > 0) : open == 1) &&
+               (!(s->flags & CMI_COUNTER_AUTO_REARM) || open == 1);
+  if (!valid)
+    CmiAbort("CmiCounterCreateFrom: not a state CmiCounterMove writes (word "
+             "%d, N %d, rounds armed %u, started %u, flags 0x%x)\n",
+             (int)s->word, (int)s->curN, s->roundsArmed, s->roundsStarted,
+             (unsigned)s->flags);
+  if ((s->flags & counterFlags) != flags)
+    CmiAbort("CmiCounterCreateFrom: flags 0x%x, but the migrated counter "
+             "had 0x%x; a counter keeps its flags\n", (unsigned)flags,
+             (unsigned)(s->flags & counterFlags));
+  // QD processes the contributions the counter carries with a round's
+  // action, which a counter with no action does not have, and the reverse
+  if (hasAction != hadAction)
+    CmiAbort("CmiCounterCreateFrom: the migrated counter had %s, and this "
+             "one would have %s; give it %s\n",
+             hadAction ? "an action" : "no action",
+             hasAction ? "one" : "none",
+             hadAction ? "an action" : "CmiCounterActionNone()");
+  CmiCounterRec *c = newCounter(action, flags, s->word, s->curN,
+                                s->roundsArmed, s->roundsStarted,
+                                open == 1 ? (uint64_t)s->curN : 0,
+                                "CmiCounterCreateFrom");
+  c->inTarget = (s->flags & kStateInTarget) != 0;
   return c;
 }
 

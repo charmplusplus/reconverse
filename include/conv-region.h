@@ -378,6 +378,76 @@ int64_t CmiCounterLanded(CmiCounter c);
    acquire load, as for CmiCounterLanded. */
 uint64_t CmiRegionLandedUncounted(CmiRegion r);
 
+/* Migrating a counter to another PE, for a runtime that migrates the counter's
+   owner (Charm++, design 10.3): CmiCounterMove ends the counter on its
+   owner PE and writes its state, and CmiCounterCreateFrom makes, on the
+   calling PE, a counter that continues from that state: the round in
+   progress with the contributions it has received, early contributions of
+   the next round, and the round numbers. The state is plain data, copied
+   into any message between the processes of one program. Its fields
+   belong to the runtime: word, the contributions still expected in the
+   armed round (0 or less once it is complete, less than 0 with early
+   contributions of the next); curN, the armed round's N; roundsArmed and
+   roundsStarted, the rounds armed and those whose action has started;
+   flags, the counter's CmiCounterCreate flags and bits of the runtime's. */
+typedef struct {
+  int32_t word, curN;
+  uint32_t roundsArmed, roundsStarted;
+  int flags;
+} CmiCounterState;
+/* 1 when a round of c has fired and its action has not started: the
+   counter's message is queued, or about to be. 0 otherwise, and always for
+   a counter with no action. Owner PE. */
+int CmiCounterActionPending(CmiCounter c);
+/* Ends c on its owner PE and writes its state to *out. c is invalid
+   afterwards, and its index is free for another counter, with a new
+   generation. Every build aborts on another PE, on a counter whose destroy
+   has been called, while a region it was paired with in CmiTargetMake has
+   not been destroyed (call CmiRegionDestroy first: a put into the region
+   would decrement this counter), and while CmiCounterActionPending(c) is 1
+   (call it once the round's action has started, in the action or later).
+   It waits for nothing:
+   * Every contribution to c must have landed before the call; Charm++
+     compares CmiCounterLanded with the contributions its origins report. A
+     contribution through a target that arrives later finds the counter
+     ended and aborts as one to a destroyed counter does, except a put with
+     signal from another process, which names the counter by index only and
+     decrements whichever counter has the index then: the next
+     CmiCounterCreate or CmiCounterCreateFrom on this PE may take it at once.
+   * A counter passed as `local` to a CmiPut or CmiGet must not be migrated
+     until those transfers have completed, as for CmiCounterDestroy: their
+     completion decrements it through a pointer to its freed record, with no
+     check.
+   * Processes still attached to c are not waited for. Their later
+     registrations and notices are dropped, as after a destroy.
+   Quiescence detection: the contributions that c has received and that no
+   started round has consumed stay created and not processed (a destroy
+   would report them processed); the counter CmiCounterCreateFrom makes
+   processes them with the round that consumes them. */
+void CmiCounterMove(CmiCounter c, CmiCounterState *out);
+/* A counter on the calling PE, which becomes its owner PE, in the state
+   that CmiCounterMove wrote, with a new index and generation: targets of
+   the migrated counter are stale, and the owner makes new ones. The armed
+   round continues with its N and the contributions it has received; the
+   word may be 0 or less, with early contributions of the next round, which
+   the next re-arm counts (it may fire the round at once). The round numbers
+   continue, CmiCounterFiredMsg's round among them. action is the counter's
+   action on this PE: a function or handler of this PE, but an action if the
+   migrated counter had one and none if it had none; flags must be the
+   migrated counter's. Every build aborts otherwise, and on a state that
+   CmiCounterMove does not write. The contributions that had landed before
+   the migration are not counted again: CmiCounterLanded starts at 0, and a
+   destroy waits only for the contributions the notices of this counter
+   report. Quiescence detection sees them as landed and not processed, as
+   CmiCounterMove left them: the next round's action processes them with
+   its N, or a destroy in that round reports them. With
+   CMI_COUNTER_CHECK_ROUNDS, an origin that attaches to a target of the new
+   counter starts its count at 0 while the rounds armed continue, so the
+   round check is weaker for it (it can run ahead undetected), never
+   wrong. */
+CmiCounter CmiCounterCreateFrom(const CmiCounterState *s,
+                                CmiCounterAction action, int flags);
+
 /* Targets (owner PE): piece `piece` of r (or CMI_PIECE_ALL) with counter c.
    r may be NULL (a counter alone, for CmiSignal); c may be NULL (puts are not
    counted). r and c must belong to the calling PE.

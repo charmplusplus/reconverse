@@ -115,6 +115,19 @@ static void runtimeCheck(void) {
              "landed without a counter %llu\n", (int)CmiCounterValue(c),
              (long long)CmiCounterLanded(c),
              (unsigned long long)CmiRegionLandedUncounted(r));
+  {
+    /* the counter continues from its state, with a new index */
+    CmiCounterState st;
+    CmiCounter m;
+    if (CmiCounterActionPending(c) != 0)
+      CmiAbort("c_program: a counter with no action has an action pending\n");
+    CmiCounterMove(c, &st);
+    m = CmiCounterCreateFrom(&st, CmiCounterActionNone(), 0);
+    if (CmiCounterValue(m) != 1 || CmiCounterLanded(m) != 0)
+      CmiAbort("c_program: after the migration: value %d, landed %lld\n",
+               (int)CmiCounterValue(m), (long long)CmiCounterLanded(m));
+    c = m;
+  }
   /* teardown */
   CmiRegionDestroy(r, 0, NULL, NULL);
   CmiCounterDestroy(c, 0, NULL, NULL);
