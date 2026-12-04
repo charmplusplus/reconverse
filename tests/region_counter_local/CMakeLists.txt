@@ -2,7 +2,8 @@ add_reconverse_executable(region_counter_local region_counter_local.cpp)
 
 # Every case in one process: one PE (origins on the owner's PE) and four.
 set(_cases signal put rounds auto local get nocounter combos actions teardown
-    batch errors qd early_local queued queued_destroying auto_handler)
+    batch errors qd early_local queued queued_destroying auto_handler
+    contribute landed)
 foreach(_case ${_cases})
   foreach(_pes 1 4)
     add_test(NAME region_counter_local_${_case}_pe${_pes}
@@ -76,6 +77,28 @@ if(RECONVERSE_REGION_CHECKS)
     PASS_REGULAR_EXPRESSION "done_order_new PASS: 4 PEs; in 0 of" TIMEOUT 60)
 endif()
 
+# A registration and a notice that reach the owner after their object's
+# destroy completed are dropped, and do not count for the objects that
+# took the slot and index (error-checking builds, with each registration
+# held 200 ms): without the notice first, the origin stays attached and
+# the late registrations must be answered with detach requests; with it,
+# the origin detaches after the destroys and its notices, which arrive
+# first, must be dropped and answered.
+if(RECONVERSE_REGION_CHECKS)
+  foreach(_pes 1 4)
+    add_test(NAME region_counter_local_late_registration_pe${_pes}
+             COMMAND region_counter_local late_registration +pe ${_pes}
+                     +region_test_registration_delay 200)
+    add_test(NAME region_counter_local_late_notice_first_pe${_pes}
+             COMMAND region_counter_local late_registration +pe ${_pes}
+                     +region_test_registration_delay 200
+                     +region_test_notice_first)
+    set_tests_properties(region_counter_local_late_registration_pe${_pes}
+      region_counter_local_late_notice_first_pe${_pes} PROPERTIES
+      PASS_REGULAR_EXPRESSION "late_registration PASS" TIMEOUT 60)
+  endforeach()
+endif()
+
 # A destroy that waits says what for, once, after +region_destroy_report_s.
 foreach(_pes 1 4)
   add_test(NAME region_counter_local_destroy_wait_pe${_pes}
@@ -124,6 +147,10 @@ foreach(_pes 1 4)
     "already has 3 counters, the limit" +counter_table 3)
   region_counter_abort_test(detached ${_pes}
     "destroyed this target's counter and detached this process")
+  region_counter_abort_test(contribute_destroying ${_pes}
+    "CmiCounterContribute: counter [0-9]+ of PE 0 is being destroyed")
+  region_counter_abort_test(contribute_zero ${_pes}
+    "CmiCounterContribute: a contribution of weight 0 to counter [0-9]+ of PE 0; the weight is at least 1")
   region_counter_abort_test(late_attach ${_pes}
     "destroyed this target's region and detached this process")
   if(RECONVERSE_REGION_CHECKS)
@@ -131,11 +158,28 @@ foreach(_pes 1 4)
       "a contribution arrived after the round fired and before the owner re-armed it")
     region_counter_abort_test(round_skip ${_pes}
       "arrived while the owner had armed 1 rounds")
+    # an owner-side contribution is count-checked for a counter named in a
+    # target
+    region_counter_abort_test(contribute_early ${_pes}
+      "CmiCounterContribute: counter [0-9]+ \\(generation [0-9]+\\) of PE 0, round 1: a contribution arrived after the round fired and before the owner re-armed it")
+  else()
+    # where the checks are off, the early contribution counts toward the
+    # next round
+    add_test(NAME region_counter_local_contribute_early_pe${_pes}
+             COMMAND region_counter_local contribute_early +pe ${_pes})
+    set_tests_properties(region_counter_local_contribute_early_pe${_pes}
+      PROPERTIES PASS_REGULAR_EXPRESSION "contribute_early PASS" TIMEOUT 60)
   endif()
 endforeach()
 foreach(_pes 2 4)
   region_counter_abort_test(wrong_pe ${_pes}
     "the counter belongs to PE 0; call this on that PE")
+  region_counter_abort_test(contribute_wrong_pe ${_pes}
+    "CmiCounterContribute: the counter belongs to PE 0; call this on that PE")
+  region_counter_abort_test(landed_wrong_pe ${_pes}
+    "CmiCounterLanded: the counter belongs to PE 0; call this on that PE")
+  region_counter_abort_test(landed_uncounted_wrong_pe ${_pes}
+    "CmiRegionLandedUncounted: the region belongs to PE 0; call this on that PE")
   # either refusal: see the test's comment
   region_counter_abort_test(detach_all_put ${_pes}
     "CmiPut: (the owner, PE 0, destroyed this target's region and detached this process|region slot 0 .generation 0. of PE 0 was destroyed)")

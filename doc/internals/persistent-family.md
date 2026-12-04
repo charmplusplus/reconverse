@@ -161,9 +161,10 @@ A contribution of weight k (1 for a put or a signal) is a decrement,
 `old = word.fetch_sub(k, acq_rel)`, the same code whether the line is in this
 process or in a host peer's area (`decrement()`); if `old > 0` and
 `old <= k`, it took the word from above zero to zero or below, completed the
-round, and fires. (Every contribution has k = 1 today; a batch of weight
-k > 1 may complete the round and start the next.) Within the owner's process
-(`contribute()`):
+round, and fires. (A contribution through a target has k = 1;
+`CmiCounterContribute` makes one of any weight k >= 1 on the owner PE, which
+may complete the round and count toward the next.) Within the owner's
+process (`contribute()`):
 
 1. read `fireMsg`;
 2. the decrement;
@@ -275,6 +276,52 @@ The record also keeps `sumArmed` and `sumStarted`, the N summed over the
 rounds armed and over those whose action started. `sumArmed - word` is the
 number of contributions that have reached the word, at any time, without a
 second atomic; the destroy accounting below uses it.
+
+## Owner-side contributions and the landed counts
+
+A runtime that carries some contributions itself needs two things the
+target paths do not give: a way to count a contribution that did not come
+through a target, and a way to learn that contributions it knows of have
+landed when no round fires to say so. Charm++ will need both for migration
+(design 10.3). While an owner migrates, its origins send their puts as
+messages, which the owner copies into the region and counts. A destroy or a
+migration waits until the transfers its origin objects report have landed,
+and those can include transfers from a process whose registration has not
+reached the owner yet.
+
+`CmiCounterContribute(c, k)`, on the owner PE, is `contribute()` with weight
+k: it decrements the word by k and pushes the counter's message if that
+completed the round. Every build refuses it on another PE, on a counter
+whose destroy has been called, and for k < 1. QD counts it as a contribution
+within the owner's process: created(k) into a counter with an action,
+processed with its round, and nothing into a counter with no action. It also
+adds k to `expected`, the count a destroy waits for (see Destroy), as it
+adds k to `sumArmed - word`; otherwise it would make up for a contribution
+that a notice reported and that is still in flight, and the destroy would
+complete before that contribution landed.
+
+The count check of an error-checking build applies only to a counter that
+has been named in a `CmiTargetMake`; `CmiTargetMake` sets
+`CmiCounterRec::inTarget`. Such a counter is a target's counter, and a
+contribution after its round fired and before the re-arm is a readiness
+error, as it is through a target. A counter never named in a target is
+taken for a local counter (CmiPut's `local`), whose completions are not
+checked. Charm++ will count a staged put's source completion on the origin's
+local counter with this call, and that completion may come before the local
+counter's re-arm, as a network completion may. A counter used both ways is
+checked.
+
+`CmiCounterLanded(c)` returns `sumArmed - word` (`landedOf()`, which the
+destroy uses): the contributions that have reached the word by any path.
+`CmiRegionLandedUncounted(r)` returns the region slot's landed count. That
+count covers the puts without a counter that landed from other processes:
+through the network (`regionSignalHandler`, `putDataHandler`) and from host
+peers through the area (`putSameHost`). A put without a counter within the
+process is not counted, since it has landed when `CmiPut` returns. Both
+calls read with acquire, and each update they read follows the data it
+counts with release (acq_rel for the word), so the data of every
+contribution counted is in place. Both run on the owner PE, since the
+record's fields are the owner PE's.
 
 ## Regions and targets
 
@@ -590,7 +637,8 @@ balance at -1 until its registration does. A destroy (`CmiRegionDestroy`,
 
 - every balance is 0;
 - every contribution the notices report has landed: for a counter, its
-  `sumArmed - word` has reached the contributions its notices report; for a
+  `sumArmed - word` has reached `expected`, the contributions its notices
+  report plus those the owner made with `CmiCounterContribute`; for a
   region, its landed count has reached the puts without a counter its
   notices report, and each counter paired with it has reached its count;
 - for a counter, every region it was paired with has completed its destroy,
@@ -651,11 +699,13 @@ own queue after the message that follows the registration (teardown), and
 skips the check under `+randomized_msgq`.
 
 The landed counts are exact for a counter paired with the one region being
-destroyed: every contribution to it came through that region. A counter
+destroyed: every contribution to it came through that region or from the
+owner's `CmiCounterContribute`, which `expected` counts as well. A counter
 that also serves another region still in use, or a target with no region,
 counts their contributions too, which can make up for a put of this region
-still in flight. For that case the application follows the shared-counter
-rule (design 10.2):
+still in flight; so do the local completions of a counter that is also
+passed as CmiPut's or CmiGet's `local`, which no notice reports. For those
+cases the application follows the shared-counter rule (design 10.2):
 destroy the region only after the action of the last round that a put into
 the region counted toward has started. The firing means every contribution
 of the round, this region's among them, has landed. The action has to have
@@ -684,11 +734,42 @@ queued, or about to be (its round fired and its action has not started),
 withholds its index until the message's handler has run, so that no later
 counter there queues the message twice; "about to be" includes a host peer's
 push still to be made or taken from the fired list (see "Firing from a host
-peer"). A registration that arrives for a
-generation already destroyed gets a detach request; a notice for one is
-dropped, and answered with a detach reply if it carries a reply token. An
-origin the owner had not heard of when the destroy completed is safe to
-ignore only under the rule above.
+peer"). An origin the owner had not heard of when the destroy completed is
+safe to ignore only under the rule above.
+
+**Late registrations and notices.** A registration or notice names its
+object by owner PE, slot (or index) and generation, and `applyAttach` looks
+the object up by all three. One that arrives after the object's destroy
+completed finds the slot empty, or holding a later object with a later
+generation, and is not applied:
+
+- a registration is answered with a detach request, which ends the
+  registration in the origin process, or finds it gone if the process has
+  detached meanwhile;
+- a notice is dropped, and answered with a detach reply if it carries a
+  reply token.
+
+Nothing of either reaches the object that took the slot or index: its
+balances and expected counts start empty, and the counts any notice
+carries reach a counter only if its index and generation match. In Charm++
+such messages can come from a process that an origin object has left,
+after the owner's destroy, or after a migration ended the region or counter
+(design 10.1); the same lookup drops them. The late_registration cases of
+region_counter_local and region_counter_mixed test both kinds under
+`+region_test_registration_delay`: a new region and counter take the old
+slot and index, and their destroys must complete at once.
+
+A region's destroy can complete after the program has freed the memory it
+gave `CmiRegionCreate`. In Charm++ that happens when a migrated element's
+buffer is freed once the element has been packed, while the old region's
+destroy still waits for a notice. Completion touches none of that memory: it
+hands the network the registration handle to deregister
+(`comm_backend::deregisterMemory`, which does not read or write the memory;
+with verbs the registration keeps the pages pinned until then), and it frees
+only memory from `CmiRegionAlloc`. No transfer lands in the memory by then if
+every transfer the program's origins reported has landed (the landed counts
+above), and a host peer releases its xpmem attachment of the pages before it
+sends its notice.
 
 A counter destroyed in a partly filled round, or whose last round fired and
 has not run, reports its unconsumed contributions to the QD hook as
@@ -713,6 +794,8 @@ configure; `ON` or `OFF` overrides it. It adds:
   `old < k` arrived after its round fired and before the re-arm. At the
   owner it runs where the contribution lands, so a remote origin's early put
   aborts the owner's process;
+- the same count check on `CmiCounterContribute`, for a counter that has
+  been named in a `CmiTargetMake` (see "Owner-side contributions");
 - the round check, for counters created with `CMI_COUNTER_CHECK_ROUNDS`, within
   a process: the k-th contribution through one attachment aborts unless the
   owner has armed at least k rounds (`armedRounds`), which catches a later
@@ -735,7 +818,10 @@ region's generation on an in-process put or get and on a host peer's
 through shared memory, the counter's generation on an in-process
 contribution, on a host peer's through the area, and at the owner of a
 remote signal or message, a signal that names a counter or region that does
-not exist, re-arm legality, and that the owner's calls run on the owner PE.
+not exist, re-arm legality, the weight of an owner-side contribution and
+that its counter is not being destroyed, and that the owner's calls
+(`CmiCounterContribute` and the landed counts among them) run on the owner
+PE.
 The readiness aborts name the counter, its generation, the owner PE and the
 round, and end with design 11's advice to use a message send.
 
@@ -745,7 +831,10 @@ Reconverse has no QD of its own; Charm++ installs a function with
 `CmiRegionSetQdHook`. It is called on the PE thread where the event happens:
 created(1) when a put or signal into a counter with an action is issued (and
 once more for a `local` counter with an action), processed(N) when a round's
-action starts, and the unconsumed contributions at a destroy. A contribution
+action starts, and the unconsumed contributions at a destroy.
+`CmiCounterContribute` of weight k into a counter with an action counts
+created(k), processed with its round; into a counter with no action it is
+not counted, as a contribution within a process is not. A contribution
 to another process that no round processes, a put without a counter or one
 into a counter with no action, counts created when issued and processed
 where it lands (the polling PE, or the owner PE for a message); a get to

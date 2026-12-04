@@ -419,8 +419,9 @@ int64_t landedOf(const CmiCounterRec *c) {
 void scheduleRecheck(ObjKind kind, uint32_t slot, uint32_t gen, bool &flag);
 
 // A destroy completes once every attached process has sent its notice and
-// every contribution the notices report has landed; a counter's also waits
-// for the regions it was paired with.
+// every contribution the notices report has landed (expected also counts the
+// owner's own, from CmiCounterContribute); a counter's also waits for the
+// regions it was paired with.
 void tryCompleteCounter(CmiCounterRec *c) {
   if (c->state != ObjState::Destroying || !c->balance.empty() ||
       !c->pairedRegions.empty())
@@ -554,8 +555,8 @@ void reportFn(void *arg, double) {
           if (landedOf(c) < (int64_t)c->expected) {
             snprintf(what, sizeof(what),
                      "counter %u has %lld of the %llu contributions its "
-                     "notices report", c->index, (long long)landedOf(c),
-                     (unsigned long long)c->expected);
+                     "notices report and CmiCounterContribute made", c->index,
+                     (long long)landedOf(c), (unsigned long long)c->expected);
             break;
           }
       }
@@ -578,9 +579,9 @@ void reportFn(void *arg, double) {
                  c->pairedRegions.size(), c->pairedRegions[0]->slot);
       else if (landedOf(c) < (int64_t)c->expected)
         snprintf(what, sizeof(what),
-                 "%lld of the %llu contributions its notices report have "
-                 "landed", (long long)landedOf(c),
-                 (unsigned long long)c->expected);
+                 "%lld of the %llu contributions its notices report and "
+                 "CmiCounterContribute made have landed",
+                 (long long)landedOf(c), (unsigned long long)c->expected);
       CmiError("Reconverse> regions: CmiCounterDestroy of counter %u "
                "(generation %u) of PE %d has waited %g s: %s\n", c->index,
                c->generation, c->ownerPe, g_destroyReportS,
@@ -1061,6 +1062,7 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags) {
   c->generation = L->generation.load(std::memory_order_relaxed);
   c->action = action;
   c->flags = flags;
+  c->inTarget = false;
   c->curN = n;
   c->roundsStarted = 0;
   c->roundsArmed = 1;
@@ -1131,6 +1133,35 @@ void CmiCounterRearm(CmiCounter c, int32_t n) {
 
 int32_t CmiCounterValue(CmiCounter c) {
   return c->line->word.load(std::memory_order_acquire);
+}
+
+// A contribution the owner PE makes itself (Charm++: a put it staged in a
+// message, applied at the owner; the source completion of such a put on the
+// origin's local counter). It is counted as a contribution within the
+// owner's process (design 4.8, 5.3): created(k) for a counter with an
+// action, processed with its round; with no action it has landed when the
+// call returns, and is not counted. It raises the count a destroy waits for
+// as it raises landedOf(), so that it cannot make up for a contribution a
+// notice reported that is still in flight.
+void CmiCounterContribute(CmiCounter c, int32_t k) {
+  checkOwner(c->ownerPe, "CmiCounterContribute", "counter");
+  if (c->state != ObjState::Live)
+    CmiAbort("CmiCounterContribute: counter %u of PE %d is being destroyed\n",
+             c->index, c->ownerPe);
+  if (k < 1)
+    CmiAbort("CmiCounterContribute: a contribution of weight %d to counter %u "
+             "of PE %d; the weight is at least 1\n", (int)k, c->index,
+             c->ownerPe);
+  if (c->action.kind != CMI_ACTION_NONE) qdCount(k, 0);
+  c->expected += (uint64_t)k;
+  // the count check of a target's counter; a counter never named in a
+  // target is a local counter, not checked (as CmiPut's local)
+  contribute(c->line, k, "CmiCounterContribute", c->inTarget);
+}
+
+int64_t CmiCounterLanded(CmiCounter c) {
+  checkOwner(c->ownerPe, "CmiCounterLanded", "counter");
+  return landedOf(c);
 }
 
 void CmiCounterDestroy(CmiCounter c, int flags, CmiDoneFn done, void *arg) {
@@ -1249,6 +1280,16 @@ int CmiRegionAddPiece(CmiRegion r, size_t offset, size_t bytes,
   return (int)r->pieces.size() - 1;
 }
 
+// The slot's count of the puts without a counter that landed from other
+// processes (design 10.2): the network's (regionSignalHandler,
+// putDataHandler) and a host peer's through the area (putSameHost), each
+// incremented with release after the data is in place.
+uint64_t CmiRegionLandedUncounted(CmiRegion r) {
+  checkOwner(r->ownerPe, "CmiRegionLandedUncounted", "region");
+  return regionSlotOf(peState()->rank, r->slot)
+      ->landed.load(std::memory_order_acquire);
+}
+
 size_t CmiRegionPieceLength(CmiRegion r, int piece) {
   (void)r;
   (void)piece;
@@ -1315,6 +1356,7 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
     t.sigValue = (uint16_t)r->slot;
   }
   if (c != nullptr) {
+    c->inTarget = true;
     t.flags |= kTargetHasCounter;
     if (c->action.kind != CMI_ACTION_NONE) t.flags |= kTargetQdCounted;
     t.counterIndex = c->index;

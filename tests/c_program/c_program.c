@@ -103,6 +103,23 @@ static void regionCheck(void) {
   CmiCounterDestroy(c, 0, NULL, NULL);
 }
 
+/* The calls for a runtime that carries contributions itself link from C. */
+static void runtimeCheck(void) {
+  static unsigned char mem[64];
+  CmiCounter c = CmiCounterCreate(3, CmiCounterActionNone(), 0);
+  CmiRegion r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
+  CmiCounterContribute(c, 2);
+  if (CmiCounterValue(c) != 1 || CmiCounterLanded(c) != 2 ||
+      CmiRegionLandedUncounted(r) != 0)
+    CmiAbort("c_program: after a contribution of 2: value %d, landed %lld, "
+             "landed without a counter %llu\n", (int)CmiCounterValue(c),
+             (long long)CmiCounterLanded(c),
+             (unsigned long long)CmiRegionLandedUncounted(r));
+  /* teardown */
+  CmiRegionDestroy(r, 0, NULL, NULL);
+  CmiCounterDestroy(c, 0, NULL, NULL);
+}
+
 static void start(int argc, char **argv) {
   (void)argc;
   (void)argv;
@@ -112,6 +129,7 @@ static void start(int argc, char **argv) {
   CmiNodeBarrier();
   if (CmiMyPe() == 0) {
     regionCheck();
+    runtimeCheck();
     sendRing(CmiNumPes() > 1 ? 1 : 0, 1);
   }
 }

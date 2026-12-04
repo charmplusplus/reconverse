@@ -301,7 +301,10 @@ size_t CmiRegionPieceLength(CmiRegion r, int piece);
    If the region's counter also serves another region still in use, or a
    target with no region, call this only after the action of the last round
    that a put into this region counted toward has started (the
-   shared-counter rule, design 10.2). */
+   shared-counter rule, design 10.2). A counter that is also passed as
+   CmiPut's or CmiGet's `local` makes the destroy's wait inexact too: its
+   local completions are not reported by notices, so they can make up for a
+   put still in flight. */
 void CmiRegionDestroy(CmiRegion r, int flags, CmiDoneFn done, void *arg);
 
 /* Counters (owner PE). n is the first round's count of contributions. */
@@ -336,6 +339,44 @@ int32_t CmiCounterValue(CmiCounter c);
    CmiGet must not be destroyed until those transfers have completed: their
    completion decrements it. */
 void CmiCounterDestroy(CmiCounter c, int flags, CmiDoneFn done, void *arg);
+
+/* For a runtime that carries some contributions itself (Charm++ will send
+   a put as a message while the region's owner migrates):
+
+   CmiCounterContribute makes, on the owner PE of c, a contribution of
+   weight k (k >= 1), as k contributions through targets would: it
+   decrements the counter by k, and the one that completes the round queues
+   the action, which runs later from the scheduler, never inside this call.
+   Charm++ will use it at the owner, once it has copied a staged put's data
+   into the region, and at an origin for the source completion of such a
+   put on the origin's own local counter. Quiescence detection counts it as
+   created(k) when it is made into a counter with an action, and processed
+   with its round; into a counter with no action it is not counted, as a
+   contribution within a process is not. The destroys of c and of the
+   regions paired with it count it among the contributions they wait for,
+   as they count those the notices report. It aborts in every build on
+   another PE, on a counter whose destroy has been called, and for k < 1.
+   An error-checking build count-checks it as it does a put through a
+   target, if c has been named in a CmiTargetMake: it aborts if it arrives
+   after the round fired and before the re-arm, or carries more than the
+   round still expects. A counter never named in a target is taken for a
+   local counter (CmiPut's `local`): its early contributions count toward
+   its next round, unchecked. */
+void CmiCounterContribute(CmiCounter c, int32_t k);
+/* The contributions that have reached c's word since it was created, by
+   any path: targets in this process, host peers, the network and
+   CmiCounterContribute. Owner PE; an acquire load, so the data of every
+   contribution it counts is in place. A runtime that knows how many
+   contributions its origins made compares them with this count to learn
+   that they have all landed, when no round's firing says so (Charm++ will,
+   before a destroy or a migration). */
+int64_t CmiCounterLanded(CmiCounter c);
+/* The puts without a counter from other processes that have landed in r
+   since it was created: through the network, or from a host peer through
+   shared memory. A put without a counter made within r's process is not
+   counted, since its data is in place when CmiPut returns. Owner PE; an
+   acquire load, as for CmiCounterLanded. */
+uint64_t CmiRegionLandedUncounted(CmiRegion r);
 
 /* Targets (owner PE): piece `piece` of r (or CMI_PIECE_ALL) with counter c.
    r may be NULL (a counter alone, for CmiSignal); c may be NULL (puts are not
@@ -451,7 +492,8 @@ size_t CmiRegionPutMessageMaxBytes(void);
    called with what this process created and processed. Created: a put or
    signal when issued, into a counter with an action, or to another process
    through the network (plus one for a local counter with an action); a get
-   from another process through the network when issued. Processed: a
+   from another process through the network when issued; k for a
+   CmiCounterContribute of weight k into a counter with an action. Processed: a
    round's N when its action starts, or when the counter's message drops it
    after CmiCounterDestroy; a contribution through the network with no round
    (a put without a counter, or into a counter with no action) where it

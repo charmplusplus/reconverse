@@ -88,6 +88,28 @@
     detach_done_shared  the PEs other than PE 0 share one registration;
                PE 1 detaches with a done callback, which must wait until the
                last PE has detached, and runs once
+    contribute  owner-side contributions (CmiCounterContribute): of weight
+               1 beside signals of other PEs, of weight 3 (a whole round), a
+               partly filled round; into a counter with no action (QD counts
+               nothing); early ones into a counter never named in a target
+               (a local counter, unchecked in every build), and one of
+               weight 5 into a round of 2; the QD hook's counts throughout
+    landed     CmiCounterLanded and CmiRegionLandedUncounted: each round
+               every PE puts through the counter, signals and puts without a
+               counter, and the owner contributes; the counts are exact at
+               every step, and puts without a counter within the process
+               are not counted
+    late_registration  (error-checking builds, under
+               +region_test_registration_delay d) the origin's registrations
+               reach the owner after the region's and counter's destroys
+               completed, and new objects took their slot and index: they
+               are answered with detach requests and not counted for the new
+               objects; with +region_test_notice_first, the origin's notices
+               arrive first, after the destroys, and are dropped and
+               answered
+    contribute_early  an early owner-side contribution to a counter named in
+               a target: counted toward the next round in production builds,
+               an abort in error-checking builds (below)
   These must abort (the CTest entry matches the library's message):
     rearm_early  a re-arm before the round's action started (every build)
     stale        a signal through a target whose counter was destroyed: the
@@ -109,6 +131,12 @@
     double_detach  the same attachment twice in one CmiDetachTargets
     bad_flags    a flag bit that means nothing yet (CmiCounterCreate)
     alloc_null   CmiRegionAlloc with no place to return the region
+    contribute_wrong_pe, landed_wrong_pe, landed_uncounted_wrong_pe
+                 CmiCounterContribute, CmiCounterLanded and
+                 CmiRegionLandedUncounted on a PE that does not own the object
+    contribute_destroying  a contribution to a counter whose destroy waits
+    contribute_zero  a contribution of weight 0
+    contribute_early  (error-checking builds) above
   With +randomized_msgq, teardown does not check that a destroy waits for
   origins it may not have heard of yet: that relies on the default
   scheduler serving the urgent queue first.
@@ -1983,6 +2011,377 @@ void start() {
 }
 } // namespace doneShared
 
+// ----------------------------------------------------------- contribute
+// Contributions the owner makes itself (CmiCounterContribute), with the QD
+// hook's counts. A (N = 3, named in a counter-only target): round 1 one
+// contribution of the owner's and two signals from other PEs; round 2 one
+// contribution of weight 3; round 3 a partly filled round (one of three),
+// then one of the owner's and a signal. B (no action): contributions count
+// nothing for QD. E (an action, never named in a target, so taken for a
+// local counter): early contributions, unchecked in every build, and one of
+// weight 5 into a round of 2, which carries 3 into the next rounds.
+namespace contrib {
+std::atomic<long> created{0}, processed{0};
+void hook(int c, int p) {
+  created += c;
+  processed += p;
+}
+CmiCounter A, B, E;
+CmiTarget tA;
+int aRound, eRound, acks, dones;
+long pending() { return created.load() - processed.load(); }
+void balanced(const char *when) {
+  if (pending() != 0)
+    fail("%s: created %ld, processed %ld", when, created.load(),
+         processed.load());
+}
+void value(CmiCounter c, int32_t want, const char *when) {
+  if (CmiCounterValue(c) != want)
+    fail("%s: the value is %d, expected %d", when, (int)CmiCounterValue(c),
+         (int)want);
+}
+void allDone(void *) {
+  if (++dones < 3) return;
+  balanced("after the destroys");
+  pass("owner-side contributions of weight 1 to 5, early ones, and QD");
+}
+void teardown() {
+  acks = 0;
+  for (int pe = 0; pe < npes(); pe++) sendOp(pe, OP_DETACH, 0, nullptr, 1);
+}
+void onE(void *, CmiCounter) {
+  eRound++;
+  // contributions made and not yet consumed by a started round: weight 5
+  // into a round of 2 leaves 3 for rounds 4 and 5
+  static const long kPending[] = {0, 0, 0, 3, 1, 0};
+  if (eRound <= 5 && pending() != kPending[eRound])
+    fail("E's round %d: created %ld, processed %ld; expected %ld apart",
+         eRound, created.load(), processed.load(), kPending[eRound]);
+  switch (eRound) {
+  case 1:
+    // two early contributions, before the re-arm: counted toward round 2
+    CmiCounterContribute(E, 1);
+    CmiCounterContribute(E, 1);
+    value(E, -2, "two early contributions");
+    if (pending() != 2) fail("two early contributions: pending %ld", pending());
+    CmiCounterRearm(E, 2); // round 2 is complete at once
+    value(E, 0, "the re-arm after two early contributions");
+    break;
+  case 2:
+    CmiCounterRearm(E, 2);
+    CmiCounterContribute(E, 5); // round 3, and 3 toward rounds 4 and 5
+    value(E, -3, "a contribution of weight 5 into a round of 2");
+    break;
+  case 3:
+    CmiCounterRearm(E, 2); // round 4 complete at once
+    value(E, -1, "round 4's re-arm");
+    break;
+  case 4:
+    CmiCounterRearm(E, 2);
+    value(E, 1, "round 5's re-arm");
+    CmiCounterContribute(E, 1);
+    break;
+  case 5:
+    teardown();
+    break;
+  default:
+    fail("E ran round %d", eRound);
+  }
+}
+void startBE() {
+  // B: no action; owner-side contributions count nothing for QD
+  B = CmiCounterCreate(2, CmiCounterActionNone(), 0);
+  long c0 = created.load(), p0 = processed.load();
+  CmiCounterContribute(B, 1);
+  value(B, 1, "B after one contribution");
+  CmiCounterContribute(B, 1);
+  value(B, 0, "B after two");
+  if (created.load() != c0 || processed.load() != p0)
+    fail("contributions into a counter with no action changed QD's counts");
+  CmiCounterRearm(B, 2);
+  E = CmiCounterCreate(2, CmiCounterActionFn(onE, nullptr), 0);
+  CmiCounterContribute(E, 2);
+}
+void onA(void *, CmiCounter) {
+  aRound++;
+  balanced("in A's action"); // its round's N was processed as it started
+  if (aRound == 1) {
+    CmiCounterRearm(A, 3);
+    CmiCounterContribute(A, 3); // a whole round at once
+    value(A, 0, "a contribution of weight 3");
+  } else if (aRound == 2) {
+    CmiCounterRearm(A, 3);
+    CmiCounterContribute(A, 1);
+    if (pending() != 1)
+      fail("a partly filled round, one of three: pending %ld", pending());
+    sendOp(npes() - 1, OP_SIGNAL, 0, &tA, 0);
+    CmiCounterContribute(A, 1);
+  } else if (aRound == 3) {
+    startBE();
+  } else {
+    fail("A ran round %d", aRound);
+  }
+}
+void onAck(Ctl *m) {
+  if (m->tag != OP_DETACH || ++acks < npes()) return;
+  CmiCounterDestroy(A, 0, allDone, nullptr);
+  CmiCounterDestroy(B, 0, allDone, nullptr);
+  CmiCounterDestroy(E, 0, allDone, nullptr);
+}
+void start() {
+  g_onAck = onAck;
+  CmiRegionSetQdHook(hook);
+  A = CmiCounterCreate(3, CmiCounterActionFn(onA, nullptr), 0);
+  tA = CmiTargetMake(nullptr, CMI_PIECE_ALL, A);
+  CmiCounterContribute(A, 1);
+  value(A, 2, "A after the owner's contribution");
+  for (int i = 1; i <= 2; i++) sendOp(i % npes(), OP_SIGNAL, 0, &tA, 0);
+}
+} // namespace contrib
+
+// --------------------------------------------------------------- landed
+// CmiCounterLanded and CmiRegionLandedUncounted within one process. PE 0's
+// region has a piece per PE for puts through the counter and one per PE
+// for puts without a counter; its counter (N = 2 * PEs + 1) takes each
+// round a put and a signal from every PE and a contribution of the
+// owner's. In the action every contribution of the rounds so far has
+// landed, and none of the next; a put without a counter within the process
+// is never counted.
+namespace landedm {
+const int kRoundsL = 20, kBytes = 64;
+CmiRegion R;
+CmiCounter C;
+std::vector<unsigned char> mem;
+std::vector<CmiTarget> tPiece, tFree;
+CmiTarget tS;
+int round, acks, dones;
+bool fired;
+int N() { return 2 * npes() + 1; }
+unsigned char *freePiece(int pe) {
+  return mem.data() + (size_t)(npes() + pe) * kBytes;
+}
+void allDone(void *) {
+  if (++dones < 2) return;
+  pass("the landed counts follow every contribution, and puts without a "
+       "counter within the process are not counted");
+}
+void sendRound() {
+  round++;
+  fired = false;
+  acks = 0;
+  int64_t before = (int64_t)(round - 1) * N();
+  if (CmiCounterLanded(C) != before)
+    fail("round %d: %lld landed before it started, expected %lld", round,
+         (long long)CmiCounterLanded(C), (long long)before);
+  CmiCounterContribute(C, 1);
+  if (CmiCounterLanded(C) != before + 1)
+    fail("round %d: %lld landed after the owner's contribution, expected "
+         "%lld", round, (long long)CmiCounterLanded(C), (long long)before + 1);
+  for (int pe = 0; pe < npes(); pe++) {
+    Ctl *m = newCtl(OP_GO);
+    m->round = round;
+    m->t = tPiece[pe];
+    m->t2 = tS;
+    m->t3 = tFree[pe];
+    send(pe, m);
+  }
+}
+void maybeNext() {
+  if (!fired || acks < npes()) return;
+  for (int pe = 0; pe < npes(); pe++) {
+    expect(mem.data() + (size_t)pe * kBytes, round, pe, 0, kBytes,
+           "a put through the counter");
+    expect(freePiece(pe), round, npes() + pe, 0, kBytes,
+           "a put without a counter");
+  }
+  if (CmiRegionLandedUncounted(R) != 0)
+    fail("%llu puts without a counter counted within the process",
+         (unsigned long long)CmiRegionLandedUncounted(R));
+  if (round < kRoundsL) {
+    CmiCounterRearm(C, N());
+    sendRound();
+    return;
+  }
+  acks = 0;
+  for (int pe = 0; pe < npes(); pe++)
+    for (int slot = 0; slot < 3; slot++)
+      sendOp(pe, OP_DETACH, slot, nullptr, 1);
+}
+void onRound(void *, CmiCounter) {
+  int64_t want = (int64_t)round * N();
+  if (CmiCounterLanded(C) != want)
+    fail("round %d's action: %lld landed, expected %lld", round,
+         (long long)CmiCounterLanded(C), (long long)want);
+  fired = true;
+  maybeNext();
+}
+void onCtl(Ctl *m) {
+  if (m->op != OP_GO) return;
+  unsigned char *b = buf(2 * kBytes);
+  fill(b, m->round, CmiMyPe(), 0, kBytes);
+  fill(b + kBytes, m->round, npes() + CmiMyPe(), 0, kBytes);
+  if (att(2) == nullptr) { // att() may grow the vector: no references kept
+    att(0) = CmiAttachTarget(&m->t);
+    att(1) = CmiAttachTarget(&m->t2);
+    att(2) = CmiAttachTarget(&m->t3);
+  }
+  ok(CmiPut(att(0), 0, b, kBytes, nullptr, nullptr, nullptr), "CmiPut");
+  ok(CmiSignal(att(1)), "CmiSignal");
+  ok(CmiPut(att(2), 0, b + kBytes, kBytes, nullptr, nullptr, nullptr),
+     "CmiPut");
+  ack0(OP_GO, m->round);
+}
+void onAck(Ctl *m) {
+  if (m->tag == OP_GO) {
+    if (m->round != round) fail("an acknowledgement of round %d", m->round);
+    acks++;
+    maybeNext();
+  } else if (m->tag == OP_DETACH && ++acks == 3 * npes()) {
+    CmiRegionDestroy(R, 0, allDone, nullptr);
+    CmiCounterDestroy(C, 0, allDone, nullptr);
+  }
+}
+void start() {
+  g_onCtl = onCtl;
+  g_onAck = onAck;
+  mem.assign((size_t)2 * npes() * kBytes, 0);
+  R = CmiRegionCreate(mem.data(), mem.size(), CMI_MEM_HOST, 0, 0);
+  C = CmiCounterCreate(N(), CmiCounterActionFn(onRound, nullptr), 0);
+  for (int pe = 0; pe < npes(); pe++) {
+    int p = CmiRegionAddPiece(R, (size_t)pe * kBytes, kBytes, nullptr, 0);
+    tPiece.push_back(CmiTargetMake(R, p, C));
+  }
+  for (int pe = 0; pe < npes(); pe++) {
+    int p = CmiRegionAddPiece(R, (size_t)(npes() + pe) * kBytes, kBytes,
+                              nullptr, 0);
+    tFree.push_back(CmiTargetMake(R, p, nullptr));
+  }
+  tS = CmiTargetMake(nullptr, CMI_PIECE_ALL, C);
+  sendRound();
+}
+} // namespace landedm
+
+// ---------------------------------------------------- late_registration
+// A registration and a notice that reach the owner after their object's
+// destroy completed are dropped (design 10.1), under
+// +region_test_registration_delay d (error-checking builds). The origin, the
+// last PE, attaches to a region with a counter (one registration for the
+// region) and to the counter alone (one for the counter), puts and
+// signals; the round's action destroys both, which complete at once, since
+// no registration has arrived. The owner then creates a region and a
+// counter that take the same slot and index with the next generations.
+//   Without +region_test_notice_first, the origin stays attached: its late
+//   registrations must each be answered with a detach request, and must not
+//   count for the new objects, whose destroys, called 3 d later, must
+//   complete at once.
+//   With it, the origin detaches with a done callback right after the
+//   destroys: its notices arrive before its registrations, must be dropped
+//   and answered, and the new objects' destroys, called from the callback's
+//   message, must complete before the registrations can arrive.
+namespace lateReg {
+alignas(64) unsigned char mem[64], mem2[64];
+CmiRegion r, r2;
+CmiCounter c, c2;
+CmiTarget tr, tc;
+double t0;
+int dones, dones2;
+bool finished;
+double delayS() { return g_regDelayMs * 1e-3; }
+void origin(int op) { sendOp(npes() - 1, op, 0, nullptr, 0); }
+void lateFail(void *, double) {
+  if (!finished)
+    fail("the destroys of the new objects in the old slot and index did not "
+         "complete: a late registration or notice of the old ones was "
+         "counted for them");
+}
+void finish(void *, double) {
+  pass(g_noticeFirst
+           ? "late notices were dropped and answered, before their "
+             "registrations; the new objects in the same slot and index "
+             "did not wait for them"
+           : "late registrations were answered with detach requests and not "
+             "counted for the new objects in the same slot and index");
+}
+void newDone(void *) {
+  if (++dones2 < 2) return;
+  finished = true;
+  if (g_noticeFirst) {
+    // before the registrations (held d) could have arrived
+    if (CmiWallTimer() - t0 >= delayS())
+      fail("the new objects' destroys completed %.1f ms after the attach, "
+           "not before the registrations (held %d ms)",
+           (CmiWallTimer() - t0) * 1e3, g_regDelayMs);
+    // the registrations arrive, and are dropped, before the case ends
+    CcdCallFnAfter(finish, nullptr, 2.0 * g_regDelayMs);
+  } else {
+    origin(OP_END);
+  }
+}
+void destroyNew(void *, double) {
+  CmiRegionDestroy(r2, 0, newDone, nullptr);
+  CmiCounterDestroy(c2, 0, newDone, nullptr);
+  CcdCallFnAfter(lateFail, nullptr, g_noticeFirst ? 0.5 * g_regDelayMs : 1000.0);
+}
+void oldDone(void *) {
+  if (++dones < 2) return;
+  if (CmiWallTimer() - t0 >= delayS())
+    fail("the destroys completed %.1f ms after the attach, so the "
+         "registrations (held %d ms) were not late",
+         (CmiWallTimer() - t0) * 1e3, g_regDelayMs);
+  r2 = CmiRegionCreate(mem2, sizeof(mem2), CMI_MEM_HOST, 0, 0);
+  c2 = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+  CmiTarget t2 = CmiTargetMake(r2, CMI_PIECE_ALL, c2);
+  if (t2.regionSlot != tr.regionSlot || t2.regionGen == tr.regionGen ||
+      t2.counterIndex != tr.counterIndex || t2.counterGen == tr.counterGen)
+    fail("the new objects are region slot %u (generation %u), counter %u "
+         "(generation %u); the old ones were %u (%u), %u (%u)",
+         t2.regionSlot, t2.regionGen, t2.counterIndex, t2.counterGen,
+         tr.regionSlot, tr.regionGen, tr.counterIndex, tr.counterGen);
+  if (g_noticeFirst) origin(OP_DETACH_DONE);
+  else CcdCallFnAfter(destroyNew, nullptr, 3.0 * g_regDelayMs);
+}
+void onRound(void *, CmiCounter) {
+  // every contribution of the round has landed: rule (1) of
+  // CmiRegionDestroy, whatever the registrations
+  CmiRegionDestroy(r, 0, oldDone, nullptr);
+  CmiCounterDestroy(c, 0, oldDone, nullptr);
+}
+void originDetached(void *) { ack0(OP_DETACH_DONE); }
+void onCtl(Ctl *m) {
+  if (m->op == OP_GO) {
+    att(0) = CmiAttachTarget(&m->t);
+    att(1) = CmiAttachTarget(&m->t2);
+    unsigned char *b = buf(8);
+    memset(b, 7, 8);
+    ok(CmiPut(att(0), 0, b, 8, nullptr, nullptr, nullptr), "CmiPut");
+    ok(CmiSignal(att(1)), "CmiSignal");
+  } else if (m->op == OP_DETACH_DONE || m->op == OP_END) {
+    CmiAttachment v[2] = {att(0), att(1)};
+    CmiDetachTargets(v, 2, originDetached, nullptr);
+    att(0) = att(1) = nullptr;
+  }
+}
+void onAck(Ctl *m) {
+  if (m->tag != OP_DETACH_DONE) return;
+  if (g_noticeFirst) destroyNew(nullptr, 0);
+  else finish(nullptr, 0);
+}
+void start() {
+  g_onCtl = onCtl;
+  g_onAck = onAck;
+  if (g_regDelayMs <= 0) fail("needs +region_test_registration_delay");
+  r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
+  c = CmiCounterCreate(2, CmiCounterActionFn(onRound, nullptr), 0);
+  tr = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  tc = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  t0 = CmiWallTimer();
+  Ctl *m = newCtl(OP_GO);
+  m->t = tr;
+  m->t2 = tc;
+  send(npes() - 1, m);
+}
+} // namespace lateReg
+
 static void autoFiredHandler(void *vm) {
   if (strncmp(g_mode, "race", 4) == 0) race::firedHandler(vm);
   else autoHandler::fired(vm);
@@ -2160,6 +2559,64 @@ void tableLimit() {
     CmiCounterCreate(1, CmiCounterActionNone(), 0);
   fail("a fourth counter under +counter_table 3 was not refused");
 }
+// The owner calls of CmiCounterContribute and the landed counts on PE 1:
+// m->round chooses the call.
+CmiRegion wrongRegion;
+void wrongNewOnCtl(Ctl *m) {
+  if (m->op != OP_GO) return;
+  if (m->round == 0) CmiCounterContribute(c, 1);
+  else if (m->round == 1) (void)CmiCounterLanded(c);
+  else (void)CmiRegionLandedUncounted(wrongRegion);
+  fail("an owner call on PE %d was not refused", CmiMyPe());
+}
+void wrongPeNew(int which) {
+  g_onCtl = wrongNewOnCtl;
+  if (npes() < 2) fail("needs two PEs or more");
+  c = CmiCounterCreate(1, CmiCounterActionFn(never, nullptr), 0);
+  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &wrongRegion);
+  sendOp(1, OP_GO, 0, nullptr, 0, which);
+}
+void contributeWrongPe() { wrongPeNew(0); }
+void landedWrongPe() { wrongPeNew(1); }
+void landedUncountedWrongPe() { wrongPeNew(2); }
+// The counter's destroy waits for the region it was paired with, so the
+// counter is being destroyed when the contribution is made.
+void contributeDestroying() {
+  CmiRegion r;
+  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &r);
+  c = CmiCounterCreate(2, CmiCounterActionFn(never, nullptr), 0);
+  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  (void)t;
+  CmiCounterDestroy(c, 0, nullptr, nullptr);
+  CmiCounterContribute(c, 1);
+  fail("a contribution to a counter being destroyed was not refused");
+}
+void contributeZero() {
+  c = CmiCounterCreate(1, CmiCounterActionFn(never, nullptr), 0);
+  CmiCounterContribute(c, 0);
+  fail("a contribution of weight 0 was not refused");
+}
+// A counter named in a target is count-checked: an owner-side contribution
+// after the round fired and before the re-arm aborts in an error-checking
+// build. A production build counts it toward the next round, which the
+// re-arm then fires at once.
+int earlyRuns;
+void earlyAction(void *, CmiCounter cc) {
+  if (++earlyRuns == 1) {
+    CmiCounterRearm(cc, 1);
+    return;
+  }
+  pass("an early owner-side contribution counted toward the next round");
+}
+void contributeEarly() {
+  c = CmiCounterCreate(1, CmiCounterActionFn(earlyAction, nullptr), 0);
+  CmiTarget t = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  (void)t;
+  CmiCounterContribute(c, 1); // the round fires; its action is queued
+  CmiCounterContribute(c, 1); // early
+  if (CmiCounterValue(c) != -1)
+    fail("the value is %d after an early contribution", CmiCounterValue(c));
+}
 } // namespace aborts
 
 // ------------------------------------------------------------------ main
@@ -2226,6 +2683,14 @@ static const Case kCases[] = {
     {"late_attach", aborts::lateAttach},
     {"detach_all_put", aborts::detachAllPut},
     {"wrong_pe", aborts::wrongPe},  {"table_limit", aborts::tableLimit},
+    {"contribute", contrib::start}, {"landed", landedm::start},
+    {"late_registration", lateReg::start},
+    {"contribute_wrong_pe", aborts::contributeWrongPe},
+    {"landed_wrong_pe", aborts::landedWrongPe},
+    {"landed_uncounted_wrong_pe", aborts::landedUncountedWrongPe},
+    {"contribute_destroying", aborts::contributeDestroying},
+    {"contribute_zero", aborts::contributeZero},
+    {"contribute_early", aborts::contributeEarly},
 };
 
 int main(int argc, char **argv) {

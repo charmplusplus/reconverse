@@ -495,6 +495,15 @@ Rules that the example follows:
 - **An attachment may be shared** by the PEs of its process, and used by
   several of them at once.
 
+**For a runtime that carries contributions itself** (Charm++'s migration of
+region and counter owners, design 10.3): `CmiCounterContribute(c, k)` makes
+a contribution of weight k on the owner PE, counted, fired and reported to
+quiescence detection as k contributions within the owner's process would
+be. `CmiCounterLanded(c)` returns how many contributions have reached a
+counter, and `CmiRegionLandedUncounted(r)` how many puts without a counter
+from other processes have landed in a region, so that a runtime that knows
+how many its origins made can tell when they have all landed.
+
 Every build aborts on a put, get or signal through a detached attachment or
 one whose owner ended it, on a put or get through a target whose region or
 counter was destroyed (within the owner's process, or from a host peer

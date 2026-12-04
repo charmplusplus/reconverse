@@ -316,6 +316,10 @@ struct CmiCounterRec {
   uint32_t index, generation;
   CmiCounterAction action;
   int flags;
+  // named in a CmiTargetMake: CmiCounterContribute count-checks it as a
+  // target's counter; otherwise it is a local counter, whose early
+  // completions count toward its next round
+  bool inTarget;
   int32_t curN;                       // N of the armed round
   uint32_t roundsStarted, roundsArmed;
   // N summed over the rounds armed and over those whose action started; the
@@ -323,7 +327,9 @@ struct CmiCounterRec {
   uint64_t sumArmed, sumStarted;
   std::vector<CmiRegionRec *> pairedRegions;
   std::unordered_map<int, int> balance; // counter-only attachments
-  uint64_t expected; // contributions reported by the notices
+  // contributions reported by the notices and made by the owner itself
+  // (CmiCounterContribute); a destroy waits until landedOf() reaches it
+  uint64_t expected;
   ObjState state;
   int destroyFlags;
   bool recheck; // a timer will check the destroy again

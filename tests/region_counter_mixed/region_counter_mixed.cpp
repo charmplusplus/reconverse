@@ -91,6 +91,30 @@
   xpmem in xpmem mode), so one counter then receives, in one round,
   contributions from its own PE, from another PE of its process, through
   shared memory and through the network.
+    contribute  owner-side contributions (CmiCounterContribute) in rounds
+              that also take a signal from every PE; a partly filled round
+              at the destroy, whose unconsumed contribution QD counts
+    contribute_destroy  (two processes, the owner's with two PEs or more;
+              puts as messages: +nordma, +put_message_max_bytes or LCW)
+              the owner contributes 1 to a counter with no action, an
+              origin in the other process puts once through the counter's
+              target and detaches with a done callback, and the owner
+              destroys the region and the counter on the message from it,
+              while its PE works through a backlog that the put waits
+              behind; both destroys must complete only after the put's data
+              is in place, the owner's contribution not standing in for it
+    landed    CmiCounterLanded and CmiRegionLandedUncounted: every PE puts
+              through a counter with no action, puts without a counter and
+              signals; the owner, which learns of the landings only from the
+              counts, waits until they reach every contribution and every
+              put without a counter from another process, and checks every
+              byte
+    late_registration  (error-checking builds, under
+              +region_test_registration_delay d) region_counter_local's
+              case with the origin in the other process: registrations, or
+              with +region_test_notice_first notices, that reach the owner
+              after their objects' destroys are dropped, and do not count
+              for the new objects in the same slot and index
   These must abort (the CTest entry matches the message):
     count_remote  a remote origin's second contribution before the re-arm
                   (error-checking builds)
@@ -131,7 +155,7 @@ static const int kNumSizes = sizeof(kSizes) / sizeof(kSizes[0]);
 static const int kPiece = 65536;
 
 enum Op { OP_ATTACH, OP_DETACH, OP_SIGNAL, OP_ACK, OP_GO, OP_SETUP, OP_END,
-          OP_POLL, OP_STEP, OP_HANDOFF, OP_QD };
+          OP_POLL, OP_STEP, OP_HANDOFF, OP_QD, OP_SPIN };
 
 struct Ctl {
   char core[CmiMsgHeaderSizeBytes];
@@ -1177,6 +1201,391 @@ void start() {
 }
 } // namespace qdr
 
+// ------------------------------------------------------------ contribute
+// Owner-side contributions (CmiCounterContribute) in rounds that also take
+// a signal from every PE, in every locality: N = PEs + 2, the owner
+// contributing 1 before it sends the signals and 1 after. The last step
+// leaves a partly filled round (the owner's 1 of N) and destroys the
+// counter, which reports the unconsumed contribution: QD balances over the
+// processes.
+namespace contribm {
+CmiCounter c;
+CmiTarget t;
+int round, rounds, actions, acks;
+int N() { return npes() + 2; }
+void sendRound() {
+  CmiCounterContribute(c, 1);
+  for (int pe = 0; pe < npes(); pe++) sendOp(pe, OP_SIGNAL, 0, &t, 0);
+  CmiCounterContribute(c, 1);
+}
+void done(void *) {
+  if (actions != rounds) fail("%d actions for %d rounds", actions, rounds);
+  pass("owner-side contributions beside signals from every locality; a "
+       "partly filled round at the destroy");
+}
+void onRound(void *, CmiCounter) {
+  if (++actions != round) fail("action %d in round %d", actions, round);
+  CmiCounterRearm(c, N());
+  if (round == rounds) {
+    CmiCounterContribute(c, 1); // a partly filled round
+    for (int pe = 0; pe < npes(); pe++) sendOp(pe, OP_DETACH, 0, nullptr, 1);
+    return;
+  }
+  round++;
+  sendRound();
+}
+void onAck(Ctl *m) {
+  if (m->tag == OP_DETACH && ++acks == npes())
+    CmiCounterDestroy(c, 0, done, nullptr);
+}
+void hooks() { g_onAck = onAck; }
+void start() {
+  rounds = g_rounds < 200 ? g_rounds : 200;
+  c = CmiCounterCreate(N(), CmiCounterActionFn(onRound, nullptr), 0);
+  t = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  round = 1;
+  sendRound();
+}
+} // namespace contribm
+
+// ---------------------------------------------------- contribute_destroy
+// A destroy after an owner-side contribution waits for the put that a
+// notice reported (rule (2) of CmiRegionDestroy's documentation). The owner
+// makes R and C (N = 5, no action) in one target and contributes 1 to C.
+// The origin, the first PE of process 1, attaches; then the owner's
+// process's next PE queues kSpins messages of 1 ms of work each on the
+// owner PE and starts the origin, which puts once, detaches with a done
+// callback, and tells the owner from the callback with an urgent message.
+// The put travels as a message and waits in the owner PE's queue behind the
+// backlog, while the notice and the done message, both urgent, are handled
+// first. The owner destroys R and C on the done message: both destroys must
+// complete only once the put's data is in place, since the owner's
+// contribution must not make up for the put. The case fails if the put had
+// landed before the destroys were called, which would test nothing.
+namespace contribDestroy {
+const int kBytes = 64, kSpins = 600;
+Reg reg;
+CmiCounter c;
+CmiAttachment a;           // on the origin
+int dones, spins, spinsAtDestroy; // on the owner
+int originPe() { return CmiNodeFirst(1); }
+int busyPe() { return owner() + 1; }
+bool landed() {
+  for (int i = 0; i < kBytes; i++)
+    if (reg.mem[i] != pat(1, originPe(), i)) return false;
+  return true;
+}
+void destroyed(void *what) {
+  if (!landed())
+    fail("the %s's destroy completed before the put that the origin's "
+         "notice reported had landed", (const char *)what);
+  if (++dones < 2) return;
+  expect(reg.mem, 1, originPe(), 0, kBytes, "the put");
+  static char s[200];
+  snprintf(s, sizeof(s), "both destroys waited for the put a notice "
+           "reported, beside the owner's contribution; the put was queued "
+           "behind %d of %d spins when they were called",
+           kSpins - spinsAtDestroy, kSpins);
+  pass(s);
+}
+void detached(void *) {
+  Ctl *m = newCtl(OP_ACK);
+  m->tag = OP_END;
+  CmiSyncSendAndFreeUrgent(owner(), sizeof(Ctl), m);
+}
+void onCtl(Ctl *m) {
+  if (m->op == OP_GO) { // the origin
+    a = CmiAttachTarget(&m->t);
+    ack0(OP_GO);
+  } else if (m->op == OP_SETUP) { // the busy PE, in the owner's process
+    for (int i = 0; i < kSpins; i++) sendOp(owner(), OP_SPIN, 0, nullptr, 0);
+    sendOp(originPe(), OP_STEP, 0, nullptr, 0);
+  } else if (m->op == OP_SPIN) { // the owner
+    spins++;
+    double end = CmiWallTimer() + 1e-3;
+    while (CmiWallTimer() < end) {
+    }
+  } else if (m->op == OP_STEP) { // the origin
+    // the source stays untouched: a put with no local counter may read it
+    // until its local completion
+    unsigned char *b = buf(kBytes);
+    fill(b, 1, CmiMyPe(), 0, kBytes);
+    if (CmiPut(a, 0, b, kBytes, nullptr, nullptr, nullptr) != CMI_REGION_OK)
+      fail("CmiPut");
+    CmiDetachTarget(a, detached, nullptr);
+  }
+}
+void onAck(Ctl *m) {
+  if (m->tag == OP_GO) {
+    sendOp(busyPe(), OP_SETUP, 0, nullptr, 0);
+  } else if (m->tag == OP_END) {
+    // the origin's notice has been applied: the destroys may be called
+    if (landed())
+      fail("the put had landed before the destroys were called (%d of %d "
+           "spins done), so the case tested nothing; run it with puts as "
+           "messages (+nordma)", spins, kSpins);
+    spinsAtDestroy = spins;
+    CmiRegionDestroy(reg.r, 0, destroyed, (void *)"region");
+    CmiCounterDestroy(c, 0, destroyed, (void *)"counter");
+  }
+}
+void hooks() {
+  g_onAck = onAck;
+  g_onCtl = onCtl;
+}
+void start() {
+  if (CmiNumNodes() < 2 || busyPe() >= npes() ||
+      CmiNodeOf(busyPe()) != CmiNodeOf(owner()))
+    fail("needs two processes, the owner's with two PEs or more");
+  // the test's own memory, which stays after the destroy for the checks
+  makeReg(reg, kBytes, false);
+  c = CmiCounterCreate(5, CmiCounterActionNone(), 0);
+  Ctl *m = newCtl(OP_GO);
+  m->t = CmiTargetMake(reg.r, CMI_PIECE_ALL, c);
+  CmiCounterContribute(c, 1);
+  send(originPe(), m);
+}
+} // namespace contribDestroy
+
+// ---------------------------------------------------------------- landed
+// CmiCounterLanded and CmiRegionLandedUncounted with origins in every
+// locality. Each PE has two pieces of the owner's region: it puts kPuts
+// times through the counter into the first, kPuts times without a counter
+// into the second, and signals kPuts times; the owner contributes once.
+// The counter (no action) never fires: the owner learns that everything
+// has landed only from the counts, which must reach exactly every
+// contribution, and every put without a counter from another process
+// (one within the owner's process is not counted). Then every byte is
+// checked.
+namespace landedx {
+const int kPuts = 4, kBytes = 16384;
+const int32_t kBig = 1 << 30;
+Reg reg;
+CmiCounter c;
+int acks, polls, dones;
+size_t pieceBytes() { return (size_t)kPuts * kBytes; }
+int64_t wantLanded() { return (int64_t)2 * kPuts * npes() + 1; }
+uint64_t wantUncounted() {
+  uint64_t n = 0;
+  for (int pe = 0; pe < npes(); pe++)
+    if (CmiNodeOf(pe) != CmiMyNode()) n += kPuts;
+  return n;
+}
+unsigned char *pieceOf(int pe, int which) {
+  return reg.mem + (2 * (size_t)pe + which) * pieceBytes();
+}
+void checkAll() {
+  for (int pe = 0; pe < npes(); pe++)
+    for (int k = 0; k < kPuts; k++) {
+      expect(pieceOf(pe, 0) + (size_t)k * kBytes, k, pe, 0, kBytes,
+             "a put through the counter");
+      expect(pieceOf(pe, 1) + (size_t)k * kBytes, kPuts + k, pe, 0, kBytes,
+             "a put without a counter");
+    }
+}
+void done(void *) {
+  if (++dones < 2) return;
+  pass("the landed counts reached every contribution and every put without "
+       "a counter from another process");
+}
+void poll() {
+  int64_t l = CmiCounterLanded(c);
+  uint64_t u = CmiRegionLandedUncounted(reg.r);
+  if (l > wantLanded() || u > wantUncounted())
+    fail("%lld contributions and %llu puts without a counter landed, more "
+         "than the %lld and %llu made", (long long)l, (unsigned long long)u,
+         (long long)wantLanded(), (unsigned long long)wantUncounted());
+  if (l < wantLanded() || u < wantUncounted()) {
+    if (++polls > 2000000)
+      fail("only %lld of %lld contributions and %llu of %llu puts without a "
+           "counter landed", (long long)l, (long long)wantLanded(),
+           (unsigned long long)u, (unsigned long long)wantUncounted());
+    sendOp(CmiMyPe(), OP_POLL, 0, nullptr, 0);
+    return;
+  }
+  checkAll();
+  acks = 0;
+  for (int pe = 0; pe < npes(); pe++) sendOp(pe, OP_END, 0, nullptr, 0);
+}
+void onCtl(Ctl *m) {
+  if (m->op == OP_POLL) {
+    poll();
+  } else if (m->op == OP_GO) {
+    att(0) = CmiAttachTarget(&m->t);
+    att(1) = CmiAttachTarget(&m->t2);
+    att(2) = CmiAttachTarget(&m->t3);
+    // sources that stay untouched: a put with signal reads its source until
+    // its local completion
+    unsigned char *b = buf(2 * pieceBytes());
+    for (int k = 0; k < kPuts; k++) {
+      unsigned char *w = b + (size_t)k * kBytes;
+      unsigned char *u = b + pieceBytes() + (size_t)k * kBytes;
+      fill(w, k, CmiMyPe(), 0, kBytes);
+      fill(u, kPuts + k, CmiMyPe(), 0, kBytes);
+      int rc = CmiPut(att(0), (size_t)k * kBytes, w, kBytes, nullptr, nullptr,
+                      nullptr);
+      if (rc == CMI_REGION_OK)
+        rc = CmiPut(att(1), (size_t)k * kBytes, u, kBytes, nullptr, nullptr,
+                    nullptr);
+      if (rc == CMI_REGION_OK) rc = CmiSignal(att(2));
+      if (rc != CMI_REGION_OK) fail("returned %d", rc);
+    }
+    ack0(OP_GO);
+  } else if (m->op == OP_END) {
+    for (int slot = 0; slot < 3; slot++) {
+      CmiDetachTarget(att(slot), nullptr, nullptr);
+      att(slot) = nullptr;
+    }
+    ack0(OP_END);
+  }
+}
+void onAck(Ctl *m) {
+  if (m->tag == OP_GO && ++acks == npes()) {
+    poll();
+  } else if (m->tag == OP_END && ++acks == npes()) {
+    CmiRegionDestroy(reg.r, 0, done, nullptr);
+    CmiCounterDestroy(c, 0, done, nullptr);
+  }
+}
+void hooks() {
+  g_onAck = onAck;
+  g_onCtl = onCtl;
+}
+void start() {
+  makeReg(reg, 2 * (size_t)npes() * pieceBytes(), allocAt(0));
+  c = CmiCounterCreate(kBig, CmiCounterActionNone(), 0);
+  CmiTarget ts = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  CmiCounterContribute(c, 1);
+  for (int pe = 0; pe < npes(); pe++) {
+    int pc = CmiRegionAddPiece(reg.r, 2 * (size_t)pe * pieceBytes(),
+                               pieceBytes(), nullptr, 0);
+    int pu = CmiRegionAddPiece(reg.r, (2 * (size_t)pe + 1) * pieceBytes(),
+                               pieceBytes(), nullptr, 0);
+    Ctl *m = newCtl(OP_GO);
+    m->t = CmiTargetMake(reg.r, pc, c);
+    m->t2 = CmiTargetMake(reg.r, pu, nullptr);
+    m->t3 = ts;
+    send(pe, m);
+  }
+}
+} // namespace landedx
+
+// ---------------------------------------------------- late_registration
+// region_counter_local's late_registration with the origin in the other
+// process (the last PE with one process), under
+// +region_test_registration_delay d (error-checking builds): the origin's
+// put and signal land and fire the round, whose action destroys the region
+// and the counter at once, before the origin's registrations arrive. New
+// objects take the slot and index. Without +region_test_notice_first the
+// origin stays attached, and its late registrations must be answered with
+// detach requests and not counted for the new objects, whose destroys 3 d
+// later must complete at once; with it, the origin detaches with a done
+// callback after the destroys, and its notices, which arrive first, must
+// be dropped and answered before the new objects' destroys, which must
+// complete before the registrations arrive.
+namespace latex {
+alignas(64) unsigned char mem[64], mem2[64];
+CmiRegion r, r2;
+CmiCounter c, c2;
+CmiTarget tr;
+double t0;
+int dones, dones2;
+bool finished;
+bool g_noticeFirst = false; // +region_test_notice_first
+int originPe() { return CmiNumNodes() > 1 ? CmiNodeFirst(1) : npes() - 1; }
+void lateFail(void *, double) {
+  if (!finished)
+    fail("the destroys of the new objects in the old slot and index did not "
+         "complete: a late registration or notice of the old ones was "
+         "counted for them");
+}
+void finish(void *, double) {
+  pass(g_noticeFirst
+           ? "late notices were dropped and answered, before their "
+             "registrations; the new objects in the same slot and index "
+             "did not wait for them"
+           : "late registrations were answered with detach requests and not "
+             "counted for the new objects in the same slot and index");
+}
+void newDone(void *) {
+  if (++dones2 < 2) return;
+  finished = true;
+  if (!g_noticeFirst) {
+    sendOp(originPe(), OP_END, 0, nullptr, 0);
+    return;
+  }
+  if (CmiWallTimer() - t0 >= g_regDelayMs * 1e-3)
+    fail("the new objects' destroys completed %.1f ms after the attach, not "
+         "before the registrations (held %d ms)", (CmiWallTimer() - t0) * 1e3,
+         g_regDelayMs);
+  CcdCallFnAfter(finish, nullptr, 2.0 * g_regDelayMs);
+}
+void destroyNew(void *, double) {
+  CmiRegionDestroy(r2, 0, newDone, nullptr);
+  CmiCounterDestroy(c2, 0, newDone, nullptr);
+  CcdCallFnAfter(lateFail, nullptr,
+                 g_noticeFirst ? 0.5 * g_regDelayMs : 1000.0);
+}
+void oldDone(void *) {
+  if (++dones < 2) return;
+  if (CmiWallTimer() - t0 >= g_regDelayMs * 1e-3)
+    fail("the destroys completed %.1f ms after the origin was started, so "
+         "the registrations (held %d ms) were not late",
+         (CmiWallTimer() - t0) * 1e3, g_regDelayMs);
+  r2 = CmiRegionCreate(mem2, sizeof(mem2), CMI_MEM_HOST, 0, 0);
+  c2 = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+  CmiTarget t2 = CmiTargetMake(r2, CMI_PIECE_ALL, c2);
+  if (t2.regionSlot != tr.regionSlot || t2.regionGen == tr.regionGen ||
+      t2.counterIndex != tr.counterIndex || t2.counterGen == tr.counterGen)
+    fail("the new objects are region slot %u (generation %u), counter %u "
+         "(generation %u); the old ones were %u (%u), %u (%u)",
+         t2.regionSlot, t2.regionGen, t2.counterIndex, t2.counterGen,
+         tr.regionSlot, tr.regionGen, tr.counterIndex, tr.counterGen);
+  if (g_noticeFirst) sendOp(originPe(), OP_STEP, 0, nullptr, 0);
+  else CcdCallFnAfter(destroyNew, nullptr, 3.0 * g_regDelayMs);
+}
+void onRound(void *, CmiCounter) {
+  CmiRegionDestroy(r, 0, oldDone, nullptr);
+  CmiCounterDestroy(c, 0, oldDone, nullptr);
+}
+void originDetached(void *) { ack0(OP_STEP); }
+void onCtl(Ctl *m) {
+  if (m->op == OP_GO) {
+    att(0) = CmiAttachTarget(&m->t);
+    att(1) = CmiAttachTarget(&m->t2);
+    unsigned char *b = buf(8);
+    memset(b, 7, 8);
+    if (CmiPut(att(0), 0, b, 8, nullptr, nullptr, nullptr) != CMI_REGION_OK ||
+        CmiSignal(att(1)) != CMI_REGION_OK)
+      fail("CmiPut or CmiSignal");
+  } else if (m->op == OP_STEP || m->op == OP_END) {
+    CmiAttachment v[2] = {att(0), att(1)};
+    CmiDetachTargets(v, 2, originDetached, nullptr);
+    att(0) = att(1) = nullptr;
+  }
+}
+void onAck(Ctl *m) {
+  if (m->tag != OP_STEP) return;
+  if (g_noticeFirst) destroyNew(nullptr, 0);
+  else finish(nullptr, 0);
+}
+void hooks() {
+  g_onAck = onAck;
+  g_onCtl = onCtl;
+}
+void start() {
+  if (g_regDelayMs <= 0) fail("needs +region_test_registration_delay");
+  r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
+  c = CmiCounterCreate(2, CmiCounterActionFn(onRound, nullptr), 0);
+  tr = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  t0 = CmiWallTimer();
+  Ctl *m = newCtl(OP_GO);
+  m->t = tr;
+  m->t2 = CmiTargetMake(nullptr, CMI_PIECE_ALL, c);
+  send(originPe(), m);
+}
+} // namespace latex
+
 // --------------------------------------------------------------- withheld
 // The owner (PE 0) and one host peer, the first PE of process 1. The case's
 // steps on the owner must come before the held take (the delay counted from
@@ -1460,6 +1869,10 @@ static const Case kCases[] = {
     {"qd_remote", qdr::hooks, qdr::start},
     {"detach_done", ddone::hooks, ddone::start},
     {"withheld", withheld::hooks, withheld::start},
+    {"contribute", contribm::hooks, contribm::start},
+    {"contribute_destroy", contribDestroy::hooks, contribDestroy::start},
+    {"landed", landedx::hooks, landedx::start},
+    {"late_registration", latex::hooks, latex::start},
     {"count_remote", aborts::countHooks, aborts::countRemote},
     {"stale_remote", aborts::staleHooks, aborts::staleRemote},
     {"detach_all_remote", aborts::detachAllHooks, aborts::detachAllRemote},
@@ -1475,6 +1888,8 @@ int main(int argc, char **argv) {
       g_regDelayMs = atoi(argv[i + 1]);
     if (strcmp(argv[i], "+region_test_take_delay") == 0 && i + 1 < argc)
       g_takeDelayMs = atoi(argv[i + 1]);
+    if (strcmp(argv[i], "+region_test_notice_first") == 0)
+      latex::g_noticeFirst = true;
     if (strcmp(argv[i], "mem=alloc") == 0) g_mem = MEM_ALLOC;
     if (strcmp(argv[i], "mem=both") == 0) g_mem = MEM_BOTH;
     for (const Case &c : kCases)
