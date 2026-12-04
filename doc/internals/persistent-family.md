@@ -50,7 +50,7 @@ to another process").
 | counter line (`CounterLine`) | the counter table (below), in the shared counter area where the process has host peers | the owner PE, and every thread that contributes, host peers' included |
 | counter record (`CmiCounterRec`, what a `CmiCounter` points to) | heap of the owner's process | the owner PE only |
 | region record (`CmiRegionRec`) | heap of the owner's process | the owner PE only |
-| target (`CmiTarget`) | a 160-byte value, copied into messages | read by origins |
+| target (`CmiTarget`) | a 256-byte value, copied into messages | read by origins |
 | registration (`CmiAttachRec`) | the origin process's attachment table | its PEs, under the table lock, and its in-flight count |
 | attachment (`CmiAttachmentRec`, what a `CmiAttachment` points to) | heap of the origin's process, never freed, reused after 4096 later detaches; in a host peer it holds where its mappings reach the target | the origin |
 
@@ -291,6 +291,18 @@ key, the counter's index and generation, and the signal that names the
 counter (or, for a target with no counter, the region). A target with both a
 region and a counter pairs them: each records the other, for the destroy
 rule below.
+
+A target is 256 bytes, a size the header fixes with static asserts in C and
+C++, together with the places of the fields after the first 160 bytes. Those
+96 bytes are reserved for device regions (design phase 6): `devHandle`, 64
+bytes, for the CUDA or HIP IPC handle of the region's allocation, which does
+not fit in the network key or the layout, since a device region needs those
+too; `devOffset`, the region's base minus the base of that allocation; and 24
+reserved bytes. `CmiTargetMake` starts from a zeroed target, so they are
+zero in every target of host memory, and a later version can give them a
+meaning without misreading targets made today. A target travels once per
+origin at setup, and Charm++ will send it again when its owner migrates, so
+the size costs nothing per put.
 
 ## The data paths within a process
 

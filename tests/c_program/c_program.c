@@ -40,15 +40,66 @@ static void ringHandlerFn(void *vmsg) {
   sendRing((CmiMyPe() + 1) % CmiNumPes(), hops + 1);
 }
 
-/* Regions and counters (conv-region.h) link from C too. */
+/* Fills a stretch of this PE's stack with a byte that is not zero, so that
+   the frames of the next calls start out holding it rather than zeros. */
+static void dirtyStack(void) {
+  volatile unsigned char junk[16384];
+  size_t i;
+  for (i = 0; i < sizeof(junk); i++) junk[i] = 0xab;
+}
+
+/* The fields a host target leaves unused must be zero: they are reserved
+   for device regions, and a later version may read them. */
+static void checkUnused(const CmiTarget *t, const char *which) {
+  int i;
+  for (i = 0; i < CMI_TARGET_DEVHANDLE_BYTES; i++)
+    if (t->devHandle[i] != 0)
+      CmiAbort("c_program: %s: devHandle[%d] is %d, not 0\n", which, i,
+               t->devHandle[i]);
+  for (i = 0; i < CMI_TARGET_RESERVED_BYTES; i++)
+    if (t->reserved[i] != 0)
+      CmiAbort("c_program: %s: reserved[%d] is %d, not 0\n", which, i,
+               t->reserved[i]);
+  if (t->devOffset != 0)
+    CmiAbort("c_program: %s: devOffset is %llu, not 0\n", which,
+             (unsigned long long)t->devOffset);
+}
+
+static void makeAndCheck(CmiRegion r, CmiCounter c, const char *which) {
+  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  checkUnused(&t, which);
+}
+
+/* Regions and counters (conv-region.h) link from C too, and a target has
+   the size and layout that C++ code gives it (the header's static asserts
+   run in this C11 compile as well). */
 static void regionCheck(void) {
+  static unsigned char mem[64];
+  unsigned char src[8] = {1, 2, 3, 4, 5, 6, 7, 8};
   CmiCounter c = CmiCounterCreate(2, CmiCounterActionNone(), 0);
+  CmiRegion r = CmiRegionCreate(mem, sizeof(mem), CMI_MEM_HOST, 0, 0);
   CmiTarget t = CmiTargetMake(NULL, CMI_PIECE_ALL, c);
-  CmiAttachment a = CmiAttachTarget(&t);
+  CmiTarget tr = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  CmiAttachment a = CmiAttachTarget(&t), ar = CmiAttachTarget(&tr);
+  if (sizeof(CmiTarget) != 256)
+    CmiAbort("c_program: CmiTarget is %d bytes, not 256\n",
+             (int)sizeof(CmiTarget));
+  dirtyStack();
+  makeAndCheck(NULL, c, "a counter-only target");
+  dirtyStack();
+  makeAndCheck(r, c, "a target with a region and a counter");
+  dirtyStack();
+  makeAndCheck(r, NULL, "a target with a region only");
   if (CmiSignal(a) != CMI_REGION_OK || CmiCounterValue(c) != 1)
     CmiAbort("c_program: a signal left the counter at %d, not 1\n",
              (int)CmiCounterValue(c));
+  if (CmiPut(ar, 8, src, sizeof(src), NULL, NULL, NULL) != CMI_REGION_OK ||
+      CmiCounterValue(c) != 0 || mem[8] != 1 || mem[15] != 8)
+    CmiAbort("c_program: a put left the counter at %d\n",
+             (int)CmiCounterValue(c));
   CmiDetachTarget(a, NULL, NULL);
+  CmiDetachTarget(ar, NULL, NULL);
+  CmiRegionDestroy(r, 0, NULL, NULL);
   CmiCounterDestroy(c, 0, NULL, NULL);
 }
 
