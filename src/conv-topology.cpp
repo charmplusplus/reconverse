@@ -1,4 +1,5 @@
 #include "conv-topology.h"
+#include "converse_internal.h" /* CmiStartBindingFingerprint */
 #ifndef _WIN32 /* on Windows, sockRoutines.h has brought in Winsock */
 #include <sys/socket.h>
 #ifndef _GNU_SOURCE
@@ -67,7 +68,7 @@ struct _procInfo
 {
   skt_ip_t ip;
   int pe;
-  int ncores;
+  unsigned int binding;  // CmiStartBindingFingerprint() of the PE's process
   int rank;
   int nodeID;
 };
@@ -79,6 +80,8 @@ typedef struct _hostnameMsg
   _procInfo* procs;
 } hostnameMsg;
 
+// Followed by CmiNumPes() ints, the node of each PE, and then CmiNumNodes()
+// ints, the start binding group of each process (see CmiStartBindingGroup).
 typedef struct _nodeTopoMsg
 {
   char core[CmiMsgHeaderSizeBytes];
@@ -195,6 +198,13 @@ namespace CpuTopoDetails
 
 static nodeTopoMsg* topomsg = NULL;
 static std::map<skt_ip_t, _procInfo*> hostTable;
+// The first process seen of each host and start binding, for the binding
+// groups.
+static std::map<std::pair<skt_ip_t, unsigned int>, int> bindingTable;
+// startBindingGroups[node] is the binding group of a process: the same for
+// processes on one host started on the same CPUs. NULL until the gather has
+// run. It points into the broadcast message, after nodeIDs.
+static int* startBindingGroups = NULL;
 
 static int cpuTopoHandlerIdx;
 static int cpuTopoRecvHandlerIdx;
@@ -241,10 +251,11 @@ static void cpuTopoHandler(void* m)
   if (topomsg == NULL)
   {
     int i;
-    topomsg = (nodeTopoMsg*)CmiAlloc(sizeof(nodeTopoMsg) + CmiNumPes() * sizeof(int));
+    topomsg = (nodeTopoMsg*)CmiAlloc(sizeof(nodeTopoMsg) +
+                                     (CmiNumPes() + CmiNumNodes()) * sizeof(int));
     CmiSetHandler((char*)topomsg, cpuTopoRecvHandlerIdx);
     topomsg->nodes = (int*)((char*)topomsg + sizeof(nodeTopoMsg));
-    for (i = 0; i < CmiNumPes(); i++) topomsg->nodes[i] = -1;
+    for (i = 0; i < CmiNumPes() + CmiNumNodes(); i++) topomsg->nodes[i] = -1;
   }
   CmiAssert(topomsg != NULL);
 
@@ -273,11 +284,16 @@ static void cpuTopoHandler(void* m)
     }
     topomsg->nodes[pe] = rec->nodeID;
     rec->rank++;
+
+    const int node = CmiNodeOf(pe);
+    topomsg->nodes[CmiNumPes() + node] =
+        bindingTable.try_emplace(std::make_pair(ip, proc->binding), node).first->second;
   }
 
   // printTopology(hostTable.size());
 
   hostTable.clear();
+  bindingTable.clear();
   CmiFree(msg);
 
   cpuTopoSyncHandlerDone = true;
@@ -292,6 +308,7 @@ static void cpuTopoRecvHandler(void* msg)
   if (cpuTopo.nodeIDs == NULL)
   {
     cpuTopo.nodeIDs = m->nodes;
+    startBindingGroups = m->nodes + CmiNumPes();
     cpuTopo.sort();
   }
   else
@@ -515,8 +532,7 @@ void LrtsInitCpuTopo(char** argv)
     auto proc = &msg->procs[0];
     proc->pe = CmiMyPe();
     proc->ip = myip;
-    // NCORES IS NOT BEING DEFINED
-    proc->ncores = 0;
+    proc->binding = CmiStartBindingFingerprint();
     proc->rank = 0;
     proc->nodeID = 0;
     CmiReduce(msg, sizeof(hostnameMsg) + sizeof(_procInfo), combineMessage);
@@ -527,8 +543,8 @@ void LrtsInitCpuTopo(char** argv)
     {
       if (CmiMyPe() == 0)
       {
-        CmiSyncNodeBroadcastAllAndFree(sizeof(nodeTopoMsg) + CmiNumPes() * sizeof(int),
-                                       (char*)topomsg);
+        CmiSyncNodeBroadcastAllAndFree(
+            sizeof(nodeTopoMsg) + (CmiNumPes() + CmiNumNodes()) * sizeof(int), (char*)topomsg);
 
         CsdSchedulePoll();
       }
@@ -598,6 +614,14 @@ void CmiGetPesOnPhysicalNode(int node, int** pelist, int* num)
 int CmiPhysicalRank(int pe) { return LrtsRankOf(pe); }
 int CmiPhysicalNodeID(int pe) { return LrtsNodeOf(pe); }
 int CmiGetFirstPeOnPhysicalNode(int node) { return LrtsNodeFirst(node); }
+
+/* -1 when the gather has not run (+skip_cpu_topology, no IP address): callers
+ * then know only their own process's binding. The gather, like the rest of
+ * this file, covers the processes of this partition only (+partitions). */
+int CmiStartBindingGroup(int node)
+{
+  return startBindingGroups != NULL ? startBindingGroups[node] : -1;
+}
 
 /* Rank of a logical node (process) among the logical nodes that share its
  * physical node -- the quantity callers need to index per-host structures
