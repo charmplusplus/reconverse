@@ -128,6 +128,7 @@ set `LCT_PMI_BACKEND=local`.
 - **`+pe <num>`**: specify the total number of PEs across all processes.
 - **`+thread_queue_max <num>`**: with `+old-scheduler`, after this many consecutive messages taken from the PE's thread queue (the queue other PEs and the network push into), one message from the PE's priority queue runs if there is one, so a stream from outside cannot starve the PE's own queued work (default 16).
 - **`+node_queue_max <num>`**: the default scheduler runs node-level messages (the node queue, and node priority queue messages whose priority is at least as high as the PE's own next message) ahead of the PE's own queued work, and `+old-scheduler` runs the node queue ahead of it and takes the node priority queue whenever its lock is free; after this many node-level messages in a row, one of the PE's own messages runs if there is one, so a stream of node messages cannot starve it (default 16).
+- **`+setcpuaffinity`**, **`+pemap <list>`**, **`+showcpuaffinity`**: bind each PE to a CPU, chosen by the runtime or listed; print where each PE went. See [CPU affinity](#cpu-affinity-setcpuaffinity-pemap).
 - **`+backend <lci|lcw>`**: select the communication backend at runtime. If not specified, Reconverse will use the first available backend in the order of LCI, LCW.
 - **`+ipc`** / **`+noipc`**: send messages between processes that share a host through shared memory instead of the communication backend. Off by default; see [Shared-memory IPC](#shared-memory-ipc-ipc).
 - **`+ipcmode <auto|shm|xpmem>`**: pick the mechanism backing the shared-memory pool. Implies `+ipc`. `auto`, the default, is `shm`.
@@ -181,6 +182,47 @@ reconverse main without the flag:
 
 A `GLIBC_TUNABLES` setting containing `glibc.malloc.` takes precedence: the
 `mallopt` calls are skipped and startup says so.
+
+### CPU affinity (`+setcpuaffinity`, `+pemap`)
+
+Binding needs a build with hwloc (`RECONVERSE_ENABLE_CPU_AFFINITY`), on Linux.
+`+pemap <list>` binds PE k to the k-th CPU of the list, in the format the
+Charm++ manual describes, and implies `+setcpuaffinity`. `+showcpuaffinity`
+prints the CPU each PE was bound to.
+
+Without `+pemap`, `+setcpuaffinity` chooses each PE's CPU:
+
+- **A process started on some of its host's CPUs** places its PEs within them.
+  Those CPUs are the mask the process starts with, as `srun --cpu-bind`,
+  `taskset`, `numactl` or `mpirun`'s binding set it. Processes on one host
+  started on the same CPUs divide them: `srun --cpu-bind=sockets`, Open MPI's
+  socket binding of more than two processes, and `taskset` around a launcher
+  all start several processes on the same CPUs. Within the mask the PEs are
+  spread over packages, cores and PUs in turn.
+- **If those CPUs are fewer than the PEs** (of the process, or of all the
+  processes started on them), following the mask would put several PEs on one
+  CPU. The PEs are then placed as if the processes were not bound, and PE 0
+  prints a line saying so. Two common launches lead here. Open MPI's `mpirun`
+  binds each process to one core when it starts two or fewer. And a library
+  that binds the main thread before `ConverseInit` (an OpenMP runtime with
+  `OMP_PROC_BIND=true`, or `MPI_Init` on a network that binds) leaves the
+  mask at one CPU.
+- **A process that may use every CPU of its host** is placed as before: when
+  several processes share a host with more than one package, each process is
+  given a package in turn and its PEs are spread over that package; otherwise
+  the PEs of the host are spread over all its CPUs.
+
+The mask is read before `ConverseInit` starts the PE threads, after it has
+undone any binding the network layer made while it was being opened (#320).
+
+Not handled:
+
+- Masks that overlap without being equal, or a bound process beside an unbound
+  one on the same host. Each process keeps to its own placement, so PEs of two
+  processes can share a CPU.
+- `+partitions`: processes are grouped within their own partition only, so
+  processes of two partitions started on the same CPUs choose the same CPUs,
+  as before (charm#1000).
 
 ## Shared-memory IPC (`+ipc`)
 

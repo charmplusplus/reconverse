@@ -68,10 +68,9 @@ struct _procInfo
 {
   skt_ip_t ip;
   int pe;
-  int ncores;
+  unsigned int binding;  // CmiStartBindingFingerprint() of the PE's process
   int rank;
   int nodeID;
-  unsigned long long binding;  // CmiStartBindingFingerprint() of the PE's process
 };
 
 typedef struct _hostnameMsg
@@ -81,8 +80,8 @@ typedef struct _hostnameMsg
   _procInfo* procs;
 } hostnameMsg;
 
-// Followed by two arrays of CmiNumPes() ints: nodes, and after it the start
-// binding group of each PE (see CmiStartBindingGroup).
+// Followed by CmiNumPes() ints, the node of each PE, and then CmiNumNodes()
+// ints, the start binding group of each process (see CmiStartBindingGroup).
 typedef struct _nodeTopoMsg
 {
   char core[CmiMsgHeaderSizeBytes];
@@ -199,11 +198,12 @@ namespace CpuTopoDetails
 
 static nodeTopoMsg* topomsg = NULL;
 static std::map<skt_ip_t, _procInfo*> hostTable;
-// The first PE seen of each host and start binding, for the binding groups.
-static std::map<std::pair<skt_ip_t, unsigned long long>, int> bindingTable;
-// startBindingGroups[pe] is the binding group of pe's process: the same for
-// all PEs of processes on one host started on the same CPUs. NULL until the
-// gather has run. It points into the broadcast message, after nodeIDs.
+// The first process seen of each host and start binding, for the binding
+// groups.
+static std::map<std::pair<skt_ip_t, unsigned int>, int> bindingTable;
+// startBindingGroups[node] is the binding group of a process: the same for
+// processes on one host started on the same CPUs. NULL until the gather has
+// run. It points into the broadcast message, after nodeIDs.
 static int* startBindingGroups = NULL;
 
 static int cpuTopoHandlerIdx;
@@ -251,10 +251,11 @@ static void cpuTopoHandler(void* m)
   if (topomsg == NULL)
   {
     int i;
-    topomsg = (nodeTopoMsg*)CmiAlloc(sizeof(nodeTopoMsg) + 2 * CmiNumPes() * sizeof(int));
+    topomsg = (nodeTopoMsg*)CmiAlloc(sizeof(nodeTopoMsg) +
+                                     (CmiNumPes() + CmiNumNodes()) * sizeof(int));
     CmiSetHandler((char*)topomsg, cpuTopoRecvHandlerIdx);
     topomsg->nodes = (int*)((char*)topomsg + sizeof(nodeTopoMsg));
-    for (i = 0; i < 2 * CmiNumPes(); i++) topomsg->nodes[i] = -1;
+    for (i = 0; i < CmiNumPes() + CmiNumNodes(); i++) topomsg->nodes[i] = -1;
   }
   CmiAssert(topomsg != NULL);
 
@@ -284,9 +285,9 @@ static void cpuTopoHandler(void* m)
     topomsg->nodes[pe] = rec->nodeID;
     rec->rank++;
 
-    const int group =
-        bindingTable.emplace(std::make_pair(ip, proc->binding), pe).first->second;
-    topomsg->nodes[CmiNumPes() + pe] = group;
+    const int node = CmiNodeOf(pe);
+    topomsg->nodes[CmiNumPes() + node] =
+        bindingTable.try_emplace(std::make_pair(ip, proc->binding), node).first->second;
   }
 
   // printTopology(hostTable.size());
@@ -531,11 +532,9 @@ void LrtsInitCpuTopo(char** argv)
     auto proc = &msg->procs[0];
     proc->pe = CmiMyPe();
     proc->ip = myip;
-    // NCORES IS NOT BEING DEFINED
-    proc->ncores = 0;
+    proc->binding = CmiStartBindingFingerprint();
     proc->rank = 0;
     proc->nodeID = 0;
-    proc->binding = CmiStartBindingFingerprint();
     CmiReduce(msg, sizeof(hostnameMsg) + sizeof(_procInfo), combineMessage);
 
     cpuTopoSyncWait(cpuTopoSyncHandlerDone);
@@ -544,8 +543,8 @@ void LrtsInitCpuTopo(char** argv)
     {
       if (CmiMyPe() == 0)
       {
-        CmiSyncNodeBroadcastAllAndFree(sizeof(nodeTopoMsg) + 2 * CmiNumPes() * sizeof(int),
-                                       (char*)topomsg);
+        CmiSyncNodeBroadcastAllAndFree(
+            sizeof(nodeTopoMsg) + (CmiNumPes() + CmiNumNodes()) * sizeof(int), (char*)topomsg);
 
         CsdSchedulePoll();
       }
@@ -617,10 +616,11 @@ int CmiPhysicalNodeID(int pe) { return LrtsNodeOf(pe); }
 int CmiGetFirstPeOnPhysicalNode(int node) { return LrtsNodeFirst(node); }
 
 /* -1 when the gather has not run (+skip_cpu_topology, no IP address): callers
- * then know only their own process's binding. */
-int CmiStartBindingGroup(int pe)
+ * then know only their own process's binding. The gather, like the rest of
+ * this file, covers the processes of this partition only (+partitions). */
+int CmiStartBindingGroup(int node)
 {
-  return startBindingGroups != NULL ? startBindingGroups[pe] : -1;
+  return startBindingGroups != NULL ? startBindingGroups[node] : -1;
 }
 
 /* Rank of a logical node (process) among the logical nodes that share its

@@ -303,17 +303,19 @@ void CmiInitHwlocTopology(void) {
   if (binding != nullptr) hwloc_bitmap_free(binding);
 }
 
-unsigned long long CmiStartBindingFingerprint(void)
+unsigned int CmiStartBindingFingerprint(void)
 {
   if (start_binding == nullptr) return 0;
-  // FNV-1a over the CPU indices. Equal on two processes of one host only if
-  // they were started on the same CPUs, short of a 64-bit collision.
-  unsigned long long h = 14695981039346656037ULL;
+  // 32-bit FNV-1a over the CPU indices. Two processes of one host with
+  // different masks get the same value about once in 2^32 pairs; they would
+  // then count as one group, so their PEs still stay within their own masks
+  // but the group could be judged too small for its PEs.
+  unsigned int h = 2166136261u;
   for (int i = hwloc_bitmap_first(start_binding); i != -1;
        i = hwloc_bitmap_next(start_binding, i))
   {
-    h ^= (unsigned long long)i;
-    h *= 1099511628211ULL;
+    h ^= (unsigned int)i;
+    h *= 16777619u;
   }
   return h != 0 ? h : 1;
 }
@@ -592,47 +594,70 @@ static int set_auto_affinity(void)
   int numranks, myrank;
   hwloc_const_cpuset_t within = nullptr;
 
+  // The PEs of a process go within the CPUs it was started on when a
+  // launcher bound it to some of the host's CPUs (reconverse#347), and those
+  // CPUs are enough for its PEs. Processes on this host started on the same
+  // CPUs divide them, as processes divide a package below: srun
+  // --cpu-bind=sockets, Open MPI's socket binding of more than two processes,
+  // and taskset or numactl around a launcher all bind several processes
+  // alike. Without the topology gather, the group is this process alone.
+  //
+  // When the group has more PEs than CPUs, following the mask would stack
+  // PEs on one CPU, so they are placed as for a process that is not bound.
+  // Open MPI's default core binding of two processes or fewer leads here, and
+  // so does a library that binds the main thread before ConverseInit (an
+  // OpenMP runtime with OMP_PROC_BIND, MPI_Init on a network that binds).
+  // Every process of a group comes to the same decision.
+  bool use_start_binding = false;
+  int group_first = 0, group_pes = 0;
   if (start_binding != nullptr)
   {
-    // The launcher bound this process to some of the host's CPUs: its PEs go
-    // within them and nowhere else (reconverse#347). Processes on this host
-    // started on the same CPUs divide them, as processes divide a package
-    // below: Open MPI binds each process to a socket when it starts more than
-    // two, and taskset or numactl around a launcher binds them all alike.
-    // Without the topology gather, the group is this process alone.
-    const int mygroup = CmiStartBindingGroup(CmiMyPe());
+    const int mygroup = CmiStartBindingGroup(CmiMyNode());
     const int mynode = CmiMyNode();
-    int first = 0, pes = 0, processes = 0;
+    int processes = 0;
     for (int n = 0; n < CmiNumNodes(); n++)
     {
-      if (n != mynode && (mygroup < 0 || CmiStartBindingGroup(CmiNodeFirst(n)) != mygroup))
+      if (n != mynode && (mygroup < 0 || CmiStartBindingGroup(n) != mygroup))
         continue;
-      if (n < mynode) first += CmiNodeSize(n);
-      pes += CmiNodeSize(n);
+      if (n < mynode) group_first += CmiNodeSize(n);
+      group_pes += CmiNodeSize(n);
       ++processes;
     }
 
-    obj = hwloc_get_root_obj(topology);
-    within = start_binding;
-    numranks = pes;
-    myrank = first + CmiMyRank();
-
     const int cpus = hwloc_bitmap_weight(start_binding);
-    if (CmiMyRank() == 0 && pes > cpus)
+    use_start_binding = group_pes <= cpus;
+
+    // One line for the run, from PE 0's process; +showcpuaffinity shows
+    // where every PE went.
+    if (CmiMyPe() == 0)
     {
       char *str;
       hwloc_bitmap_list_asprintf(&str, start_binding);
-      if (processes == 1)
-        CmiPrintf("Reconverse> WARNING: +setcpuaffinity: process %d has %d PEs but was started "
-                  "on %d CPU(s) (%s), so some of its PEs share a CPU.\n",
-                  mynode, pes, cpus, str);
+      if (use_start_binding)
+        CmiPrintf("Reconverse> +setcpuaffinity: each process's PEs are placed within the CPUs it "
+                  "was started on (process 0: %s)\n",
+                  str);
+      else if (processes == 1)
+        CmiPrintf("Reconverse> +setcpuaffinity: process 0 has %d PEs but was started on %d CPU(s) "
+                  "(%s), so its PEs are placed as if it were not bound. (Open MPI's mpirun binds "
+                  "each process to one core when it starts two or fewer; OMP_PROC_BIND binds the "
+                  "main thread.)\n",
+                  group_pes, cpus, str);
       else
-        CmiPrintf("Reconverse> WARNING: +setcpuaffinity: process %d and %d other process(es) "
-                  "were started on the same %d CPU(s) (%s) and have %d PEs between them, so "
-                  "some PEs share a CPU.\n",
-                  mynode, processes - 1, cpus, str, pes);
+        CmiPrintf("Reconverse> +setcpuaffinity: process 0 and %d other process(es) were started on "
+                  "the same %d CPU(s) (%s), fewer than their %d PEs, so their PEs are placed as "
+                  "if they were not bound.\n",
+                  processes - 1, cpus, str, group_pes);
       free(str);
     }
+  }
+
+  if (use_start_binding)
+  {
+    obj = hwloc_get_root_obj(topology);
+    within = start_binding;
+    numranks = group_pes;
+    myrank = group_first + CmiMyRank();
   }
   else if (nodes_on_host > 1 && package_count > 1)
   {
@@ -739,13 +764,6 @@ void CmiInitCPUAffinity(char **argv) {
      if (pemap!=NULL)
        CmiPrintf("Charm++> cpuaffinity PE-core map (%s): %s\n",
            pemap_logical_flag ? "logical indices" : "OS indices", pemap);
-     else if (start_binding != nullptr) {
-       char *str;
-       hwloc_bitmap_list_asprintf(&str, start_binding);
-       CmiPrintf("Reconverse> +setcpuaffinity: each process's PEs are placed within "
-                 "the CPUs it was started on (process 0: %s)\n", str);
-       free(str);
-     }
     }
     // If no pemap provided (+setcpuaffinity) make sure topology is ready
     if (pemap == NULL) CmiInitCPUTopology(argv);
@@ -966,7 +984,7 @@ void CmiInitCPUAffinity(char **argv) {
 void CmiCheckAffinity(void) {}
 
 // Without hwloc there is no binding to read; every process counts as unbound.
-unsigned long long CmiStartBindingFingerprint(void) { return 0; }
+unsigned int CmiStartBindingFingerprint(void) { return 0; }
 
 // Declared unconditionally in converse.h too. Binding is unsupported without
 // hwloc, which the -1 says, as in classic Converse's unsupported platforms.

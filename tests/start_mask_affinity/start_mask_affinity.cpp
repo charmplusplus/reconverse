@@ -12,14 +12,20 @@
 // skipped (exit 77).
 //
 // Every PE calls CmiInitCPUAffinity, which is given +setcpuaffinity, and
-// reports its CPU, its host and its process's mask to PE 0. PE 0 checks that:
-//   - every PE is bound to exactly one CPU inside its process's mask;
-//   - among processes on one host with the same mask, PEs share a CPU only
-//     when there are more PEs than CPUs, and then no CPU has more than its
-//     share.
-// Processes started with the same mask divide it: Open MPI binds each
-// process to a whole socket when it starts more than two, and
-// --last-cpus gives every process of a run the same mask.
+// reports its CPU, its host and its process's mask to PE 0. PE 0 groups the
+// PEs of processes on one host started on the same CPUs, and checks that
+// every PE is bound to exactly one CPU and, for each group:
+//   - with no more PEs than CPUs in the mask, every PE is inside the mask and
+//     no two share a CPU;
+//   - with more PEs than CPUs, the PEs are placed as if the processes were
+//     not bound: no CPU has more than its share of the CPUs the processes had
+//     before --last-cpus.
+// Processes started with the same mask divide it: Open MPI binds each process
+// to a whole socket when it starts more than two, and --last-cpus gives every
+// process of a run the same mask.
+//
+// A failure ends the run on every process (CmiExit(1)), so that a launcher
+// that does not stop the others when one fails still returns.
 //
 // Without sched_getaffinity (macOS, Windows) there is nothing to check, and
 // the test only checks that the run starts and exits.
@@ -44,6 +50,7 @@
 
 #if START_MASK_CHECK
 static cpu_set_t processMask; // the process's mask in main(), after --last-cpus
+static cpu_set_t launchMask;  // the process's mask in main(), before --last-cpus
 
 static std::string maskString(const cpu_set_t &mask) {
   std::string s;
@@ -72,7 +79,8 @@ struct Report {
   int cpu;   // the first of them
   char host[64];
 #if START_MASK_CHECK
-  cpu_set_t mask; // the PE's process's mask in main()
+  cpu_set_t mask;       // the PE's process's mask in main()
+  cpu_set_t launchMask; // the same, before --last-cpus narrowed it
 #endif
 };
 
@@ -88,52 +96,73 @@ static std::vector<Report> received; // PE 0 only
 static void check_and_exit() {
 #if START_MASK_CHECK
   int failures = 0;
-  // PEs of processes on one host with the same mask, by CPU.
-  std::map<std::pair<std::string, std::string>, std::map<int, int>> groups;
+  struct Group {
+    cpu_set_t mask;    // the processes' mask
+    cpu_set_t launch;  // the union of their masks before --last-cpus
+    std::map<int, int> perCpu; // PEs bound to each CPU
+    int pes = 0;
+  };
+  // PEs of processes on one host with the same mask.
+  std::map<std::pair<std::string, std::string>, Group> groups;
   for (const Report &r : received) {
-    const std::string mask = maskString(r.mask);
-    if (r.ncpus != 1 || !CPU_ISSET(r.cpu, &r.mask)) {
+    if (r.ncpus != 1) {
       fprintf(stderr,
               "start_mask_affinity: PE %d (process %d on %s) is bound to %d "
-              "CPU(s) starting at %d; its process started on CPUs %s\n",
-              r.pe, r.node, r.host, r.ncpus, r.cpu, mask.c_str());
+              "CPUs, not one\n",
+              r.pe, r.node, r.host, r.ncpus);
       failures++;
       continue;
     }
-    groups[std::make_pair(std::string(r.host), mask)][r.cpu]++;
+    Group &g = groups[std::make_pair(std::string(r.host), maskString(r.mask))];
+    if (g.pes == 0) {
+      g.mask = r.mask;
+      CPU_ZERO(&g.launch);
+    }
+    CPU_OR(&g.launch, &g.launch, &r.launchMask);
+    g.perCpu[r.cpu]++;
+    g.pes++;
   }
-  for (const auto &g : groups) {
-    int pes = 0;
-    for (const auto &c : g.second)
-      pes += c.second;
-    cpu_set_t mask;
-    CPU_ZERO(&mask);
-    for (const Report &r : received)
-      if (g.first.first == r.host && g.first.second == maskString(r.mask)) {
-        mask = r.mask;
-        break;
+  for (const auto &entry : groups) {
+    const std::string &host = entry.first.first;
+    const std::string &mask = entry.first.second;
+    const Group &g = entry.second;
+    const int ncpus = CPU_COUNT(&g.mask);
+    // Enough CPUs: the PEs stay in the mask, one per CPU. Too few: they are
+    // placed as if the processes were not bound, over the CPUs they started
+    // with before --last-cpus.
+    const bool inMask = g.pes <= ncpus;
+    const int spread = inMask ? ncpus : CPU_COUNT(&g.launch);
+    const int share = (g.pes + spread - 1) / spread;
+    for (const auto &c : g.perCpu) {
+      if (inMask && !CPU_ISSET(c.first, &g.mask)) {
+        fprintf(stderr,
+                "start_mask_affinity: on %s, %d PE(s) of processes started "
+                "on CPUs %s are bound to CPU %d, outside them\n",
+                host.c_str(), c.second, mask.c_str(), c.first);
+        failures++;
       }
-    const int ncpus = CPU_COUNT(&mask);
-    const int share = (pes + ncpus - 1) / ncpus;
-    for (const auto &c : g.second)
       if (c.second > share) {
         fprintf(stderr,
                 "start_mask_affinity: on %s, %d PEs of processes started on "
                 "CPUs %s are bound to CPU %d; %d PEs on %d CPUs allow at "
                 "most %d per CPU\n",
-                g.first.first.c_str(), c.second, g.first.second.c_str(),
-                c.first, pes, ncpus, share);
+                host.c_str(), c.second, mask.c_str(), c.first, g.pes, spread,
+                share);
         failures++;
       }
-    printf("start_mask_affinity: %s, CPUs %s: %d PEs on %zu distinct CPUs\n",
-           g.first.first.c_str(), g.first.second.c_str(), pes,
-           g.second.size());
+    }
+    printf("start_mask_affinity: %s, CPUs %s: %d PEs on %zu distinct CPUs%s\n",
+           host.c_str(), mask.c_str(), g.pes, g.perCpu.size(),
+           inMask ? "" : " (more PEs than CPUs: placed as if not bound)");
   }
-  if (failures != 0)
-    CmiAbort("start_mask_affinity: %d placement error(s); see above",
-             failures);
-  printf("start_mask_affinity: all %d PEs are bound inside their process's "
-         "CPUs\n",
+  if (failures != 0) {
+    fprintf(stderr, "start_mask_affinity: %d placement error(s)\n", failures);
+    fflush(stdout);
+    fflush(stderr);
+    CmiExit(1); // every PE aborts
+    return;
+  }
+  printf("start_mask_affinity: all %d PEs are placed as expected\n",
          CmiNumPes());
 #else
   printf("start_mask_affinity: no per-thread CPU masks on this platform; %d "
@@ -189,6 +218,7 @@ static void mymain(int argc, char **argv) {
   if (gethostname(m->host, sizeof(m->host) - 1) != 0)
     strcpy(m->host, "unknown");
   m->mask = processMask;
+  m->launchMask = launchMask;
 #endif
   CmiSetHandler(m, CpvAccess(reportIdx));
   CmiSyncSendAndFree(0, sizeof(Report), m);
@@ -211,6 +241,7 @@ int main(int argc, char **argv) {
     perror("start_mask_affinity: sched_getaffinity");
     return 1;
   }
+  launchMask = processMask;
   if (last > 0) {
     if (CPU_COUNT(&processMask) <= last) {
       printf("start_mask_affinity: skipped: the process has %d CPUs (%s), so "
