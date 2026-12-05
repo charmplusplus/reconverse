@@ -202,6 +202,15 @@ public:
 //
 // Order is ticket order: FIFO per producer, and across producers in the order
 // their tickets were taken. Only the owning PE may call pop, empty and size.
+//
+// push, pop and empty keep only the common case inline (a ticket and a store;
+// a load and a store), since CmiPushPE and the scheduler loops inline them.
+// The segment boundary and the per-producer queue are out of line, so that
+// those callers stay small and their speed does not depend on where the
+// compiler happens to place them. The per-producer pointer, which every push
+// reads, is on the producers' line and not the consumer's: a push from
+// another thread would otherwise take the line the consumer writes on every
+// pop.
 template <typename MessageType>
 class ThreadQueue {
     static_assert(std::is_pointer<MessageType>::value,
@@ -222,6 +231,7 @@ class ThreadQueue {
     };
 
     alignas(CMI_CACHE_LINE_SIZE) std::atomic<Segment *> tailSeg; // producers start here
+    const std::unique_ptr<AtomicAccessControl<MessageType>> perProducer; // set once
     alignas(CMI_CACHE_LINE_SIZE) std::atomic<Segment *> pool[kPoolSlots];
     alignas(CMI_CACHE_LINE_SIZE) std::atomic<Segment *> allSegs{nullptr};
     // consumer only
@@ -229,7 +239,6 @@ class ThreadQueue {
     std::atomic<MessageType> *headEnd; // &headSeg->slots[kSegSize], never filled
     Segment *headSeg = nullptr;
     std::vector<Segment *> spare; // drained segments the pool had no entry for
-    std::unique_ptr<AtomicAccessControl<MessageType>> perProducer;
 
     Segment *allocate() {
         Segment *s = new Segment;
@@ -265,7 +274,7 @@ class ThreadQueue {
     }
 
     // At headEnd: move to the next segment if one is linked.
-    bool advance() {
+    CMI_NOINLINE bool advance() {
         Segment *n = headSeg->next.load(std::memory_order_acquire);
         if (n == nullptr) return false;
         Segment *done = headSeg;
@@ -277,22 +286,58 @@ class ThreadQueue {
     }
 
     MessageType take() {
+        MessageType m = headSlot->load(std::memory_order_acquire);
+        if (m == nullptr) {
+            // the next segment's first slot, if one is linked
+            if (CMI_LIKELY(headSlot != headEnd) || !advance()) return nullptr;
+            m = headSlot->load(std::memory_order_acquire);
+            if (m == nullptr) return nullptr;
+        }
+        headSlot->store(nullptr, std::memory_order_relaxed);
+        ++headSlot;
+        return m;
+    }
+
+    // s was full or closed when this producer's ticket t on it came back
+    CMI_NOINLINE void pushPastEnd(MessageType message, Segment *s, uint64_t t) {
+        QueueBackoff backoff;
         for (;;) {
-            MessageType m = headSlot->load(std::memory_order_acquire);
-            if (m != nullptr) {
-                headSlot->store(nullptr, std::memory_order_relaxed);
-                ++headSlot;
-                return m;
+            if (t == kSegSize) {
+                // s is full and this producer links the next segment, which
+                // stays closed until it is linked (rules 2 and 3)
+                Segment *n = claim();
+                tailSeg.store(n, std::memory_order_release);
+                s->next.store(n, std::memory_order_release);
+                n->tail.store(0, std::memory_order_release);
+            } else {
+                // s is full or closed. Wait while tailSeg is s and s's
+                // counter is past kSegSize: either a producer holds ticket
+                // kSegSize and will move tailSeg on, or s is closed and its
+                // claimer will open it. A counter at kSegSize or below means
+                // s has opened again since this producer's ticket, so it
+                // tries again.
+                while (tailSeg.load(std::memory_order_acquire) == s &&
+                       s->tail.load(std::memory_order_relaxed) > kSegSize)
+                    backoff.wait();
             }
-            if (headSlot != headEnd || !advance()) return nullptr;
+            s = tailSeg.load(std::memory_order_acquire);
+            t = s->tail.fetch_add(1, std::memory_order_acq_rel);
+            if (t < kSegSize) {
+                s->slots[t].store(message, std::memory_order_release);
+                return;
+            }
         }
     }
 
+    CMI_NOINLINE void perProducerPush(MessageType message) { perProducer->push(message); }
+    CMI_NOINLINE QueueResult<MessageType> perProducerPop() { return perProducer->pop_result(); }
+    CMI_NOINLINE bool perProducerEmpty() { return perProducer->empty(); }
+
 public:
-    explicit ThreadQueue(bool perProducerQueue = false) {
+    explicit ThreadQueue(bool perProducerQueue = false)
+        : perProducer(perProducerQueue ? new AtomicAccessControl<MessageType>() : nullptr) {
         for (auto &p : pool) p.store(nullptr, std::memory_order_relaxed);
         if (perProducerQueue) {
-            perProducer.reset(new AtomicAccessControl<MessageType>());
             tailSeg.store(nullptr, std::memory_order_relaxed);
             headSlot = headEnd = nullptr;
             return;
@@ -315,49 +360,30 @@ public:
     }
 
     void push(MessageType message) {
-        if (message == nullptr) CmiAbort("ThreadQueue: null message pushed");
-        if (perProducer) { perProducer->push(message); return; }
-        QueueBackoff backoff;
-        for (;;) {
-            Segment *s = tailSeg.load(std::memory_order_acquire);
-            uint64_t t = s->tail.fetch_add(1, std::memory_order_acq_rel);
-            if (t < kSegSize) {
-                s->slots[t].store(message, std::memory_order_release);
-                return;
-            }
-            if (t == kSegSize) {
-                // s is full and this producer links the next segment, which
-                // stays closed until it is linked (rules 2 and 3)
-                Segment *n = claim();
-                tailSeg.store(n, std::memory_order_release);
-                s->next.store(n, std::memory_order_release);
-                n->tail.store(0, std::memory_order_release);
-                continue;
-            }
-            // s is full or closed. Wait while tailSeg is s and s's counter is
-            // past kSegSize: either a producer holds ticket kSegSize and will
-            // move tailSeg on, or s is closed and its claimer will open it.
-            // A counter at kSegSize or below means s has opened again since
-            // this producer's ticket, so it tries again.
-            while (tailSeg.load(std::memory_order_acquire) == s &&
-                   s->tail.load(std::memory_order_relaxed) > kSegSize)
-                backoff.wait();
+        if (CMI_UNLIKELY(message == nullptr)) CmiAbort("ThreadQueue: null message pushed");
+        if (CMI_UNLIKELY(perProducer != nullptr)) { perProducerPush(message); return; }
+        Segment *s = tailSeg.load(std::memory_order_acquire);
+        uint64_t t = s->tail.fetch_add(1, std::memory_order_acq_rel);
+        if (CMI_LIKELY(t < kSegSize)) {
+            s->slots[t].store(message, std::memory_order_release);
+            return;
         }
+        pushPastEnd(message, s, t);
     }
 
     QueueResult<MessageType> pop() {
-        if (perProducer) return perProducer->pop_result();
+        if (CMI_UNLIKELY(perProducer != nullptr)) return perProducerPop();
         MessageType m = take();
         if (m == nullptr) return std::nullopt;
         return QueueResult<MessageType>(m);
     }
 
     bool empty() {
-        if (perProducer) return perProducer->empty();
-        for (;;) {
-            if (headSlot->load(std::memory_order_acquire) != nullptr) return false;
-            if (headSlot != headEnd || !advance()) return true;
-        }
+        if (CMI_UNLIKELY(perProducer != nullptr)) return perProducerEmpty();
+        if (headSlot->load(std::memory_order_acquire) != nullptr) return false;
+        // the next segment's first slot, if one is linked
+        if (CMI_LIKELY(headSlot != headEnd) || !advance()) return true;
+        return headSlot->load(std::memory_order_acquire) == nullptr;
     }
 
     // An estimate, for the randomized scheduler's drain: tickets handed out
