@@ -1,35 +1,41 @@
 // +setcpuaffinity places each process's PEs within the CPUs the process was
-// started on (reconverse#347). When a launcher binds the processes (srun
-// --cpu-bind, taskset, numactl, mpirun), it has already chosen those CPUs.
-// Before this, the PEs were spread over every CPU of the host the job may
-// use, so they could land outside their process's CPUs, on CPUs given to
-// another process.
+// started on (reconverse#347), when those CPUs are on enough cores for them.
+// When a launcher binds the processes (srun --cpu-bind, taskset, numactl,
+// mpirun), it has already chosen those CPUs. Before this, the PEs were spread
+// over every CPU of the host the job may use, so they could land outside
+// their process's CPUs, on CPUs given to another process.
 //
-// main() can first narrow its own mask, as taskset would: --last-cpus N binds
-// the process to the last N CPUs of the mask it started with. The last ones,
-// because placement over the whole host starts from the first ones. If the
-// process has N CPUs or fewer, N would not narrow anything, and the run is
-// skipped (exit 77).
+// main() can first narrow its own mask, as taskset would, to CPUs on the last
+// N cores of the host, as hwloc sees the host (a cgroup limits it):
+//   --cores N        the last hardware thread of each of those cores;
+//   --whole-cores N  every hardware thread of those cores.
+// The last cores and the last thread of each, because placement over the
+// whole host starts from the first ones. Every process of a run on one host
+// narrows to the same CPUs, whatever masks the launcher gave them. When that
+// would leave the whole host, the run is skipped (exit 77). hwloc reads
+// HWLOC_XMLFILE, so with HWLOC_THISSYSTEM=1 a host without hardware threads
+// can stand in for one with them.
 //
 // Every PE calls CmiInitCPUAffinity, which is given +setcpuaffinity, and
-// reports its CPU, its host and its process's mask to PE 0. PE 0 groups the
-// PEs of processes on one host started on the same CPUs, and checks that
-// every PE is bound to exactly one CPU and, for each group:
-//   - with no more PEs than CPUs in the mask, every PE is inside the mask and
-//     no two share a CPU;
-//   - with more PEs than CPUs, the PEs are placed as if the processes were
-//     not bound: no CPU has more than its share of the CPUs the processes had
-//     before --last-cpus.
-// Processes started with the same mask divide it: Open MPI binds each process
-// to a whole socket when it starts more than two, and --last-cpus gives every
-// process of a run the same mask.
+// reports its CPU, its core, its host and its process's mask to PE 0. PE 0
+// groups the PEs of processes on one host started on the same CPUs, and
+// checks that every PE is bound to exactly one CPU and, for each group:
+//   - with no more PEs than cores in the mask (a core counts once however
+//     many of its hardware threads the mask holds), every PE is inside the
+//     mask and no two share a core;
+//   - with more PEs than that, the PEs are placed as if the processes were
+//     not bound: no core and no CPU has more than its share of the cores and
+//     CPUs the processes had before narrowing.
+// Cores are told apart by their first CPU, which is the same in every
+// process on a host.
 //
 // A failure ends the run on every process (CmiExit(1)), so that a launcher
 // that does not stop the others when one fails still returns.
 //
-// Without sched_getaffinity (macOS, Windows) there is nothing to check, and
-// the test only checks that the run starts and exits.
+// Without sched_getaffinity (macOS, Windows) or hwloc there is nothing to
+// check, and the test only checks that the run starts and exits.
 #include "converse.h"
+#include "converse_config.h" // RECONVERSE_ENABLE_CPU_AFFINITY; converse.h does not expose it
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,15 +48,41 @@
 #include <sched.h>
 #include <unistd.h>
 #endif
-#if defined(__linux__) && defined(CPU_SETSIZE)
+#if defined(__linux__) && defined(CPU_SETSIZE) &&                              \
+    defined(RECONVERSE_ENABLE_CPU_AFFINITY)
 #define START_MASK_CHECK 1
+#include "hwloc.h"
 #else
 #define START_MASK_CHECK 0
 #endif
 
 #if START_MASK_CHECK
-static cpu_set_t processMask; // the process's mask in main(), after --last-cpus
-static cpu_set_t launchMask;  // the process's mask in main(), before --last-cpus
+static hwloc_topology_t topo;
+static cpu_set_t processMask; // the process's mask in main(), after narrowing
+static cpu_set_t launchMask;  // the same, before narrowing
+static cpu_set_t launchCores; // the first CPU of each core of launchMask
+static int maskCores;         // cores holding a CPU of processMask
+
+// The core holding OS CPU `cpu`, named by its first CPU; the CPU itself when
+// hwloc knows no core for it.
+static int coreOf(int cpu) {
+  hwloc_obj_t pu = hwloc_get_pu_obj_by_os_index(topo, (unsigned)cpu);
+  hwloc_obj_t core =
+      pu != nullptr ? hwloc_get_ancestor_obj_by_type(topo, HWLOC_OBJ_CORE, pu)
+                    : nullptr;
+  return core != nullptr && core->cpuset != nullptr
+             ? hwloc_bitmap_first(core->cpuset)
+             : cpu;
+}
+
+static cpu_set_t coresOf(const cpu_set_t &mask) {
+  cpu_set_t cores;
+  CPU_ZERO(&cores);
+  for (int c = 0; c < CPU_SETSIZE; c++)
+    if (CPU_ISSET(c, &mask))
+      CPU_SET(coreOf(c), &cores);
+  return cores;
+}
 
 static std::string maskString(const cpu_set_t &mask) {
   std::string s;
@@ -77,10 +109,13 @@ struct Report {
   int node;
   int ncpus; // CPUs the PE's thread is bound to
   int cpu;   // the first of them
+  int core;  // the core holding cpu, named by its first CPU
+  int maskCores; // cores holding a CPU of mask
   char host[64];
 #if START_MASK_CHECK
-  cpu_set_t mask;       // the PE's process's mask in main()
-  cpu_set_t launchMask; // the same, before --last-cpus narrowed it
+  cpu_set_t mask;        // the PE's process's mask in main()
+  cpu_set_t launchMask;  // the same, before narrowing
+  cpu_set_t launchCores; // the first CPU of each core of launchMask
 #endif
 };
 
@@ -97,9 +132,12 @@ static void check_and_exit() {
 #if START_MASK_CHECK
   int failures = 0;
   struct Group {
-    cpu_set_t mask;    // the processes' mask
-    cpu_set_t launch;  // the union of their masks before --last-cpus
-    std::map<int, int> perCpu; // PEs bound to each CPU
+    cpu_set_t mask;        // the processes' mask
+    cpu_set_t launch;      // the union of their masks before narrowing
+    cpu_set_t launchCores; // the cores of launch, by first CPU
+    int maskCores = 0;
+    std::map<int, int> perCpu;  // PEs bound to each CPU
+    std::map<int, int> perCore; // PEs bound to each core
     int pes = 0;
   };
   // PEs of processes on one host with the same mask.
@@ -116,23 +154,28 @@ static void check_and_exit() {
     Group &g = groups[std::make_pair(std::string(r.host), maskString(r.mask))];
     if (g.pes == 0) {
       g.mask = r.mask;
+      g.maskCores = r.maskCores;
       CPU_ZERO(&g.launch);
+      CPU_ZERO(&g.launchCores);
     }
     CPU_OR(&g.launch, &g.launch, &r.launchMask);
+    CPU_OR(&g.launchCores, &g.launchCores, &r.launchCores);
     g.perCpu[r.cpu]++;
+    g.perCore[r.core]++;
     g.pes++;
   }
   for (const auto &entry : groups) {
     const std::string &host = entry.first.first;
     const std::string &mask = entry.first.second;
     const Group &g = entry.second;
-    const int ncpus = CPU_COUNT(&g.mask);
-    // Enough CPUs: the PEs stay in the mask, one per CPU. Too few: they are
-    // placed as if the processes were not bound, over the CPUs they started
-    // with before --last-cpus.
-    const bool inMask = g.pes <= ncpus;
-    const int spread = inMask ? ncpus : CPU_COUNT(&g.launch);
-    const int share = (g.pes + spread - 1) / spread;
+    // Enough cores: the PEs stay in the mask, one per core. Too few: they
+    // are placed as if the processes were not bound, over the CPUs they had
+    // before narrowing.
+    const bool inMask = g.pes <= g.maskCores;
+    const int cores = inMask ? g.maskCores : CPU_COUNT(&g.launchCores);
+    const int cpus = inMask ? CPU_COUNT(&g.mask) : CPU_COUNT(&g.launch);
+    const int coreShare = (g.pes + cores - 1) / cores;
+    const int cpuShare = (g.pes + cpus - 1) / cpus;
     for (const auto &c : g.perCpu) {
       if (inMask && !CPU_ISSET(c.first, &g.mask)) {
         fprintf(stderr,
@@ -141,19 +184,31 @@ static void check_and_exit() {
                 host.c_str(), c.second, mask.c_str(), c.first);
         failures++;
       }
-      if (c.second > share) {
+      if (c.second > cpuShare) {
         fprintf(stderr,
                 "start_mask_affinity: on %s, %d PEs of processes started on "
                 "CPUs %s are bound to CPU %d; %d PEs on %d CPUs allow at "
                 "most %d per CPU\n",
-                host.c_str(), c.second, mask.c_str(), c.first, g.pes, spread,
-                share);
+                host.c_str(), c.second, mask.c_str(), c.first, g.pes, cpus,
+                cpuShare);
         failures++;
       }
     }
-    printf("start_mask_affinity: %s, CPUs %s: %d PEs on %zu distinct CPUs%s\n",
-           host.c_str(), mask.c_str(), g.pes, g.perCpu.size(),
-           inMask ? "" : " (more PEs than CPUs: placed as if not bound)");
+    for (const auto &c : g.perCore) {
+      if (c.second > coreShare) {
+        fprintf(stderr,
+                "start_mask_affinity: on %s, %d PEs of processes started on "
+                "CPUs %s are bound to core %d; %d PEs on %d cores allow at "
+                "most %d per core\n",
+                host.c_str(), c.second, mask.c_str(), c.first, g.pes, cores,
+                coreShare);
+        failures++;
+      }
+    }
+    printf("start_mask_affinity: %s, CPUs %s (%d core(s)): %d PEs on %zu "
+           "distinct cores%s\n",
+           host.c_str(), mask.c_str(), g.maskCores, g.pes, g.perCore.size(),
+           inMask ? "" : " (more PEs than cores: placed as if not bound)");
   }
   if (failures != 0) {
     fprintf(stderr, "start_mask_affinity: %d placement error(s)\n", failures);
@@ -165,8 +220,8 @@ static void check_and_exit() {
   printf("start_mask_affinity: all %d PEs are placed as expected\n",
          CmiNumPes());
 #else
-  printf("start_mask_affinity: no per-thread CPU masks on this platform; %d "
-         "PEs started\n",
+  printf("start_mask_affinity: no per-thread CPU masks or no hwloc on this "
+         "platform; %d PEs started\n",
          CmiNumPes());
 #endif
   printf("All tests passed\n");
@@ -215,21 +270,29 @@ static void mymain(int argc, char **argv) {
   for (int c = 0; c < CPU_SETSIZE && m->cpu < 0; c++)
     if (CPU_ISSET(c, &mine))
       m->cpu = c;
+  m->core = coreOf(m->cpu);
+  m->maskCores = maskCores;
   if (gethostname(m->host, sizeof(m->host) - 1) != 0)
     strcpy(m->host, "unknown");
   m->mask = processMask;
   m->launchMask = launchMask;
+  m->launchCores = launchCores;
 #endif
   CmiSetHandler(m, CpvAccess(reportIdx));
   CmiSyncSendAndFree(0, sizeof(Report), m);
 }
 
 int main(int argc, char **argv) {
-  // --last-cpus N is ours, not Converse's: take it out of argv first.
+  // --cores N and --whole-cores N are ours, not Converse's: take them out of
+  // argv first.
   int last = 0;
+  bool wholeCores = false;
   for (int i = 1; i < argc; i++) {
-    if (strcmp(argv[i], "--last-cpus") == 0 && i + 1 < argc) {
+    const bool cores = strcmp(argv[i], "--cores") == 0;
+    const bool whole = strcmp(argv[i], "--whole-cores") == 0;
+    if ((cores || whole) && i + 1 < argc) {
       last = atoi(argv[i + 1]);
+      wholeCores = whole;
       for (int j = i; j + 2 <= argc; j++)
         argv[j] = argv[j + 2];
       argc -= 2;
@@ -237,36 +300,56 @@ int main(int argc, char **argv) {
     }
   }
 #if START_MASK_CHECK
+  if (hwloc_topology_init(&topo) != 0 || hwloc_topology_load(topo) != 0) {
+    fprintf(stderr, "start_mask_affinity: hwloc could not load the topology\n");
+    return 1;
+  }
+  // The host's cores, by first CPU, each with its CPUs in OS order.
+  hwloc_const_cpuset_t root = hwloc_get_root_obj(topo)->cpuset;
+  std::map<int, std::vector<int>> hostCoreCpus;
+  for (int c = hwloc_bitmap_first(root); c != -1; c = hwloc_bitmap_next(root, c))
+    hostCoreCpus[coreOf(c)].push_back(c);
+  const int hostCores = (int)hostCoreCpus.size();
+  const int hostCpus = hwloc_bitmap_weight(root);
+
   if (sched_getaffinity(0, sizeof(processMask), &processMask) != 0) {
     perror("start_mask_affinity: sched_getaffinity");
     return 1;
   }
   launchMask = processMask;
+  launchCores = coresOf(launchMask);
   if (last > 0) {
-    if (CPU_COUNT(&processMask) <= last) {
-      printf("start_mask_affinity: skipped: the process has %d CPUs (%s), so "
-             "the last %d are not a subset\n",
-             CPU_COUNT(&processMask), maskString(processMask).c_str(), last);
-      return 77;
-    }
     cpu_set_t narrowed;
     CPU_ZERO(&narrowed);
     int kept = 0;
-    for (int c = CPU_SETSIZE - 1; c >= 0 && kept < last; c--)
-      if (CPU_ISSET(c, &processMask)) {
-        CPU_SET(c, &narrowed);
-        kept++;
-      }
+    for (auto it = hostCoreCpus.rbegin(); it != hostCoreCpus.rend() && kept < last;
+         ++it, ++kept) {
+      if (wholeCores)
+        for (int c : it->second)
+          CPU_SET(c, &narrowed);
+      else
+        CPU_SET(it->second.back(), &narrowed);
+    }
+    if (kept < last || CPU_COUNT(&narrowed) == hostCpus) {
+      printf("start_mask_affinity: skipped: the host has %d core(s) and %d "
+             "CPU(s), so narrowing to %s of its last %d cores %s\n",
+             hostCores, hostCpus, wholeCores ? "every CPU" : "one CPU of each",
+             last, kept < last ? "is not possible" : "would leave the whole host");
+      return 77;
+    }
     if (sched_setaffinity(0, sizeof(narrowed), &narrowed) != 0) {
       perror("start_mask_affinity: sched_setaffinity");
       return 1;
     }
     processMask = narrowed;
   }
+  const cpu_set_t maskCoreSet = coresOf(processMask);
+  maskCores = CPU_COUNT(&maskCoreSet);
 #else
+  (void)wholeCores;
   if (last > 0) {
-    printf("start_mask_affinity: skipped: no per-thread CPU masks on this "
-           "platform\n");
+    printf("start_mask_affinity: skipped: no per-thread CPU masks or no hwloc "
+           "on this platform\n");
     return 77;
   }
 #endif

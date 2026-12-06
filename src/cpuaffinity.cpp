@@ -61,8 +61,9 @@ static hwloc_topology_t topology, legacy_topology;
 // holds: a launcher bound it (srun --cpu-bind, taskset, numactl, mpirun's
 // binding). nullptr when the process may use every CPU of the topology, or
 // when the platform cannot say. +setcpuaffinity places the process's PEs
-// only within these CPUs (reconverse#347). Set in CmiInitHwlocTopology on the
-// main thread before the PE threads exist, and never changed afterwards.
+// within these CPUs when they are on enough cores (reconverse#347). Set in
+// CmiInitHwlocTopology on the main thread before the PE threads exist, and
+// never changed afterwards.
 static hwloc_cpuset_t start_binding = nullptr;
 
 int CmiNumCores(void)
@@ -476,7 +477,10 @@ static int set_default_affinity(void){
  *
  * Given a cpuset `within`, the function skips every child that holds none of
  * its CPUs, so the round robin runs over the part of the tree that holds them
- * and returns only PUs in `within`.
+ * and returns only PUs in `within`. When the container is not itself the
+ * parent of the cores (the root is not, on a host with packages), it takes a
+ * PU from every core that `within` touches before a second PU of any, so
+ * with no more ranks than those cores, every rank gets a core of its own.
  */
 static std::vector<hwloc_obj_t> getPUListForAutoAffinity(hwloc_obj_t container, unsigned int numranks,
                                                          hwloc_const_cpuset_t within = nullptr)
@@ -543,6 +547,19 @@ static std::vector<hwloc_obj_t> getPUListForAutoAffinity(hwloc_obj_t container, 
   return pu_list;
 }
 
+// The cores that hold the CPUs in `set`. A core counts once however many of
+// its hardware threads `set` holds, even one. Without core objects in the
+// topology, the CPUs themselves are counted.
+static int coresCovering(hwloc_const_cpuset_t set)
+{
+  int cores = 0;
+  for (hwloc_obj_t core = hwloc_get_next_obj_covering_cpuset_by_type(topology, set, HWLOC_OBJ_CORE, nullptr);
+       core != nullptr;
+       core = hwloc_get_next_obj_covering_cpuset_by_type(topology, set, HWLOC_OBJ_CORE, core))
+    ++cores;
+  return cores > 0 ? cores : hwloc_bitmap_weight(set);
+}
+
 // Counts logical nodes (processes) sharing this process's physical node, and this
 // process's rank among them (ordered by node index). Every physical node is treated
 // as running only worker PEs, since reconverse has no separate communication thread.
@@ -596,17 +613,21 @@ static int set_auto_affinity(void)
 
   // The PEs of a process go within the CPUs it was started on when a
   // launcher bound it to some of the host's CPUs (reconverse#347), and those
-  // CPUs are enough for its PEs. Processes on this host started on the same
-  // CPUs divide them, as processes divide a package below: srun
+  // CPUs are on enough cores for its PEs. Processes on this host started on
+  // the same CPUs divide them, as processes divide a package below: srun
   // --cpu-bind=sockets, Open MPI's socket binding of more than two processes,
   // and taskset or numactl around a launcher all bind several processes
   // alike. Without the topology gather, the group is this process alone.
   //
-  // When the group has more PEs than CPUs, following the mask would stack
-  // PEs on one CPU, so they are placed as for a process that is not bound.
-  // Open MPI's default core binding of two processes or fewer leads here, and
-  // so does a library that binds the main thread before ConverseInit (an
-  // OpenMP runtime with OMP_PROC_BIND, MPI_Init on a network that binds).
+  // When the group has more PEs than the mask has cores, following the mask
+  // would put two PEs on one core, so they are placed as for a process that
+  // is not bound. Cores, not CPUs: Open MPI's default core binding of two
+  // processes or fewer binds a process to one core, which is two CPUs on a
+  // host with two hardware threads per core, and its PEs would then share
+  // that core. A library that binds the main thread before ConverseInit (an
+  // OpenMP runtime with OMP_PROC_BIND, MPI_Init on a network that binds)
+  // leads here as well. So PEs share a core only where they would have
+  // without the mask; +pemap puts PEs on the hardware threads of a core.
   // Every process of a group comes to the same decision.
   bool use_start_binding = false;
   int group_first = 0, group_pes = 0;
@@ -624,30 +645,34 @@ static int set_auto_affinity(void)
       ++processes;
     }
 
-    const int cpus = hwloc_bitmap_weight(start_binding);
-    use_start_binding = group_pes <= cpus;
+    const int cores = coresCovering(start_binding);
+    use_start_binding = group_pes <= cores;
 
-    // One line for the run, from PE 0's process; +showcpuaffinity shows
-    // where every PE went.
+    // One line for the run, about process 0 and the processes started on
+    // the same CPUs; +showcpuaffinity shows where every PE went.
     if (CmiMyPe() == 0)
     {
       char *str;
       hwloc_bitmap_list_asprintf(&str, start_binding);
-      if (use_start_binding)
-        CmiPrintf("Reconverse> +setcpuaffinity: each process's PEs are placed within the CPUs it "
-                  "was started on (process 0: %s)\n",
-                  str);
+      if (use_start_binding && processes == 1)
+        CmiPrintf("Reconverse> +setcpuaffinity: process 0 was started on CPUs %s (%d core(s)), and "
+                  "its PEs are placed within them\n",
+                  str, cores);
+      else if (use_start_binding)
+        CmiPrintf("Reconverse> +setcpuaffinity: process 0 and %d other process(es) on its host were "
+                  "started on CPUs %s (%d core(s)), and their PEs are placed within them\n",
+                  processes - 1, str, cores);
       else if (processes == 1)
-        CmiPrintf("Reconverse> +setcpuaffinity: process 0 has %d PEs but was started on %d CPU(s) "
-                  "(%s), so its PEs are placed as if it were not bound. (Open MPI's mpirun binds "
-                  "each process to one core when it starts two or fewer; OMP_PROC_BIND binds the "
-                  "main thread.)\n",
-                  group_pes, cpus, str);
+        CmiPrintf("Reconverse> +setcpuaffinity: process 0 has %d PEs but was started on %d core(s) "
+                  "(CPUs %s), so its PEs are placed as if it were not bound. (Open MPI's mpirun "
+                  "binds each process to one core when it starts two or fewer; OMP_PROC_BIND binds "
+                  "the main thread; +pemap places PEs on given CPUs.)\n",
+                  group_pes, cores, str);
       else
-        CmiPrintf("Reconverse> +setcpuaffinity: process 0 and %d other process(es) were started on "
-                  "the same %d CPU(s) (%s), fewer than their %d PEs, so their PEs are placed as "
-                  "if they were not bound.\n",
-                  processes - 1, cpus, str, group_pes);
+        CmiPrintf("Reconverse> +setcpuaffinity: process 0 and %d other process(es) on its host were "
+                  "started on the same %d core(s) (CPUs %s), fewer than their %d PEs, so their PEs "
+                  "are placed as if they were not bound. (+pemap places PEs on given CPUs.)\n",
+                  processes - 1, cores, str, group_pes);
       free(str);
     }
   }

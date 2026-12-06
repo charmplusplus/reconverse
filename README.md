@@ -198,19 +198,29 @@ Without `+pemap`, `+setcpuaffinity` chooses each PE's CPU:
   started on the same CPUs divide them: `srun --cpu-bind=sockets`, Open MPI's
   socket binding of more than two processes, and `taskset` around a launcher
   all start several processes on the same CPUs. Within the mask the PEs are
-  spread over packages, cores and PUs in turn.
-- **If those CPUs are fewer than the PEs** (of the process, or of all the
-  processes started on them), following the mask would put several PEs on one
-  CPU. The PEs are then placed as if the processes were not bound, and PE 0
-  prints a line saying so. Two common launches lead here. Open MPI's `mpirun`
-  binds each process to one core when it starts two or fewer. And a library
-  that binds the main thread before `ConverseInit` (an OpenMP runtime with
-  `OMP_PROC_BIND=true`, or `MPI_Init` on a network that binds) leaves the
-  mask at one CPU.
+  spread over packages and then cores, one PE to a core.
+- **If those CPUs are on fewer cores than the PEs** (of the process, or of all
+  the processes started on them), following the mask would put several PEs on
+  one core. The PEs are then placed as if the processes were not bound. Two
+  common launches lead here. Open MPI's `mpirun` binds each process to one
+  core when it starts two or fewer. And a library that binds the main thread
+  before `ConverseInit` (an OpenMP runtime with `OMP_PROC_BIND=true`, or
+  `MPI_Init` on a network that binds) leaves the mask at one CPU or one core.
+
+  A core counts once however many of its hardware threads the mask holds, so
+  a process bound to one core of a host with 2 hardware threads per core
+  falls back with `+pe 2`, rather than putting both PEs on that core. The
+  cost: a mask of 8 cores with 2 hardware threads each takes up to 8 PEs, and
+  with `+pe 16` the PEs are placed as if the process were not bound. To put
+  one PE on each hardware thread of the mask, list its CPUs with `+pemap`.
 - **A process that may use every CPU of its host** is placed as before: when
   several processes share a host with more than one package, each process is
   given a package in turn and its PEs are spread over that package; otherwise
   the PEs of the host are spread over all its CPUs.
+
+PE 0 prints one line about process 0 and the processes on its host started on
+the same CPUs: whether their PEs were placed within those CPUs or as if not
+bound. `+showcpuaffinity` shows where every PE went.
 
 The mask is read before `ConverseInit` starts the PE threads, after it has
 undone any binding the network layer made while it was being opened (#320).
@@ -220,6 +230,11 @@ Not handled:
 - Masks that overlap without being equal, or a bound process beside an unbound
   one on the same host. Each process keeps to its own placement, so PEs of two
   processes can share a CPU.
+- Groups on one host that decide differently. A group that falls back is
+  placed over the whole host, counting the processes of groups that kept
+  their mask, so PEs of the two can share a CPU. This needs masks with
+  different numbers of cores on one host (`--cpu-bind=mask_cpu` lists, a
+  rankfile).
 - `+partitions`: processes are grouped within their own partition only, so
   processes of two partitions started on the same CPUs choose the same CPUs,
   as before (charm#1000).
