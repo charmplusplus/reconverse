@@ -168,7 +168,7 @@ jobs:
       # The tests are registered only with hwloc.
       - name: Auto affinity stays within the process's CPU mask
         if: matrix.expect_affinity == 'ON'
-        run: ctest --test-dir build --extra-verbose --timeout 60 -R 'start_mask_affinity(_unbound|_narrow)?$'
+        run: ctest --test-dir build --extra-verbose --timeout 60 -R 'start_mask_affinity(_unbound|_narrow|_mixed)?$'
 
       - name: Requesting affinity without hwloc fails loudly
         if: matrix.expect_affinity == 'OFF'

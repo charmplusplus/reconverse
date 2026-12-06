@@ -8,7 +8,10 @@
 // main() can first narrow its own mask, as taskset would, to CPUs on the last
 // N cores of the host, as hwloc sees the host (a cgroup limits it):
 //   --cores N        the last hardware thread of each of those cores;
-//   --whole-cores N  every hardware thread of those cores.
+//   --whole-cores N  every hardware thread of those cores;
+//   --mixed-cores N  every hardware thread of all but the last of them, and
+//                    the last hardware thread of that one (on a host with 2
+//                    threads per core, a mask that is neither).
 // The last cores and the last thread of each, because placement over the
 // whole host starts from the first ones. Every process of a run on one host
 // narrows to the same CPUs, whatever masks the launcher gave them. When that
@@ -25,7 +28,11 @@
 //     mask and no two share a core;
 //   - with more PEs than that, the PEs are placed as if the processes were
 //     not bound: no core and no CPU has more than its share of the cores and
-//     CPUs the processes had before narrowing.
+//     CPUs the processes had before narrowing, and the mask holds no more of
+//     the PEs than that placement allows (with PEs that fit the host's cores,
+//     one per core of the mask), so the PEs did not follow the mask. The
+//     shares depend on the masks the launcher gave; the count inside does
+//     not.
 // Cores are told apart by their first CPU, which is the same in every
 // process on a host.
 //
@@ -62,6 +69,7 @@ static cpu_set_t processMask; // the process's mask in main(), after narrowing
 static cpu_set_t launchMask;  // the same, before narrowing
 static cpu_set_t launchCores; // the first CPU of each core of launchMask
 static int maskCores;         // cores holding a CPU of processMask
+static int hostCores, hostCpus; // in the topology hwloc gives this process
 
 // The core holding OS CPU `cpu`, named by its first CPU; the CPU itself when
 // hwloc knows no core for it.
@@ -111,6 +119,7 @@ struct Report {
   int cpu;   // the first of them
   int core;  // the core holding cpu, named by its first CPU
   int maskCores; // cores holding a CPU of mask
+  int hostCores, hostCpus; // as the PE's process sees its host
   char host[64];
 #if START_MASK_CHECK
   cpu_set_t mask;        // the PE's process's mask in main()
@@ -135,7 +144,7 @@ static void check_and_exit() {
     cpu_set_t mask;        // the processes' mask
     cpu_set_t launch;      // the union of their masks before narrowing
     cpu_set_t launchCores; // the cores of launch, by first CPU
-    int maskCores = 0;
+    int maskCores = 0, hostCores = 0, hostCpus = 0;
     std::map<int, int> perCpu;  // PEs bound to each CPU
     std::map<int, int> perCore; // PEs bound to each core
     int pes = 0;
@@ -155,6 +164,8 @@ static void check_and_exit() {
     if (g.pes == 0) {
       g.mask = r.mask;
       g.maskCores = r.maskCores;
+      g.hostCores = r.hostCores;
+      g.hostCpus = r.hostCpus;
       CPU_ZERO(&g.launch);
       CPU_ZERO(&g.launchCores);
     }
@@ -202,6 +213,29 @@ static void check_and_exit() {
                 "most %d per core\n",
                 host.c_str(), c.second, mask.c_str(), c.first, g.pes, cores,
                 coreShare);
+        failures++;
+      }
+    }
+    // A group that falls back is placed as if it were not bound, which does
+    // not follow the mask. PEs that fit the host's cores then get a core
+    // each (the package branch too, when the processes divide the packages
+    // evenly, as here), so the mask holds at most one per core of it; PEs
+    // that fit the host's CPUs get a CPU each. More inside the mask means
+    // the PEs followed it after all.
+    if (!inMask) {
+      int inside = 0;
+      for (const auto &c : g.perCpu)
+        if (CPU_ISSET(c.first, &g.mask))
+          inside += c.second;
+      const int allowed = g.pes <= g.hostCores  ? g.maskCores
+                          : g.pes <= g.hostCpus ? CPU_COUNT(&g.mask)
+                                                : g.pes;
+      if (inside > allowed) {
+        fprintf(stderr,
+                "start_mask_affinity: on %s, %d of the %d PEs of processes "
+                "started on CPUs %s are inside them, more than the %d that "
+                "placing them as if not bound allows\n",
+                host.c_str(), inside, g.pes, mask.c_str(), allowed);
         failures++;
       }
     }
@@ -272,6 +306,8 @@ static void mymain(int argc, char **argv) {
       m->cpu = c;
   m->core = coreOf(m->cpu);
   m->maskCores = maskCores;
+  m->hostCores = hostCores;
+  m->hostCpus = hostCpus;
   if (gethostname(m->host, sizeof(m->host) - 1) != 0)
     strcpy(m->host, "unknown");
   m->mask = processMask;
@@ -283,16 +319,17 @@ static void mymain(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
-  // --cores N and --whole-cores N are ours, not Converse's: take them out of
-  // argv first.
+  // --cores N, --whole-cores N and --mixed-cores N are ours, not
+  // Converse's: take them out of argv first.
+  enum { ONE_THREAD, WHOLE, MIXED } mode = ONE_THREAD;
   int last = 0;
-  bool wholeCores = false;
   for (int i = 1; i < argc; i++) {
     const bool cores = strcmp(argv[i], "--cores") == 0;
     const bool whole = strcmp(argv[i], "--whole-cores") == 0;
-    if ((cores || whole) && i + 1 < argc) {
+    const bool mixed = strcmp(argv[i], "--mixed-cores") == 0;
+    if ((cores || whole || mixed) && i + 1 < argc) {
       last = atoi(argv[i + 1]);
-      wholeCores = whole;
+      mode = whole ? WHOLE : mixed ? MIXED : ONE_THREAD;
       for (int j = i; j + 2 <= argc; j++)
         argv[j] = argv[j + 2];
       argc -= 2;
@@ -309,8 +346,8 @@ int main(int argc, char **argv) {
   std::map<int, std::vector<int>> hostCoreCpus;
   for (int c = hwloc_bitmap_first(root); c != -1; c = hwloc_bitmap_next(root, c))
     hostCoreCpus[coreOf(c)].push_back(c);
-  const int hostCores = (int)hostCoreCpus.size();
-  const int hostCpus = hwloc_bitmap_weight(root);
+  hostCores = (int)hostCoreCpus.size();
+  hostCpus = hwloc_bitmap_weight(root);
 
   if (sched_getaffinity(0, sizeof(processMask), &processMask) != 0) {
     perror("start_mask_affinity: sched_getaffinity");
@@ -322,9 +359,11 @@ int main(int argc, char **argv) {
     cpu_set_t narrowed;
     CPU_ZERO(&narrowed);
     int kept = 0;
+    // From the last core back: under --mixed-cores, the first core taken
+    // (the last of the host) gives one thread and the others all of theirs.
     for (auto it = hostCoreCpus.rbegin(); it != hostCoreCpus.rend() && kept < last;
          ++it, ++kept) {
-      if (wholeCores)
+      if (mode == WHOLE || (mode == MIXED && kept > 0))
         for (int c : it->second)
           CPU_SET(c, &narrowed);
       else
@@ -333,7 +372,10 @@ int main(int argc, char **argv) {
     if (kept < last || CPU_COUNT(&narrowed) == hostCpus) {
       printf("start_mask_affinity: skipped: the host has %d core(s) and %d "
              "CPU(s), so narrowing to %s of its last %d cores %s\n",
-             hostCores, hostCpus, wholeCores ? "every CPU" : "one CPU of each",
+             hostCores, hostCpus,
+             mode == WHOLE   ? "every CPU"
+             : mode == MIXED ? "a mix of the CPUs"
+                             : "one CPU of each",
              last, kept < last ? "is not possible" : "would leave the whole host");
       return 77;
     }
@@ -346,7 +388,7 @@ int main(int argc, char **argv) {
   const cpu_set_t maskCoreSet = coresOf(processMask);
   maskCores = CPU_COUNT(&maskCoreSet);
 #else
-  (void)wholeCores;
+  (void)mode;
   if (last > 0) {
     printf("start_mask_affinity: skipped: no per-thread CPU masks or no hwloc "
            "on this platform\n");

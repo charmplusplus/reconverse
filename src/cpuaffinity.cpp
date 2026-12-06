@@ -626,9 +626,12 @@ static int set_auto_affinity(void)
   // host with two hardware threads per core, and its PEs would then share
   // that core. A library that binds the main thread before ConverseInit (an
   // OpenMP runtime with OMP_PROC_BIND, MPI_Init on a network that binds)
-  // leads here as well. So PEs share a core only where they would have
-  // without the mask; +pemap puts PEs on the hardware threads of a core.
-  // Every process of a group comes to the same decision.
+  // leads here as well. So the PEs of a group do not share a core unless
+  // they would have without the mask; +pemap puts PEs on the hardware threads
+  // of a core. Processes started on different threads of one core (mpirun
+  // --bind-to hwthread) are different groups, though, and their PEs share
+  // that core, as the launcher asked. Every process of a group comes to the
+  // same decision.
   bool use_start_binding = false;
   int group_first = 0, group_pes = 0;
   if (start_binding != nullptr)
