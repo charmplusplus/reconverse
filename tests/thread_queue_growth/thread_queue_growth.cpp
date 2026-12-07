@@ -36,7 +36,8 @@ static int rounds = 6;
 static long per = 20000;
 static int round_ = 0;
 static long received = 0, expected = 0;
-static std::vector<long> nextSeq, cnt, sum;
+static std::vector<long> nextSeq, cnt;
+static std::vector<long long> sum; // 64-bit where long is not (Windows)
 static std::vector<long> segAfter;
 static long segStart = 0;
 static bool segmented = false;
@@ -75,8 +76,8 @@ static void finishRound() {
   int n = CmiMyNodeSize();
   int first = selfMode ? 0 : 1, last = selfMode ? 0 : n - 1;
   for (int s = first; s <= last; s++)
-    if (cnt[s] != per || sum[s] != per * (per - 1) / 2)
-      CmiAbort("thread_queue_growth: FAIL round %d sender %d: %ld messages, seq sum %ld\n",
+    if (cnt[s] != per || sum[s] != (long long)per * (per - 1) / 2)
+      CmiAbort("thread_queue_growth: FAIL round %d sender %d: %ld messages, seq sum %lld\n",
                round_ + 1, s, cnt[s], sum[s]);
   long segs = 0, recycled = 0;
   CmiThreadQueueSegmentCounts(0, &segs, &recycled);
@@ -134,7 +135,10 @@ static void startRound(int r) {
   round_ = r;
   received = 0;
   int n = CmiMyNodeSize();
-  for (int s = 0; s < n; s++) nextSeq[s] = cnt[s] = sum[s] = 0;
+  for (int s = 0; s < n; s++) {
+    nextSeq[s] = cnt[s] = 0;
+    sum[s] = 0;
+  }
   if (selfMode) {
     expected = per;
     Msg *m = (Msg *)CmiAlloc(sizeof(Msg));
