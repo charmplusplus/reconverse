@@ -128,6 +128,7 @@ set `LCT_PMI_BACKEND=local`.
 - **`+pe <num>`**: specify the total number of PEs across all processes.
 - **`+thread_queue_max <num>`**: with `+old-scheduler`, after this many consecutive messages taken from the PE's thread queue (the queue other PEs and the network push into), one message from the PE's priority queue runs if there is one, so a stream from outside cannot starve the PE's own queued work (default 16).
 - **`+node_queue_max <num>`**: the default scheduler runs node-level messages (the node queue, and node priority queue messages whose priority is at least as high as the PE's own next message) ahead of the PE's own queued work, and `+old-scheduler` runs the node queue ahead of it and takes the node priority queue whenever its lock is free; after this many node-level messages in a row, one of the PE's own messages runs if there is one, so a stream of node messages cannot starve it (default 16).
+- **`+setcpuaffinity`**, **`+pemap <list>`**, **`+showcpuaffinity`**: bind each PE to a CPU, chosen by the runtime or listed; print where each PE went. See [CPU affinity](#cpu-affinity-setcpuaffinity-pemap).
 - **`+backend <lci|lcw>`**: select the communication backend at runtime. If not specified, Reconverse will use the first available backend in the order of LCI, LCW.
 - **`+ipc`** / **`+noipc`**: send messages between processes that share a host through shared memory instead of the communication backend. Off by default; see [Shared-memory IPC](#shared-memory-ipc-ipc).
 - **`+ipcmode <auto|shm|xpmem>`**: pick the mechanism backing the shared-memory pool. Implies `+ipc`. `auto`, the default, is `shm`.
@@ -181,6 +182,73 @@ reconverse main without the flag:
 
 A `GLIBC_TUNABLES` setting containing `glibc.malloc.` takes precedence: the
 `mallopt` calls are skipped and startup says so.
+
+### CPU affinity (`+setcpuaffinity`, `+pemap`)
+
+Binding needs a build with hwloc (`RECONVERSE_ENABLE_CPU_AFFINITY`), on Linux.
+`+pemap <list>` binds PE k to the k-th CPU of the list, in the format the
+Charm++ manual describes, and implies `+setcpuaffinity`. `+showcpuaffinity`
+prints the CPU each PE was bound to.
+
+Without `+pemap`, `+setcpuaffinity` chooses each PE's CPU:
+
+- **A process started on some of its host's CPUs** places its PEs within them.
+  Those CPUs are the mask the process starts with, as `srun --cpu-bind`,
+  `taskset`, `numactl` or `mpirun`'s binding set it. Processes on one host
+  started on the same CPUs divide them: `srun --cpu-bind=sockets`, Open MPI's
+  socket binding of more than two processes, and `taskset` around a launcher
+  all start several processes on the same CPUs. Within the mask, each PE gets
+  a core of its own.
+- **If those CPUs are on fewer cores than the PEs** (of the process, or of all
+  the processes started on them), following the mask would put several PEs on
+  one core. The PEs are then placed as if the processes were not bound. Two
+  common launches lead here. Open MPI's `mpirun` binds each process to one
+  core when it starts two or fewer. And a library that binds the main thread
+  before `ConverseInit` (an OpenMP runtime with `OMP_PROC_BIND=true`, or
+  `MPI_Init` on a network that binds) leaves the mask at one CPU or one core.
+
+  A core counts once however many of its hardware threads the mask holds, so
+  a process bound to one core of a host with 2 hardware threads per core
+  falls back with `+pe 2`, rather than putting both PEs on that core. The
+  cost: a mask of 8 cores with 2 hardware threads each takes up to 8 PEs, and
+  with `+pe 16` the PEs are placed as if the process were not bound. To put
+  one PE on each hardware thread of the mask, list its CPUs with `+pemap`.
+
+  Placed as if not bound, two runs on one host choose the same CPUs: for
+  example, `taskset -c 0-15` and `taskset -c 16-31` on 8 cores of 2 hardware
+  threads each, both with `+pe 16`. Give each run its CPUs with `+pemap`.
+- **A process that may use every CPU of its host** is placed as before: when
+  several processes share a host with more than one package, each process is
+  given a package in turn and its PEs are spread over that package; otherwise
+  the PEs of the host are spread over all its CPUs.
+
+When process 0 was started on some of its host's CPUs, PE 0 prints one line
+about it and the processes on its host started on the same CPUs: whether their
+PEs were placed within those CPUs or as if not bound. `+showcpuaffinity` shows
+where every PE went.
+
+The mask is read before `ConverseInit` starts the PE threads, after it has
+undone any binding the network layer made while it was being opened (#320).
+
+Not handled:
+
+- Masks that overlap without being equal, or a bound process beside an unbound
+  one on the same host. Each process keeps to its own placement, so PEs of two
+  processes can share a CPU.
+- Processes started on different hardware threads of one core
+  (`mpirun --map-by hwthread --bind-to hwthread`, or `taskset -c 0-15:2`
+  beside `taskset -c 1-15:2`). They are different groups, each fits its own
+  threads, and their PEs share cores, as the launcher asked; placed as if not
+  bound, they would have had cores of their own.
+- Groups on one host that decide differently. A group that falls back is
+  placed over the whole host, counting the processes of groups that kept
+  their mask, so PEs of the two can share a CPU. This needs masks with
+  different numbers of cores, or different numbers of processes on masks of
+  the same size, on one host (`--cpu-bind=mask_cpu` lists, a rankfile, or
+  `taskset` per process).
+- `+partitions`: processes are grouped within their own partition only, so
+  processes of two partitions started on the same CPUs choose the same CPUs,
+  as before (charm#1000).
 
 ## Shared-memory IPC (`+ipc`)
 

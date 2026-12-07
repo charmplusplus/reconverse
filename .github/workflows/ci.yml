@@ -167,6 +167,13 @@ jobs:
       - name: Affinity flags bind with hwloc and abort the run without it
         run: ctest --test-dir build --extra-verbose --timeout 60 -R cpuaffinity_args
 
+      # +setcpuaffinity keeps a process's PEs within the CPUs it was started
+      # on (reconverse#347). One process only: this job has no comm backend.
+      # The tests are registered only with hwloc.
+      - name: Auto affinity stays within the process's CPU mask
+        if: matrix.expect_affinity == 'ON'
+        run: ctest --test-dir build --extra-verbose --timeout 60 -R 'start_mask_affinity(_unbound|_narrow|_mixed)?$'
+
       - name: Requesting affinity without hwloc fails loudly
         if: matrix.expect_affinity == 'OFF'
         shell: bash
