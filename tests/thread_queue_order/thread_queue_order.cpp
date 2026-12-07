@@ -10,6 +10,8 @@
 //   3. stream: every other PE sends `stream` messages while PE 0 takes them,
 //              so segments are drained, recycled and linked again many times
 //              with producers and the consumer active together.
+// With the segmented queue, PE 0's queue must have recycled a segment by the
+// end (CmiThreadQueueSegmentCounts), or the counts were too small to test it.
 // Single process only (the phase 1 hand-off is a process-local counter).
 //
 // Usage: thread_queue_order +pe N [burst] [self] [stream]
@@ -65,10 +67,20 @@ static void msgHandler(void *vm) {
             received);
   if (phase < 2) {
     startPhase(phase + 1);
-  } else {
-    CmiPrintf("thread_queue_order: PASS\n");
-    CmiExit(0);
+    return;
   }
+  // with counts too small to fill a segment, the checks above prove little
+  long segs = 0, recycled = 0;
+  if (CmiThreadQueueSegmentCounts(0, &segs, &recycled)) {
+    CmiPrintf("thread_queue_order: segments allocated %ld, recycled %ld\n", segs, recycled);
+    if (recycled == 0) {
+      CmiPrintf("thread_queue_order: FAIL: no segment was recycled, so no segment boundary "
+                "was crossed; raise the counts\n");
+      CmiAbort("thread_queue_order");
+    }
+  }
+  CmiPrintf("thread_queue_order: PASS\n");
+  CmiExit(0);
 }
 
 // other PEs, phase 1: push the burst, then tell PE 0

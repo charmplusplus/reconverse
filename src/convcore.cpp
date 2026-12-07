@@ -780,9 +780,11 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   if (Cmi_mynode == 0 && CmiSchedulerIsOld())
     printf("Reconverse> Using the original scheduler (+old-scheduler); queue "
            "registration is disabled\n");
+#ifdef ATOMIC_QUEUE_ENABLED // without it, the queues are mutex FIFOs either way
   if (Cmi_mynode == 0 && thread_queue_per_producer)
     printf("Reconverse> PE thread queues keep one sub-queue per producer "
            "(+thread_queue_per_producer)\n");
+#endif
   if (Cmi_mynode == 0 && CmiSchedulerIsRandomized()) {
     printf("Reconverse> Randomized message queue (+randomized_msgq, seed "
            "%llu): priorities, FIFO order and [expedited] are not "
@@ -900,6 +902,20 @@ void CmiInitState(int rank) {
 
 ConverseQueue<void *> *CmiGetQueue(int rank) { return Cmi_queues[rank]; }
 ConverseQueue<void *> *CmiGetUrgentQueue(int rank) { return Cmi_urgentQueues[rank]; }
+
+int CmiThreadQueueSegmentCounts(int urgent, long *allocated, long *recycled) {
+  *allocated = *recycled = 0;
+#ifdef ATOMIC_QUEUE_ENABLED
+  if (thread_queue_per_producer) return 0;
+  ConverseQueue<void *> *q = urgent ? CmiGetUrgentQueue(CmiMyRank()) : CmiGetQueue(CmiMyRank());
+  *allocated = (long)q->segments();
+  *recycled = (long)q->recycledSegments();
+  return 1;
+#else
+  (void)urgent;
+  return 0;
+#endif
+}
 
 int CmiMyRank() { return CmiGetState()->rank; }
 

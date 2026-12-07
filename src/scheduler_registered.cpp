@@ -12,7 +12,13 @@
 // this PE, including the ones Charm++'s _skipCldHandler still has to move
 // into the prioritized CsdSchedQueue. Running CsdSchedQueue while it is
 // non-empty picks the "highest priority" message from an incomplete set
-// (issue #258).
+// (issue #258). The thread queue can look empty while it is not: while a
+// producer is descheduled between taking its slot and storing its message,
+// the messages pushed after it are hidden (ThreadQueue in queue.h). So the
+// drain can end, and a lower-priority local message run, with messages
+// queued, for up to a time slice when threads outnumber cores; and
+// CsdSchedulePoll can return, and idle be raised, with messages queued. A
+// caller that waits for a message has to poll until it sees it.
 //
 // Second, node-level work comes before the PE's own queued work (issue
 // #268). The node queue holds work that any PE of the process may run, put

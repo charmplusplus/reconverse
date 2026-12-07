@@ -90,7 +90,9 @@ void CsdScheduler() {
 
 /**
  * Similar to CsdScheduler, but return when the queues
- * are empty, not when the scheduler is stopped.
+ * are empty, not when the scheduler is stopped. A thread queue can look empty
+ * with messages in it for a moment (see scheduler_registered.cpp), so a caller
+ * waiting for a message polls until it arrives.
  */
 void CsdSchedulePoll() {
   if (CmiSchedulerIsOld()) CsdSchedulePollOld();

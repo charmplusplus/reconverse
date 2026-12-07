@@ -756,6 +756,15 @@ void CmiPushPEUrgent(int destRank, void *msg);
 void CmiSyncListSend(int npes, const int *pes, int len, void *msg);
 void CmiSyncListSendAndFree(int npes, const int *pes, int len, void *msg);
 void CmiPushPE(int destRank, void *msg);
+/* Segments of this PE's thread queue (urgent 0) or urgent queue (urgent 1):
+   how many it has allocated, and how many times it has drained one and put
+   it back for reuse. A segment holds 1024 messages, and the queue allocates
+   one only when it has none to reuse, so the count stays at what the largest
+   backlog needed. Returns 0, with both counts 0, when the queue is not the
+   segmented one (+thread_queue_per_producer, or a build without
+   RECONVERSE_ATOMIC_QUEUE), else 1. Call it on the PE itself. Intended for
+   tests and diagnostics. */
+CLINKAGE int CmiThreadQueueSegmentCounts(int urgent, long *allocated, long *recycled);
 void CsdEnqueue(void *msg);     /* classic scheduler-enqueue API; */
 void CsdEnqueueLifo(void *msg); /* FIFO here -- see convcore.cpp (record-replay) */
 void CmiPushNode(void *msg);
