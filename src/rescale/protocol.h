@@ -39,25 +39,23 @@
 namespace cmi {
 namespace coord {
 
-// Values 5, 6 and 9-11 were QUERY_PENDING, BARRIER and RECONFIG in the
-// protocol this one comes from; they are not used.
 enum MsgType : uint32_t {
   REGISTER_INITIAL = 1,
   REGISTER_INITIAL_REPLY = 2,
   REGISTER_NEWCOMER = 3,
-  INTEGRATE = 4,
-  COMMIT = 7,
-  COMMIT_REPLY = 8,
-  DIE = 12,
-  REGISTER_NEWCOMER_REPLY = 13,
+  REGISTER_NEWCOMER_REPLY = 4,
+  INTEGRATE = 5,
+  COMMIT = 6,
+  COMMIT_REPLY = 7,
+  DIE = 8,
 };
 
 constexpr uint32_t kHeaderBytes = 8;  // totalLen + type
 // Larger frames are refused on both sides: a stray connection (a port scan,
 // an HTTP request) would otherwise make the reader allocate gigabytes.
 constexpr uint32_t kMaxFrameBytes = 64u << 20;
-// A longer address is refused at registration, so that the membership lists
-// in later replies stay far below kMaxFrameBytes.
+// A longer address is refused at registration, so that one address cannot
+// push a reply over kMaxFrameBytes.
 constexpr uint32_t kMaxAddressBytes = 4096;
 
 }  // namespace coord

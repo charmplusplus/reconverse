@@ -59,19 +59,21 @@ struct Client {
 void ensureFdLimit(uint32_t initialSize) {
   rlimit rl;
   if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
-  if (rl.rlim_max > rl.rlim_cur) {
-    rl.rlim_cur = rl.rlim_max;
-    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) getrlimit(RLIMIT_NOFILE, &rl);
-  }
-  rlim_t limit = rl.rlim_cur;
+  rlim_t cap = rl.rlim_max;
 #ifdef __APPLE__
-  // macOS accepts an unlimited soft limit but caps every process at this.
+  // macOS caps every process at this whatever the limits say, and some
+  // versions refuse a larger request.
   int perProc = 0;
   size_t len = sizeof(perProc);
   if (sysctlbyname("kern.maxfilesperproc", &perProc, &len, nullptr, 0) == 0 &&
-      perProc > 0 && static_cast<rlim_t>(perProc) < limit)
-    limit = static_cast<rlim_t>(perProc);
+      perProc > 0 && static_cast<rlim_t>(perProc) < cap)
+    cap = static_cast<rlim_t>(perProc);
 #endif
+  if (cap > rl.rlim_cur) {
+    rl.rlim_cur = cap;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) getrlimit(RLIMIT_NOFILE, &rl);
+  }
+  const rlim_t limit = rl.rlim_cur < cap ? rl.rlim_cur : cap;
   const rlim_t need = static_cast<rlim_t>(initialSize) + 16;
   if (limit < need) {
     fprintf(stderr,
@@ -154,12 +156,27 @@ class Coordinator {
     fflush(stderr);
   }
 
+  // accept() failed for this connection only; the next one may succeed.
+  // Linux also returns errors already pending on the new connection.
+  static bool pendingNetworkError(int e) {
+    switch (e) {
+      case EINTR: case ECONNABORTED: case ENETDOWN: case EPROTO:
+      case ENOPROTOOPT: case EHOSTDOWN: case EHOSTUNREACH: case EOPNOTSUPP:
+      case ENETUNREACH:
+#ifdef ENONET
+      case ENONET:
+#endif
+        return true;
+      default: return false;
+    }
+  }
+
   void acceptAll() {
     for (;;) {
       int fd = ::accept(listenFd_, nullptr, nullptr);
       if (fd < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-        if (errno == EINTR || errno == ECONNABORTED) continue;
+        if (pendingNetworkError(errno)) continue;
         // Out of descriptors: the queued connection would make poll() report
         // the listener again at once, forever.
         die("accept");
@@ -244,7 +261,7 @@ class Coordinator {
     if (memberFd_.count(nodeId) || c.isMember || c.isPending)
       return refuse(fd, "REGISTER_INITIAL repeated");
     if (address.size() > kMaxAddressBytes)
-      return refuse(fd, "address longer than kMaxAddressBytes");
+      return refuse(fd, "REGISTER_INITIAL address longer than kMaxAddressBytes");
     c.address = std::move(address);
     c.nodeId = nodeId;
     c.isMember = true;
@@ -273,7 +290,7 @@ class Coordinator {
     if (!r.done()) return refuse(fd, "malformed REGISTER_NEWCOMER");
     if (c.isMember || c.isPending) return refuse(fd, "REGISTER_NEWCOMER repeated");
     if (address.size() > kMaxAddressBytes)
-      return refuse(fd, "address longer than kMaxAddressBytes");
+      return refuse(fd, "REGISTER_NEWCOMER address longer than kMaxAddressBytes");
     c.address = std::move(address);
     c.isPending = true;
     pendingFds_.push_back(fd);
@@ -381,7 +398,9 @@ void usage() {
           "  --port P          TCP port; 0 lets the OS choose (it is printed)\n"
           "  --initial-size N  number of processes the job starts with\n"
           "  --io-timeout S    drop a client that stops for S seconds in the\n"
-          "                    middle of a frame (default 10; 0 = never)\n");
+          "                    middle of a frame (default 10; 0 = never)\n"
+          "The open-file limit must cover a connection per initial member and\n"
+          "per newcomer, plus a few.\n");
   exit(1);
 }
 

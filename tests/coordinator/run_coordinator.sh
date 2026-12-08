@@ -28,7 +28,8 @@ for why in "REGISTER_INITIAL after the job started" \
            "COMMIT from a process that is not a member" \
            "unknown message type" \
            "malformed REGISTER_NEWCOMER" \
-           "address longer than kMaxAddressBytes" \
+           "REGISTER_INITIAL address longer than kMaxAddressBytes" \
+           "REGISTER_NEWCOMER address longer than kMaxAddressBytes" \
            "COMMIT for another epoch" \
            "COMMIT keeps a member whose connection closed (nodeId 1)"; do
   grep -qF "$why" "$out" || { echo "refusal not seen: $why"; rc=1; }

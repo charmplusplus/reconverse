@@ -28,9 +28,10 @@ namespace cmi {
 namespace coord {
 
 // Connects over IPv4. While the connection is refused (the coordinator is not
-// listening yet; processes may start first) it retries, up to retries times
-// retryUsec in all: that is the caller's startup budget, not a protocol
-// value. Any other failure returns -1 at once. Returns the socket or -1.
+// listening yet; processes may start first) or interrupted by a signal it
+// retries, up to retries times retryUsec in all: that is the caller's startup
+// budget, not a protocol value. Any other failure returns -1 at once. Returns
+// the socket, or -1 with errno from the last connect attempt.
 inline int connect_blocking(const char *host, int port, int retries = 50,
                             int retryUsec = 100 * 1000) {
   addrinfo hints{};
@@ -41,22 +42,31 @@ inline int connect_blocking(const char *host, int port, int retries = 50,
   addrinfo *res = nullptr;
   if (getaddrinfo(host, portStr, &hints, &res) != 0) return -1;
   int fd = -1;
+  int err = 0;
   bool refused = true;
   for (int i = 0; i < retries && fd < 0 && refused; ++i) {
     if (i > 0) usleep(retryUsec);
     refused = false;
     for (addrinfo *a = res; a && fd < 0; a = a->ai_next) {
       fd = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-      if (fd < 0) continue;
+      if (fd < 0) {
+        err = errno;
+        continue;
+      }
       if (::connect(fd, a->ai_addr, a->ai_addrlen) != 0) {
-        if (errno == ECONNREFUSED) refused = true;
+        err = errno;
+        if (err == ECONNREFUSED || err == EINTR) refused = true;
         ::close(fd);
         fd = -1;
       }
     }
   }
   freeaddrinfo(res);
-  if (fd >= 0) configure_socket(fd);
+  if (fd < 0) {
+    errno = err;
+    return -1;
+  }
+  configure_socket(fd);
   return fd;
 }
 

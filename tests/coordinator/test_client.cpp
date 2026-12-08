@@ -1,7 +1,8 @@
 // Drives a running charm_coordinator (started with --initial-size 4) through
 // the client API in src/rescale/coord_client.h, playing every process of a
 // job:
-//   - 4 initial members register, out of rank order;
+//   - an over-long address is refused, then 4 initial members register, out
+//     of rank order;
 //   - COMMIT 1 kills node 1: survivors 0,2,3 become 0,1,2; node 1 gets DIE;
 //     a registration for the freed rank 3 is then refused;
 //   - two newcomers register and one exits; COMMIT 2, asking for 2, admits
@@ -18,7 +19,7 @@
 //
 // Usage: coordinator_test_client HOST PORT
 
-#include <poll.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -62,13 +63,35 @@ bool sameMembers(const std::vector<Member> &m,
   return true;
 }
 
-// True if the coordinator closed fd without sending anything first.
-bool closedByPeer(int fd) { return read_frame(fd).type == 0; }
+// True if the coordinator closed fd without sending anything first. A
+// receive that times out (the coordinator ignored the request) is false.
+bool closedByPeer(int fd) {
+  char b;
+  ssize_t n = recv(fd, &b, 1, 0);
+  return n == 0 || (n < 0 && errno == ECONNRESET);
+}
 
-// True if nothing arrives on fd within ms milliseconds.
-bool nothingArrives(int fd, int ms) {
-  pollfd p = {fd, POLLIN, 0};
-  return poll(&p, 1, ms) == 0;
+// Sends one frame on a fresh connection, or on fd, and checks that the
+// coordinator closes the connection in answer.
+bool refused(int fd, uint32_t type, const std::vector<uint8_t> &p) {
+  return send_frame(fd, type, p) && closedByPeer(fd);
+}
+
+std::vector<uint8_t> registerInitialPayload(uint32_t rank,
+                                            const std::string &addr) {
+  std::vector<uint8_t> p;
+  put_u32(p, rank);
+  put_bytes(p, addr.data(), static_cast<uint32_t>(addr.size()));
+  return p;
+}
+
+std::vector<uint8_t> commitPayload(uint32_t epoch,
+                                   const std::vector<uint32_t> &kills) {
+  std::vector<uint8_t> p;
+  put_u32(p, epoch);
+  put_u32_vec(p, kills);
+  put_u32(p, 0);
+  return p;
 }
 
 int newcomer(const std::string &addr) {
@@ -98,6 +121,14 @@ int main(int argc, char **argv) {
   std::vector<int> fd(N);
   std::vector<std::string> addr(N);
   std::vector<ClusterView> v0(N);
+  // Refused before the others register: an address over kMaxAddressBytes.
+  {
+    int x = connectOne();
+    CHECK(refused(x, REGISTER_INITIAL,
+                  registerInitialPayload(
+                      0, std::string(kMaxAddressBytes + 1, 'a'))));
+    close(x);
+  }
   for (int i = 0; i < N; ++i) {
     fd[i] = connectOne();
     addr[i] = "proc-" + std::to_string(i);
@@ -140,19 +171,14 @@ int main(int argc, char **argv) {
   CHECK(d1.added.empty());
   CHECK(await_die(fd[1]));
   close(fd[1]);
-  CHECK(nothingArrives(fd[2], 50) && nothingArrives(fd[3], 50));
 
   // Refused: REGISTER_INITIAL for rank 3, free after the shrink. Accepted, it
   // would bring the membership back to 4 and send REGISTER_INITIAL_REPLY to
   // every member.
   {
     int late = connectOne();
-    ClusterView ignored;
-    CHECK(!register_initial(late, 3, "x", 1, &ignored));
+    CHECK(refused(late, REGISTER_INITIAL, registerInitialPayload(3, "x")));
     close(late);
-    CHECK(nothingArrives(fd[0], 100));
-    CHECK(nothingArrives(fd[2], 100));
-    CHECK(nothingArrives(fd[3], 100));
   }
   fprintf(stderr, "commit 1: killed node 1, survivors renumbered\n");
 
@@ -160,6 +186,14 @@ int main(int argc, char **argv) {
   int nc = newcomer("new-0");
   int gone = newcomer("new-1");
   close(gone);
+  // Wait for a refusal on another connection. On loopback gone's close
+  // reaches the coordinator before this request, so it is handled in the
+  // same poll() round or an earlier one, before the COMMIT below.
+  {
+    int x = connectOne();
+    CHECK(refused(x, 99, {}));
+    close(x);
+  }
 
   // COMMIT 2: ask for 2; only the live newcomer joins, as node 3.
   ClusterView v2;
@@ -186,8 +220,7 @@ int main(int argc, char **argv) {
 
   // Refused: node 1 (proc-3) asks to kill itself. Its connection is closed,
   // so COMMIT 4 also kills a member that is already gone (no DIE to send).
-  ClusterView ignored;
-  CHECK(!commit(fd[3], as(v3, 1), {1}, 0, &ignored));
+  CHECK(refused(fd[3], COMMIT, commitPayload(3, {1})));
   close(fd[3]);
 
   // COMMIT 4: two kills, given unsorted, and two admissions. The survivors
@@ -219,7 +252,6 @@ int main(int argc, char **argv) {
   CHECK(v5.nodeId == 1 && v5.epoch == 5 && sameMembers(v5.members, m5));
   CHECK(await_die(fd[0]));
   close(fd[0]);
-  CHECK(nothingArrives(na, 50));
   fprintf(stderr, "commit 5: node 2 killed node 0 and became node 1\n");
 
   // Refused from strangers: a COMMIT from a non-member, an unknown type, an
@@ -227,22 +259,19 @@ int main(int argc, char **argv) {
   for (int kind = 0; kind < 4; ++kind) {
     int x = connectOne();
     std::vector<uint8_t> p;
+    uint32_t type = REGISTER_NEWCOMER;
     if (kind == 0) {
-      put_u32(p, 5);
-      put_u32_vec(p, {});
-      put_u32(p, 0);
-      CHECK(send_frame(x, COMMIT, p));
+      p = commitPayload(5, {});
+      type = COMMIT;
     } else if (kind == 1) {
-      CHECK(send_frame(x, 99, p));
+      type = 99;
     } else if (kind == 2) {
       put_u32(p, 9);  // claims 9 bytes, none follow
-      CHECK(send_frame(x, REGISTER_NEWCOMER, p));
     } else {
       std::string big(kMaxAddressBytes + 1, 'a');
       put_bytes(p, big.data(), static_cast<uint32_t>(big.size()));
-      CHECK(send_frame(x, REGISTER_NEWCOMER, p));
     }
-    CHECK(closedByPeer(x));
+    CHECK(refused(x, type, p));
     close(x);
   }
 
@@ -255,13 +284,13 @@ int main(int argc, char **argv) {
 
   // Refused: a COMMIT for a past epoch closes nb's connection. Writing on
   // that closed connection again must fail, not raise SIGPIPE.
+  CHECK(refused(nb, COMMIT, commitPayload(5, {})));
   ClusterView stale;
-  CHECK(!commit(nb, v5, {}, 0, &stale));
   CHECK(!commit(nb, v5, {}, 0, &stale));
   CHECK(!commit(nb, v5, {}, 0, &stale));
   close(nb);
   // Refused: a COMMIT that keeps nb, whose connection is closed.
-  CHECK(!commit(na, v6, {}, 0, &stale));
+  CHECK(refused(na, COMMIT, commitPayload(6, {})));
   close(na);
 
   printf("coordinator_test: PASS\n");
