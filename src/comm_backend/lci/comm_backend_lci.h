@@ -125,6 +125,13 @@ private:
     std::atomic<bool> v{false};
   };
   std::vector<PaddedLock> m_progress_locks;
+  // Registrations and deregistrations in progress on each device (see
+  // progressDevice).
+  struct alignas(CMI_CACHE_LINE_SIZE) PaddedCount {
+    std::atomic<int> v{0};
+  };
+  std::vector<PaddedCount> m_mr_calls;
+  bool m_poll_yields_to_mr = false;
   lci::comp_t m_local_comp;
   lci::comp_t m_remote_comp;
   lci::rcomp_t m_rcomp;
