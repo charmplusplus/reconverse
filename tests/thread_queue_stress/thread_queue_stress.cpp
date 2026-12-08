@@ -35,6 +35,17 @@ static void *encode(uint64_t p, uint64_t seq) {
   return reinterpret_cast<void *>(((p + 1) << 40) | (seq + 1));
 }
 
+// About `us` microseconds. On Windows a sleep lasts at least a timer tick, so
+// this test took 36 s there with sleeps; it waits there by yielding instead.
+static void delayUs(unsigned us) {
+#ifdef _WIN32
+  auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+  while (std::chrono::steady_clock::now() < end) std::this_thread::yield();
+#else
+  std::this_thread::sleep_for(std::chrono::microseconds(us));
+#endif
+}
+
 static void maybeDelay(std::minstd_rand &rng, unsigned permille) {
   unsigned r = rng();
   if (r % 1000 >= permille) return;
@@ -42,7 +53,7 @@ static void maybeDelay(std::minstd_rand &rng, unsigned permille) {
   if (us < 50)
     std::this_thread::yield();
   else
-    std::this_thread::sleep_for(std::chrono::microseconds(us));
+    delayUs(us);
 }
 
 template <uint64_t SegSize>
@@ -105,7 +116,7 @@ static bool run() {
     while (ok && (total < want || next[P] < selfPushed)) {
       unsigned r = rng();
       if (r % 1000 < 50) q.push(encode(P, selfPushed++)); // the consumer pushes to itself
-      if (r % 4096 == 7) std::this_thread::sleep_for(std::chrono::microseconds(200));
+      if (r % 4096 == 7) delayUs(200); // let segments pile up
       if (r % 64 == 3) sizeSum += q.size(); // an estimate; called for coverage
       if (r % 2 == 0 && q.empty()) continue;
       auto m = q.pop();
@@ -130,6 +141,11 @@ static bool run() {
     if (ok && !q.empty()) {
       std::printf("thread_queue_stress: FAIL: %d-slot segments: a message left over after "
                   "epoch %ld\n", (int)SegSize, e);
+      ok = false;
+    }
+    if (ok && q.size() != 0) {
+      std::printf("thread_queue_stress: FAIL: %d-slot segments: size() is %zu after epoch %ld "
+                  "was drained\n", (int)SegSize, q.size(), e);
       ok = false;
     }
     epoch.store(e + 1, std::memory_order_release);

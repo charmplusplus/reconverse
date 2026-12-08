@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <type_traits>
 #include <thread>
-#include <vector>
 #include <algorithm>
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <immintrin.h> // _mm_pause

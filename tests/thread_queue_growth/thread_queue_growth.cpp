@@ -39,7 +39,6 @@ static long received = 0, expected = 0;
 static std::vector<long> nextSeq, cnt;
 static std::vector<long long> sum; // 64-bit where long is not (Windows)
 static std::vector<long> segAfter;
-static long segStart = 0;
 static bool segmented = false;
 static std::atomic<int> producersDone{0};
 
@@ -181,8 +180,8 @@ static void moduleInit(int argc, char **argv) {
     nextSeq.assign(n, 0);
     cnt.assign(n, 0);
     sum.assign(n, 0);
-    long recycled = 0;
-    segmented = CmiThreadQueueSegmentCounts(0, &segStart, &recycled) != 0;
+    long segs = 0, recycled = 0;
+    segmented = CmiThreadQueueSegmentCounts(0, &segs, &recycled) != 0;
     CmiPrintf("thread_queue_growth: %s mode, %d PEs, %d rounds of %ld per sender; %s\n",
               selfMode ? "self" : "remote", n, rounds, per,
               segmented ? "segmented queue" : "not the segmented queue: delivery checks only");

@@ -281,6 +281,13 @@ size_t CmiIpcPoolBytesUsed(void); /* bytes of this process's pool cut into
 
 `tests/ipc` uses these to check that traffic really took the pool.
 
+The PE thread queue has a counter of the same kind:
+`CmiThreadQueueSegmentCounts(urgent, &allocated, &recycled)` gives the 1024-message
+segments this PE's thread queue (or, with `urgent` 1, its urgent queue) has allocated
+and has drained and reused. The queue allocates a segment only when it has none to
+reuse, so `allocated` stays at what the largest backlog needed; `tests/thread_queue_growth`
+checks that it does not grow over repeated bursts.
+
 ### Ordering a notification behind a one-sided put
 
 A put issued through the communication backend is still in flight when it

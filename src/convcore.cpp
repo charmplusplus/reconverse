@@ -906,8 +906,9 @@ ConverseQueue<void *> *CmiGetUrgentQueue(int rank) { return Cmi_urgentQueues[ran
 int CmiThreadQueueSegmentCounts(int urgent, long *allocated, long *recycled) {
   *allocated = *recycled = 0;
 #ifdef ATOMIC_QUEUE_ENABLED
-  if (thread_queue_per_producer) return 0;
-  ConverseQueue<void *> *q = urgent ? CmiGetUrgentQueue(CmiMyRank()) : CmiGetQueue(CmiMyRank());
+  // 0 on a thread that is not a PE, before CmiInitState and after teardown
+  if (thread_queue_per_producer || Cmi_queues == nullptr || Cmi_myrank < 0) return 0;
+  ConverseQueue<void *> *q = urgent ? CmiGetUrgentQueue(Cmi_myrank) : CmiGetQueue(Cmi_myrank);
   *allocated = (long)q->segments();
   *recycled = (long)q->recycledSegments();
   return 1;

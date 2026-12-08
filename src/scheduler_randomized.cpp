@@ -89,7 +89,10 @@ bool fillPool(std::vector<void *> &pool) {
 #if CMK_TASKQUEUE
   took |= drainInto(pool, 1, CmiTakeTaskQueue);
 #endif
-  // this PE's own sources: everything present when the drain starts
+  // this PE's own sources: everything present when the drain starts. A thread
+  // queue's size() counts a slot whose message is still being stored, but the
+  // take stops at it, so the messages pushed after it wait for a later drain
+  // (a returned push can be hidden for a moment: ThreadQueue in queue.h)
   took |= drainInto(pool, CmiGetUrgentQueue(CmiMyRank())->size(),
                     CmiTakeUrgentQueue);
   took |= drainInto(pool, CmiGetQueue(CmiMyRank())->size(), CmiTakeThreadQueue);

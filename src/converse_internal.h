@@ -4,6 +4,7 @@
 #define CONVCORE_H
 
 #include <cstring>
+#include <vector>
 #include "converse.h"
 #include "converse_config.h"
 #include "queue.h"
