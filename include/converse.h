@@ -825,6 +825,13 @@ void CmiNodeAllBarrier();
 
 // scheduler
 void CsdExitScheduler();
+/* A message another thread has pushed to this PE can stay out of sight for a
+   moment after its push returned: while a thread that pushed to the PE just
+   before it is descheduled between taking its slot and storing its message,
+   the PE's thread queue looks empty from that slot on (ThreadQueue in
+   src/queue.h). So CsdScheduler, CsdSchedulePoll and CmiDeliverMsgs can find
+   the queues empty with messages in them; a program that waits for a message
+   keeps polling until it has seen it. */
 int CsdScheduler(int maxmsgs);
 
 /* The scheduler queue: messages ordered by priority value (smaller first,
@@ -1530,6 +1537,8 @@ enum ncpyFreeNcpyOpInfoMode {
     }                                                                          \
   } while (0)
 
+/* Runs messages until the queues look empty; see CsdScheduler for when they
+   look empty with messages in them. */
 extern void CsdSchedulePoll(void);
 
 // topology
@@ -1580,6 +1589,8 @@ void registerIsomallocInit(void (*fn)(char **argv));
 // to ask whether allocations are being intercepted.
 void CmiMemoryIsSetFlag(int flag);
 
+/* Like CsdScheduler: see there for when the queues look empty with messages
+   in them. */
 int CmiDeliverMsgs(int maxmsgs);
 
 #ifdef __cplusplus
@@ -1911,6 +1922,16 @@ CLINKAGE long CmiIpcPoolFullSends(void);
 /* Bytes of this process's segment that senders have cut into blocks so far.
    Blocks are never returned to the unused space, so this only grows. */
 CLINKAGE size_t CmiIpcPoolBytesUsed(void);
+/* Segments of this PE's thread queue (urgent 0) or urgent queue (urgent 1):
+   how many it has allocated, and how many times it has drained one and put
+   it back for reuse. A segment holds 1024 messages, and the queue allocates
+   one only when it has none to reuse, so the count stays at what the largest
+   backlog needed. Returns 0, with both counts 0, when the queue is not the
+   segmented one (+thread_queue_per_producer, or a build without
+   RECONVERSE_ATOMIC_QUEUE), or on a thread that is not a PE, before the PE's
+   queues exist or after they are gone; else 1. Call it on the PE itself.
+   Intended for tests and diagnostics. */
+CLINKAGE int CmiThreadQueueSegmentCounts(int urgent, long *allocated, long *recycled);
 
 /* Keep this PE's sends off the shared-memory pool until the matching
    CmiIpcEndNetworkOnly(); nestable.
