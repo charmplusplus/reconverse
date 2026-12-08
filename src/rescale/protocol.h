@@ -15,26 +15,21 @@
 //      sent to every initial process once all --initial-size have registered.
 // Newcomer (a process started to join a running job):
 //   -> REGISTER_NEWCOMER { address }
-//   <- REGISTER_NEWCOMER_REPLY { epoch, members }   the current membership,
-//      at once, so the newcomer can connect to its peers while it waits
+//   <- REGISTER_NEWCOMER_REPLY {}                   it is queued for admission
 //   <- INTEGRATE { nodeId, epoch, members }         when a COMMIT admits it
 // The member driving a rescale (node 0):
-//   -> QUERY_PENDING
-//   <- QUERY_PENDING_REPLY { count }                newcomers waiting
 //   -> COMMIT { epoch, count, killedOldId..., take }
 //   <- COMMIT_REPLY { newNodeId, Delta }
-//      The coordinator then sends DIE {} to each killed member and, with
-//      --push-reconfig, RECONFIG { newNodeId, Delta } to every other survivor.
-//      Without it, the job delivers the delta to its survivors itself.
-// Any member:
-//   -> BARRIER { epoch, nodeId }
-//   <- BARRIER_REPLY {}                             once every member is in
+//      Before this reply the coordinator writes INTEGRATE to each admitted
+//      newcomer and DIE {} to each killed member. The job delivers the Delta
+//      to its other survivors itself.
 //
 // The new membership after a COMMIT (apply_member_delta in wire.h): the old
-// members minus the killed ones, renumbered 0..S-1 in old-id order, then the
-// admitted newcomers as S..S+take-1 in registration order. The epoch goes up
-// by one. A request the coordinator refuses (wrong epoch, unknown id, killing
-// the initiator) gets no reply: the coordinator closes that connection.
+// members minus the killed ones, renumbered 0..S-1 in old-id order, then up
+// to take waiting newcomers as S..S+k-1 in registration order. The epoch goes
+// up by one. A request the coordinator refuses (wrong epoch, unknown id,
+// killing the initiator) gets no reply: the coordinator closes that
+// connection.
 
 #ifndef RECONVERSE_RESCALE_PROTOCOL_H
 #define RECONVERSE_RESCALE_PROTOCOL_H
@@ -44,18 +39,15 @@
 namespace cmi {
 namespace coord {
 
+// Values 5, 6 and 9-11 were QUERY_PENDING, BARRIER and RECONFIG in the
+// protocol this one comes from; they are not used.
 enum MsgType : uint32_t {
   REGISTER_INITIAL = 1,
   REGISTER_INITIAL_REPLY = 2,
   REGISTER_NEWCOMER = 3,
   INTEGRATE = 4,
-  QUERY_PENDING = 5,
-  QUERY_PENDING_REPLY = 6,
   COMMIT = 7,
   COMMIT_REPLY = 8,
-  BARRIER = 9,
-  BARRIER_REPLY = 10,
-  RECONFIG = 11,
   DIE = 12,
   REGISTER_NEWCOMER_REPLY = 13,
 };
@@ -64,6 +56,9 @@ constexpr uint32_t kHeaderBytes = 8;  // totalLen + type
 // Larger frames are refused on both sides: a stray connection (a port scan,
 // an HTTP request) would otherwise make the reader allocate gigabytes.
 constexpr uint32_t kMaxFrameBytes = 64u << 20;
+// A longer address is refused at registration, so that the membership lists
+// in later replies stay far below kMaxFrameBytes.
+constexpr uint32_t kMaxAddressBytes = 4096;
 
 }  // namespace coord
 }  // namespace cmi

@@ -5,21 +5,25 @@
 // nothing but the protocol headers.
 //
 // Usage: charm_coordinator --port P --initial-size N [--io-timeout S]
-//                          [--push-reconfig] [--verbose]
+//                          [--verbose]
 // --port 0 takes a port the OS chooses; the "listening on port" line names it.
 
+#include <fcntl.h>
 #include <getopt.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/resource.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <deque>
-#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -32,11 +36,6 @@ using namespace cmi::coord;
 namespace {
 
 bool g_verbose = false;
-
-// Send each committed delta to the surviving members too. A job whose
-// processes can reach each other at the cut (reconverse: node 0 fans it out
-// over a tree of survivors) does not need this; it costs a write per survivor.
-bool g_pushReconfig = false;
 
 #define LOG(...)                                \
   do {                                          \
@@ -53,6 +52,36 @@ struct Client {
   uint32_t nodeId = 0;
   std::string address;
 };
+
+// Every process holds a connection, so the coordinator needs a descriptor per
+// member plus a few. Raises the soft limit to the hard one; exits if that is
+// still too few for the initial members.
+void ensureFdLimit(uint32_t initialSize) {
+  rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+  if (rl.rlim_max > rl.rlim_cur) {
+    rl.rlim_cur = rl.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) getrlimit(RLIMIT_NOFILE, &rl);
+  }
+  rlim_t limit = rl.rlim_cur;
+#ifdef __APPLE__
+  // macOS accepts an unlimited soft limit but caps every process at this.
+  int perProc = 0;
+  size_t len = sizeof(perProc);
+  if (sysctlbyname("kern.maxfilesperproc", &perProc, &len, nullptr, 0) == 0 &&
+      perProc > 0 && static_cast<rlim_t>(perProc) < limit)
+    limit = static_cast<rlim_t>(perProc);
+#endif
+  const rlim_t need = static_cast<rlim_t>(initialSize) + 16;
+  if (limit < need) {
+    fprintf(stderr,
+            "[coord] --initial-size %u needs %llu open files; the limit is "
+            "%llu\n",
+            initialSize, static_cast<unsigned long long>(need),
+            static_cast<unsigned long long>(limit));
+    exit(1);
+  }
+}
 
 class Coordinator {
  public:
@@ -77,7 +106,9 @@ class Coordinator {
             clients_.count(pfds[i].fd))
           handleClient(pfds[i].fd);
       }
-      if (pfds[0].revents & POLLIN) acceptOne();
+      // After the handlers, so that no fd number closed in this round is
+      // reused within it.
+      if (pfds[0].revents & POLLIN) acceptAll();
     }
   }
 
@@ -93,7 +124,6 @@ class Coordinator {
   std::unordered_map<uint32_t, int> memberFd_;  // nodeId -> fd
   std::vector<Member> members_;  // members_[i].nodeId == i
   std::deque<int> pendingFds_;  // newcomers in registration order
-  std::map<uint32_t, int> barrierFds_;  // nodeId -> fd, current epoch
 
   [[noreturn]] static void die(const char *msg) {
     perror(msg);
@@ -111,7 +141,11 @@ class Coordinator {
     addr.sin_port = htons(static_cast<uint16_t>(port_));
     if (::bind(listenFd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0)
       die("bind");
-    if (::listen(listenFd_, 128) < 0) die("listen");
+    if (::listen(listenFd_, SOMAXCONN) < 0) die("listen");
+    // Non-blocking, so that acceptAll stops when the queue is empty and a
+    // connection reset while queued does not block it.
+    int fl = fcntl(listenFd_, F_GETFL);
+    if (fl < 0 || fcntl(listenFd_, F_SETFL, fl | O_NONBLOCK) < 0) die("fcntl");
     socklen_t len = sizeof(addr);
     if (getsockname(listenFd_, reinterpret_cast<sockaddr *>(&addr), &len) < 0)
       die("getsockname");
@@ -120,19 +154,28 @@ class Coordinator {
     fflush(stderr);
   }
 
-  void acceptOne() {
-    int fd = ::accept(listenFd_, nullptr, nullptr);
-    if (fd < 0) {
-      perror("accept");
-      return;
+  void acceptAll() {
+    for (;;) {
+      int fd = ::accept(listenFd_, nullptr, nullptr);
+      if (fd < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+        if (errno == EINTR || errno == ECONNABORTED) continue;
+        // Out of descriptors: the queued connection would make poll() report
+        // the listener again at once, forever.
+        die("accept");
+      }
+      // macOS and the BSDs pass the listener's O_NONBLOCK on to the accepted
+      // socket; reads and writes on it must block.
+      int fl = fcntl(fd, F_GETFL);
+      if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+      configure_socket(fd);
+      // poll() says only that a frame has started; a client that stops in the
+      // middle of one must not stall every other client. Sends are not
+      // bounded: each goes to a process that is waiting for it.
+      set_recv_timeout(fd, ioTimeout_);
+      clients_[fd] = Client{};
+      LOG("accept fd=%d", fd);
     }
-    configure_socket(fd);
-    // poll() says only that a frame has started; a client that stops in the
-    // middle of one, or does not read what is sent to it, must not stall
-    // every other client.
-    set_io_timeout(fd, ioTimeout_);
-    clients_[fd] = Client{};
-    LOG("accept fd=%d", fd);
   }
 
   // Closing a member's connection does not change the membership; only a
@@ -141,10 +184,7 @@ class Coordinator {
     LOG("close fd=%d", fd);
     auto it = clients_.find(fd);
     if (it != clients_.end()) {
-      if (it->second.isMember) {
-        memberFd_.erase(it->second.nodeId);
-        barrierFds_.erase(it->second.nodeId);
-      }
+      if (it->second.isMember) memberFd_.erase(it->second.nodeId);
       if (it->second.isPending) {
         auto pit = std::find(pendingFds_.begin(), pendingFds_.end(), fd);
         if (pit != pendingFds_.end()) pendingFds_.erase(pit);
@@ -154,8 +194,8 @@ class Coordinator {
     ::close(fd);
   }
 
-  void refuse(int fd, const char *why) {
-    fprintf(stderr, "[coord] fd=%d: %s; closing it\n", fd, why);
+  void refuse(int fd, const std::string &why) {
+    fprintf(stderr, "[coord] fd=%d: %s; closing it\n", fd, why.c_str());
     closeClient(fd);
   }
 
@@ -169,9 +209,7 @@ class Coordinator {
     switch (f.type) {
       case REGISTER_INITIAL: handleRegisterInitial(fd, r); break;
       case REGISTER_NEWCOMER: handleRegisterNewcomer(fd, r); break;
-      case QUERY_PENDING: handleQueryPending(fd, r); break;
       case COMMIT: handleCommit(fd, r); break;
-      case BARRIER: handleBarrier(fd, r); break;
       default: refuse(fd, "unknown message type"); break;
     }
   }
@@ -180,12 +218,19 @@ class Coordinator {
     if (!send_frame(fd, type, payload)) closeClient(fd);
   }
 
-  std::vector<uint8_t> view(uint32_t nodeId) const {
+  // Sends { nodeId, epoch, members } to each fd, with fds[i] as node ids[i].
+  // The member list is encoded once; only the leading nodeId differs.
+  void sendView(uint32_t type, const std::vector<int> &fds,
+                const std::vector<uint32_t> &ids) {
     std::vector<uint8_t> buf;
-    put_u32(buf, nodeId);
+    put_u32(buf, 0);
     put_u32(buf, epoch_);
     put_members(buf, members_);
-    return buf;
+    for (size_t i = 0; i < fds.size(); ++i) {
+      uint32_t be = htonl(ids[i]);
+      memcpy(buf.data(), &be, 4);
+      send(fds[i], type, buf);
+    }
   }
 
   void handleRegisterInitial(int fd, Reader &r) {
@@ -198,6 +243,8 @@ class Coordinator {
       return refuse(fd, "REGISTER_INITIAL nodeId beyond --initial-size");
     if (memberFd_.count(nodeId) || c.isMember || c.isPending)
       return refuse(fd, "REGISTER_INITIAL repeated");
+    if (address.size() > kMaxAddressBytes)
+      return refuse(fd, "address longer than kMaxAddressBytes");
     c.address = std::move(address);
     c.nodeId = nodeId;
     c.isMember = true;
@@ -211,40 +258,33 @@ class Coordinator {
       initialDone_ = true;
       LOG("all initial ranks registered, replying");
       std::vector<int> fds;
-      for (const auto &m : members_) fds.push_back(memberFd_[m.nodeId]);
-      for (size_t i = 0; i < fds.size(); ++i)
-        send(fds[i], REGISTER_INITIAL_REPLY, view(static_cast<uint32_t>(i)));
+      std::vector<uint32_t> ids;
+      for (const auto &m : members_) {
+        fds.push_back(memberFd_[m.nodeId]);
+        ids.push_back(m.nodeId);
+      }
+      sendView(REGISTER_INITIAL_REPLY, fds, ids);
     }
   }
 
-  // The reply is the current membership; the nodeIds in it are those of the
-  // current epoch, not the ones the INTEGRATE will carry.
   void handleRegisterNewcomer(int fd, Reader &r) {
     std::string address = r.bytes();
     Client &c = clients_[fd];
     if (!r.done()) return refuse(fd, "malformed REGISTER_NEWCOMER");
     if (c.isMember || c.isPending) return refuse(fd, "REGISTER_NEWCOMER repeated");
+    if (address.size() > kMaxAddressBytes)
+      return refuse(fd, "address longer than kMaxAddressBytes");
     c.address = std::move(address);
     c.isPending = true;
     pendingFds_.push_back(fd);
     LOG("REGISTER_NEWCOMER fd=%d (%zu waiting)", fd, pendingFds_.size());
-    std::vector<uint8_t> buf;
-    put_u32(buf, epoch_);
-    put_members(buf, members_);
-    send(fd, REGISTER_NEWCOMER_REPLY, buf);
+    send(fd, REGISTER_NEWCOMER_REPLY, {});
   }
 
-  void handleQueryPending(int fd, Reader &r) {
-    if (!r.done()) return refuse(fd, "malformed QUERY_PENDING");
-    std::vector<uint8_t> buf;
-    put_u32(buf, static_cast<uint32_t>(pendingFds_.size()));
-    LOG("QUERY_PENDING fd=%d -> %zu", fd, pendingFds_.size());
-    send(fd, QUERY_PENDING_REPLY, buf);
-  }
-
-  // Whether a waiting newcomer's connection is still open. A newcomer that
-  // exited after registering must not be admitted; its close may not have
-  // been handled yet when the COMMIT is.
+  // Whether a waiting newcomer's connection is still open. This catches a
+  // newcomer that exited after registering but whose close this loop has not
+  // handled yet. It narrows the window and does not close it: a newcomer that
+  // dies after this check is still admitted, and the job has to detect that.
   static bool stillOpen(int fd) {
     char b;
     ssize_t n = ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
@@ -277,7 +317,8 @@ class Coordinator {
       if (killSet.count(m.nodeId)) continue;
       auto it = memberFd_.find(m.nodeId);
       if (it == memberFd_.end())
-        return refuse(fd, "COMMIT keeps a member whose connection closed");
+        return refuse(fd, "COMMIT keeps a member whose connection closed (nodeId " +
+                              std::to_string(m.nodeId) + ")");
       survivorFds.push_back(it->second);
     }
     std::vector<int> killedFds;
@@ -304,7 +345,6 @@ class Coordinator {
     delta.killedOldIds.assign(killSet.begin(), killSet.end());
     for (auto &kv : clients_) kv.second.isMember = false;
     memberFd_.clear();
-    barrierFds_.clear();
     std::vector<Member> next;
     std::vector<int> nextFds = survivorFds;
     nextFds.insert(nextFds.end(), admittedFds.begin(), admittedFds.end());
@@ -319,16 +359,9 @@ class Coordinator {
     members_ = std::move(next);
     const uint32_t initiatorId = clients_[fd].nodeId;
 
-    for (int nfd : admittedFds) send(nfd, INTEGRATE, view(clients_[nfd].nodeId));
-    if (g_pushReconfig) {
-      for (int sfd : survivorFds) {
-        if (sfd == fd || !clients_.count(sfd)) continue;
-        std::vector<uint8_t> buf;
-        put_u32(buf, clients_[sfd].nodeId);
-        put_delta(buf, delta);
-        send(sfd, RECONFIG, buf);
-      }
-    }
+    std::vector<uint32_t> admittedIds;
+    for (int nfd : admittedFds) admittedIds.push_back(clients_[nfd].nodeId);
+    sendView(INTEGRATE, admittedFds, admittedIds);
     // Each killed process closes its own end when it exits.
     for (int kfd : killedFds) send(kfd, DIE, {});
 
@@ -339,36 +372,16 @@ class Coordinator {
         members_.size(), delta.killedOldIds.size(), admittedFds.size());
     send(fd, COMMIT_REPLY, buf);
   }
-
-  void handleBarrier(int fd, Reader &r) {
-    uint32_t reqEpoch = r.u32();
-    uint32_t nodeId = r.u32();
-    if (!r.done()) return refuse(fd, "malformed BARRIER");
-    const Client &c = clients_[fd];
-    if (!c.isMember || c.nodeId != nodeId || reqEpoch != epoch_)
-      return refuse(fd, "BARRIER from a non-member or for another epoch");
-    if (!barrierFds_.emplace(nodeId, fd).second)
-      return refuse(fd, "BARRIER entered twice");
-    LOG("BARRIER fd=%d node=%u (%zu/%zu)", fd, nodeId, barrierFds_.size(),
-        members_.size());
-    if (barrierFds_.size() == members_.size()) {
-      std::map<uint32_t, int> released;
-      released.swap(barrierFds_);
-      for (auto &kv : released) send(kv.second, BARRIER_REPLY, {});
-    }
-  }
 };
 
 void usage() {
   fprintf(stderr,
           "Usage: charm_coordinator --port P --initial-size N [--io-timeout S]\n"
-          "                         [--push-reconfig] [--verbose]\n"
+          "                         [--verbose]\n"
           "  --port P          TCP port; 0 lets the OS choose (it is printed)\n"
           "  --initial-size N  number of processes the job starts with\n"
-          "  --io-timeout S    drop a client that stalls a send or receive for\n"
-          "                    S seconds (default 10; 0 = never)\n"
-          "  --push-reconfig   send each committed change to the surviving\n"
-          "                    members too, for jobs that cannot fan it out\n");
+          "  --io-timeout S    drop a client that stops for S seconds in the\n"
+          "                    middle of a frame (default 10; 0 = never)\n");
   exit(1);
 }
 
@@ -385,12 +398,11 @@ int main(int argc, char **argv) {
       {"initial-size", required_argument, nullptr, 'n'},
       {"io-timeout", required_argument, nullptr, 't'},
       {"verbose", no_argument, nullptr, 'v'},
-      {"push-reconfig", no_argument, nullptr, 'r'},
       {nullptr, 0, nullptr, 0},
   };
   int c;
   char *end;
-  while ((c = getopt_long(argc, argv, "p:n:t:vr", opts, nullptr)) != -1) {
+  while ((c = getopt_long(argc, argv, "p:n:t:v", opts, nullptr)) != -1) {
     switch (c) {
       case 'p':
         port = strtol(optarg, &end, 10);
@@ -405,7 +417,6 @@ int main(int argc, char **argv) {
         if (*end) usage();
         break;
       case 'v': g_verbose = true; break;
-      case 'r': g_pushReconfig = true; break;
       default: usage();
     }
   }
@@ -413,6 +424,7 @@ int main(int argc, char **argv) {
       initialSize > 1000000 || ioTimeout < 0)
     usage();
 
+  ensureFdLimit(static_cast<uint32_t>(initialSize));
   Coordinator coord(static_cast<int>(port), static_cast<uint32_t>(initialSize),
                     ioTimeout);
   coord.run();

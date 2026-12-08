@@ -6,7 +6,8 @@
 // recover its place in the job after that, so callers treat false as fatal.
 // Waits that may last long by design: register_initial (until every initial
 // process has registered) and await_integrate (until a rescale admits the
-// newcomer). set_io_timeout (wire.h) bounds the others where wanted.
+// newcomer). set_io_timeout (wire.h) bounds the others; it stays on the
+// socket, so it bounds every later wait too until it is reset.
 
 #ifndef RECONVERSE_RESCALE_COORD_CLIENT_H
 #define RECONVERSE_RESCALE_COORD_CLIENT_H
@@ -15,6 +16,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -25,9 +27,10 @@
 namespace cmi {
 namespace coord {
 
-// Connects over IPv4, retrying while the coordinator is not yet listening
-// (processes may start before it). Returns the socket, or -1 if every
-// attempt failed.
+// Connects over IPv4. While the connection is refused (the coordinator is not
+// listening yet; processes may start first) it retries, up to retries times
+// retryUsec in all: that is the caller's startup budget, not a protocol
+// value. Any other failure returns -1 at once. Returns the socket or -1.
 inline int connect_blocking(const char *host, int port, int retries = 50,
                             int retryUsec = 100 * 1000) {
   addrinfo hints{};
@@ -38,12 +41,15 @@ inline int connect_blocking(const char *host, int port, int retries = 50,
   addrinfo *res = nullptr;
   if (getaddrinfo(host, portStr, &hints, &res) != 0) return -1;
   int fd = -1;
-  for (int i = 0; i < retries && fd < 0; ++i) {
+  bool refused = true;
+  for (int i = 0; i < retries && fd < 0 && refused; ++i) {
     if (i > 0) usleep(retryUsec);
+    refused = false;
     for (addrinfo *a = res; a && fd < 0; a = a->ai_next) {
       fd = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
       if (fd < 0) continue;
       if (::connect(fd, a->ai_addr, a->ai_addrlen) != 0) {
+        if (errno == ECONNREFUSED) refused = true;
         ::close(fd);
         fd = -1;
       }
@@ -61,12 +67,6 @@ struct ClusterView {
 };
 
 namespace detail {
-inline bool ids_are_compact(const std::vector<Member> &m) {
-  for (size_t i = 0; i < m.size(); ++i)
-    if (m[i].nodeId != i) return false;
-  return true;
-}
-
 // nodeId, epoch, members: REGISTER_INITIAL_REPLY and INTEGRATE.
 inline bool read_view(const Frame &f, ClusterView *out) {
   Reader r(f.payload);
@@ -74,29 +74,10 @@ inline bool read_view(const Frame &f, ClusterView *out) {
   v.nodeId = r.u32();
   v.epoch = r.u32();
   v.members = r.members();
-  if (!r.done() || !ids_are_compact(v.members) ||
-      v.nodeId >= v.members.size())
-    return false;
+  if (!r.done() || v.nodeId >= v.members.size()) return false;
+  for (size_t i = 0; i < v.members.size(); ++i)
+    if (v.members[i].nodeId != i) return false;
   *out = std::move(v);
-  return true;
-}
-
-// newNodeId, Delta: COMMIT_REPLY and RECONFIG.
-inline bool read_delta_view(const Frame &f, uint32_t oldEpoch,
-                            const std::vector<Member> &oldMembers,
-                            ClusterView *out, Delta *delta) {
-  Reader r(f.payload);
-  uint32_t nodeId = r.u32();
-  Delta d = r.delta();
-  ClusterView v;
-  if (!r.done() || d.epoch != oldEpoch + 1 ||
-      !apply_member_delta(oldMembers, d, &v.members) ||
-      nodeId >= v.members.size())
-    return false;
-  v.nodeId = nodeId;
-  v.epoch = d.epoch;
-  *out = std::move(v);
-  if (delta) *delta = std::move(d);
   return true;
 }
 }  // namespace detail
@@ -113,25 +94,15 @@ inline bool register_initial(int fd, uint32_t rank, const void *addr,
          out->nodeId == rank;
 }
 
-// A newcomer registers in two steps. register_newcomer returns at once with
-// the current membership (snapshot->nodeId is 0: none is assigned yet), so
-// the newcomer can connect to its peers while it waits. await_integrate then
-// blocks until a COMMIT admits it and returns the membership it joins, which
-// may differ from the snapshot.
-inline bool register_newcomer(int fd, const void *addr, uint32_t addrLen,
-                              ClusterView *snapshot) {
+// A newcomer registers in two steps. register_newcomer returns once the
+// coordinator has queued it for admission; await_integrate then blocks until
+// a COMMIT admits it and returns the membership it joins.
+inline bool register_newcomer(int fd, const void *addr, uint32_t addrLen) {
   std::vector<uint8_t> p;
   put_bytes(p, addr, addrLen);
   if (!send_frame(fd, REGISTER_NEWCOMER, p)) return false;
   Frame f = read_frame(fd);
-  if (f.type != REGISTER_NEWCOMER_REPLY) return false;
-  Reader r(f.payload);
-  ClusterView v;
-  v.epoch = r.u32();
-  v.members = r.members();
-  if (!r.done() || !detail::ids_are_compact(v.members)) return false;
-  *snapshot = std::move(v);
-  return true;
+  return f.type == REGISTER_NEWCOMER_REPLY && f.payload.empty();
 }
 
 inline bool await_integrate(int fd, ClusterView *out) {
@@ -139,22 +110,11 @@ inline bool await_integrate(int fd, ClusterView *out) {
   return f.type == INTEGRATE && detail::read_view(f, out);
 }
 
-// How many newcomers are registered and waiting to be admitted.
-inline bool query_pending(int fd, uint32_t *count) {
-  if (!send_frame(fd, QUERY_PENDING, {})) return false;
-  Frame f = read_frame(fd);
-  if (f.type != QUERY_PENDING_REPLY) return false;
-  Reader r(f.payload);
-  uint32_t n = r.u32();
-  if (!r.done()) return false;
-  *count = n;
-  return true;
-}
-
 // Commits a rescale: the members in kills (old ids) leave, and up to take
-// waiting newcomers join (fewer if fewer are waiting). view is the caller's
-// current membership. On success out is the new membership and, if delta is
-// given, the change that produced it, as the survivors need it.
+// waiting newcomers join (fewer if fewer are waiting; delta->added says how
+// many did). view is the caller's current membership. On success out is the
+// new membership and, if delta is given, the change that produced it, which
+// the other survivors need (decode_delta in wire.h).
 inline bool commit(int fd, const ClusterView &view,
                    const std::vector<uint32_t> &kills, uint32_t take,
                    ClusterView *out, Delta *delta = nullptr) {
@@ -164,30 +124,27 @@ inline bool commit(int fd, const ClusterView &view,
   put_u32(p, take);
   if (!send_frame(fd, COMMIT, p)) return false;
   Frame f = read_frame(fd);
-  return f.type == COMMIT_REPLY &&
-         detail::read_delta_view(f, view.epoch, view.members, out, delta);
+  if (f.type != COMMIT_REPLY || f.payload.size() < 4) return false;
+  Reader r(f.payload.data(), 4);
+  ClusterView v;
+  v.nodeId = r.u32();
+  Delta d;
+  if (!decode_delta(f.payload.data() + 4, f.payload.size() - 4, view.epoch,
+                    view.members, &d, &v.members))
+    return false;
+  // The initiator survives, renumbered past the killed members below it.
+  uint32_t expectId = view.nodeId;
+  for (uint32_t k : d.killedOldIds)
+    if (k < view.nodeId) --expectId;
+  if (v.nodeId != expectId) return false;
+  v.epoch = d.epoch;
+  *out = std::move(v);
+  if (delta) *delta = std::move(d);
+  return true;
 }
 
-// A member other than the initiator, after a COMMIT. Returns true with the
-// new membership on RECONFIG (sent only by a coordinator run with
-// --push-reconfig). Returns false with *gotDie set on DIE (this member was
-// killed), and false with *gotDie clear on any failure.
-inline bool await_reconfig_or_die(int fd, const ClusterView &view,
-                                  ClusterView *out, bool *gotDie) {
-  Frame f = read_frame(fd);
-  *gotDie = f.type == DIE;
-  return f.type == RECONFIG &&
-         detail::read_delta_view(f, view.epoch, view.members, out, nullptr);
-}
-
-// Returns once every member of the current epoch has called it.
-inline bool barrier(int fd, uint32_t epoch, uint32_t nodeId) {
-  std::vector<uint8_t> p;
-  put_u32(p, epoch);
-  put_u32(p, nodeId);
-  if (!send_frame(fd, BARRIER, p)) return false;
-  return read_frame(fd).type == BARRIER_REPLY;
-}
+// A member being removed: true once DIE arrives.
+inline bool await_die(int fd) { return read_frame(fd).type == DIE; }
 
 }  // namespace coord
 }  // namespace cmi

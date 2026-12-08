@@ -104,12 +104,11 @@ class Reader {
     return s;
   }
 
-  // The counts below come off the wire, so reserve no more than the bytes
-  // left could hold.
+  // A count off the wire is not trusted for reserve(): each element read
+  // consumes bytes or clears ok_, so a bogus count ends the loop early.
   std::vector<uint32_t> u32_vec() {
     uint32_t n = u32();
     std::vector<uint32_t> out;
-    out.reserve(cap(n, 4));
     for (uint32_t i = 0; i < n && ok_; ++i) out.push_back(u32());
     return out;
   }
@@ -117,7 +116,6 @@ class Reader {
   std::vector<Member> members() {
     uint32_t n = u32();
     std::vector<Member> out;
-    out.reserve(cap(n, 8));
     for (uint32_t i = 0; i < n && ok_; ++i) {
       Member m;
       m.nodeId = u32();
@@ -139,11 +137,6 @@ class Reader {
   const uint8_t *p_;
   const uint8_t *end_;
   bool ok_ = true;
-
-  size_t cap(uint32_t n, size_t minBytes) const {
-    size_t most = static_cast<size_t>(end_ - p_) / minBytes;
-    return n < most ? n : most;
-  }
 };
 
 // The membership after a delta. oldMembers is in old-id order with
@@ -172,6 +165,22 @@ inline bool apply_member_delta(const std::vector<Member> &oldMembers,
   return true;
 }
 
+// Decodes a Delta payload (n bytes at p, nothing else in it) and applies it
+// to the membership of oldEpoch. Fails unless the payload is well formed, its
+// epoch is oldEpoch + 1 and it fits oldMembers. For a survivor that receives
+// the delta from another process rather than from the coordinator.
+inline bool decode_delta(const uint8_t *p, size_t n, uint32_t oldEpoch,
+                         const std::vector<Member> &oldMembers, Delta *delta,
+                         std::vector<Member> *members) {
+  Reader r(p, n);
+  Delta d = r.delta();
+  if (!r.done() || d.epoch != oldEpoch + 1 ||
+      !apply_member_delta(oldMembers, d, members))
+    return false;
+  *delta = std::move(d);
+  return true;
+}
+
 // Options every coordinator connection gets, on both ends: no Nagle delay
 // (each exchange is a small request and a small reply, which Nagle plus
 // delayed ACK would hold for tens of milliseconds), no SIGPIPE when the peer
@@ -187,14 +196,27 @@ inline void configure_socket(int fd) {
   if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
-// Bounds each blocking send and receive on fd; a read or write that waits
-// longer fails as a closed connection would. 0 waits forever (the default
-// for a new socket).
-inline void set_io_timeout(int fd, double seconds) {
+namespace detail {
+inline timeval to_timeval(double seconds) {
   timeval tv;
   tv.tv_sec = static_cast<time_t>(seconds);
   tv.tv_usec = static_cast<suseconds_t>((seconds - tv.tv_sec) * 1e6);
+  return tv;
+}
+}  // namespace detail
+
+// Bounds every later blocking receive on fd (the setting stays on the
+// socket); one that waits longer fails as a closed connection would. 0 waits
+// forever, the default for a new socket.
+inline void set_recv_timeout(int fd, double seconds) {
+  timeval tv = detail::to_timeval(seconds);
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+// As set_recv_timeout, for sends too.
+inline void set_io_timeout(int fd, double seconds) {
+  set_recv_timeout(fd, seconds);
+  timeval tv = detail::to_timeval(seconds);
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 

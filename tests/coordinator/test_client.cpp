@@ -1,21 +1,26 @@
-// Drives a running charm_coordinator through the client API in
-// src/rescale/coord_client.h, playing every process of a job:
-//   - 4 initial members register; each gets its launcher rank as nodeId;
-//   - a COMMIT kills member 1: survivors 0,2,3 become 0,1,2, member 1 gets DIE;
-//   - two newcomers register and one exits; a COMMIT asking for 2 admits the
-//     live one as node 3 (the dead one and the missing second are skipped);
-//   - a COMMIT kills node 1 again, which renumbers the newcomer from 3 to 2;
-//   - barriers over epochs 0 and 3; refused requests close their connection
-//     and leave the coordinator running.
-// With --push-reconfig (the coordinator's option) the survivors must get
-// RECONFIG with their new nodeIds; without it they must get nothing.
+// Drives a running charm_coordinator (started with --initial-size 4) through
+// the client API in src/rescale/coord_client.h, playing every process of a
+// job:
+//   - 4 initial members register, out of rank order;
+//   - COMMIT 1 kills node 1: survivors 0,2,3 become 0,1,2; node 1 gets DIE;
+//     a registration for the freed rank 3 is then refused;
+//   - two newcomers register and one exits; COMMIT 2, asking for 2, admits
+//     the live one as node 3;
+//   - COMMIT 3 kills node 1 again, which renumbers the newcomer from 3 to 2;
+//   - node 1 asking to kill itself is refused;
+//   - COMMIT 4 kills nodes 2 and 1 (given unsorted) and admits two
+//     newcomers, numbered from the survivor count (1 and 2);
+//   - COMMIT 5 comes from node 2 and kills node 0; the initiator becomes 1;
+//   - malformed and foreign requests are refused, and COMMIT 6 still works;
+//   - a COMMIT for a past epoch, and one that keeps a member whose connection
+//     is closed, are refused.
+// run_coordinator.sh checks that each refusal was made for its reason.
 //
-// Usage: coordinator_test_client HOST PORT [--push-reconfig]
+// Usage: coordinator_test_client HOST PORT
 
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include <string>
 #include <thread>
@@ -57,61 +62,36 @@ bool sameMembers(const std::vector<Member> &m,
   return true;
 }
 
-// True once the coordinator has closed fd (and sent nothing first).
-bool closedByPeer(int fd) {
-  Frame f = read_frame(fd);
-  return f.type == 0;
-}
+// True if the coordinator closed fd without sending anything first.
+bool closedByPeer(int fd) { return read_frame(fd).type == 0; }
 
-// True if nothing is waiting to be read on fd within the given time.
+// True if nothing arrives on fd within ms milliseconds.
 bool nothingArrives(int fd, int ms) {
   pollfd p = {fd, POLLIN, 0};
   return poll(&p, 1, ms) == 0;
 }
 
-// A survivor's view after a COMMIT, as the RECONFIG push gives it.
-void expectReconfig(int fd, const ClusterView &before, uint32_t newId,
-                    const std::vector<std::string> &addrs) {
-  ClusterView after;
-  bool gotDie = true;
-  CHECK(await_reconfig_or_die(fd, before, &after, &gotDie));
-  CHECK(!gotDie);
-  CHECK(after.nodeId == newId);
-  CHECK(after.epoch == before.epoch + 1);
-  CHECK(sameMembers(after.members, addrs));
+int newcomer(const std::string &addr) {
+  int fd = connectOne();
+  CHECK(register_newcomer(fd, addr.data(), static_cast<uint32_t>(addr.size())));
+  return fd;
 }
 
-void expectDie(int fd, const ClusterView &before) {
-  ClusterView ignored;
-  bool gotDie = false;
-  CHECK(!await_reconfig_or_die(fd, before, &ignored, &gotDie));
-  CHECK(gotDie);
-}
-
-// Every fd enters the barrier at once (each from its own thread, since the
-// call blocks until all have arrived).
-void barrierAll(const std::vector<int> &fds, uint32_t epoch) {
-  std::vector<std::thread> ts;
-  std::vector<char> ok(fds.size(), 0);
-  for (size_t i = 0; i < fds.size(); ++i)
-    ts.emplace_back([&, i] {
-      ok[i] = barrier(fds[i], epoch, static_cast<uint32_t>(i));
-    });
-  for (auto &t : ts) t.join();
-  for (char o : ok) CHECK(o);
+ClusterView as(const ClusterView &v, uint32_t nodeId) {
+  ClusterView out = v;
+  out.nodeId = nodeId;
+  return out;
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 3 || argc > 4 ||
-      (argc == 4 && strcmp(argv[3], "--push-reconfig") != 0)) {
-    fprintf(stderr, "Usage: %s HOST PORT [--push-reconfig]\n", argv[0]);
+  if (argc != 3) {
+    fprintf(stderr, "Usage: %s HOST PORT\n", argv[0]);
     return 1;
   }
   g_host = argv[1];
   g_port = atoi(argv[2]);
-  const bool push = argc == 4;
 
   // Four initial members. Registration blocks until all four are in.
   const int N = 4;
@@ -140,112 +120,149 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr, "registered 4 initial members\n");
 
-  // Refused: a second registration for a taken rank, and a frame header that
-  // claims more than kMaxFrameBytes (what a stray HTTP request looks like).
+  // Refused: a frame header that claims more than kMaxFrameBytes (what a
+  // stray HTTP request looks like).
   {
-    int late = connectOne();
-    ClusterView ignored;
-    CHECK(!register_initial(late, 1, "x", 1, &ignored));
-    close(late);
     int junk = connectOne();
     const char req[] = "GET / HTTP/1.0\r\n\r\n";
     CHECK(write_all(junk, req, sizeof(req) - 1));
     CHECK(closedByPeer(junk));
     close(junk);
-    uint32_t pending = 99;
-    CHECK(query_pending(fd[0], &pending));
-    CHECK(pending == 0);
   }
 
-  barrierAll(fd, 0);
-
-  // COMMIT 1: member 1 leaves. 0,2,3 -> 0,1,2.
+  // COMMIT 1: node 1 leaves. 0,2,3 -> 0,1,2.
   ClusterView v1;
   Delta d1;
   CHECK(commit(fd[0], v0[0], {1}, 0, &v1, &d1));
-  CHECK(v1.nodeId == 0 && v1.epoch == 1);
-  CHECK(sameMembers(v1.members, {"proc-0", "proc-2", "proc-3"}));
+  const std::vector<std::string> m1 = {"proc-0", "proc-2", "proc-3"};
+  CHECK(v1.nodeId == 0 && v1.epoch == 1 && sameMembers(v1.members, m1));
   CHECK(d1.epoch == 1 && d1.killedOldIds == std::vector<uint32_t>{1});
   CHECK(d1.added.empty());
-  expectDie(fd[1], v0[1]);
+  CHECK(await_die(fd[1]));
   close(fd[1]);
-  if (push) {
-    expectReconfig(fd[2], v0[2], 1, {"proc-0", "proc-2", "proc-3"});
-    expectReconfig(fd[3], v0[3], 2, {"proc-0", "proc-2", "proc-3"});
-  } else {
+  CHECK(nothingArrives(fd[2], 50) && nothingArrives(fd[3], 50));
+
+  // Refused: REGISTER_INITIAL for rank 3, free after the shrink. Accepted, it
+  // would bring the membership back to 4 and send REGISTER_INITIAL_REPLY to
+  // every member.
+  {
+    int late = connectOne();
+    ClusterView ignored;
+    CHECK(!register_initial(late, 3, "x", 1, &ignored));
+    close(late);
+    CHECK(nothingArrives(fd[0], 100));
     CHECK(nothingArrives(fd[2], 100));
     CHECK(nothingArrives(fd[3], 100));
   }
   fprintf(stderr, "commit 1: killed node 1, survivors renumbered\n");
 
   // Two newcomers; the second exits before any COMMIT.
-  int nc = connectOne();
-  int gone = connectOne();
-  ClusterView snap;
-  CHECK(register_newcomer(nc, "new-0", 5, &snap));
-  CHECK(snap.epoch == 1);
-  CHECK(sameMembers(snap.members, {"proc-0", "proc-2", "proc-3"}));
-  CHECK(register_newcomer(gone, "new-1", 5, &snap));
-  uint32_t pending = 0;
-  CHECK(query_pending(fd[0], &pending));
-  CHECK(pending == 2);
+  int nc = newcomer("new-0");
+  int gone = newcomer("new-1");
   close(gone);
 
   // COMMIT 2: ask for 2; only the live newcomer joins, as node 3.
   ClusterView v2;
   Delta d2;
   CHECK(commit(fd[0], v1, {}, 2, &v2, &d2));
-  CHECK(v2.nodeId == 0 && v2.epoch == 2);
   const std::vector<std::string> m2 = {"proc-0", "proc-2", "proc-3", "new-0"};
-  CHECK(sameMembers(v2.members, m2));
+  CHECK(v2.nodeId == 0 && v2.epoch == 2 && sameMembers(v2.members, m2));
   CHECK(d2.killedOldIds.empty() && d2.added.size() == 1);
   CHECK(d2.added[0].nodeId == 3 && d2.added[0].address == "new-0");
   ClusterView ncView;
   CHECK(await_integrate(nc, &ncView));
   CHECK(ncView.nodeId == 3 && ncView.epoch == 2);
   CHECK(sameMembers(ncView.members, m2));
-  ClusterView s2 = v1, s3 = v1;  // the survivors' views at epoch 1
-  s2.nodeId = 1;
-  s3.nodeId = 2;
-  if (push) {
-    expectReconfig(fd[2], s2, 1, m2);
-    expectReconfig(fd[3], s3, 2, m2);
-  } else {
-    CHECK(nothingArrives(fd[2], 100));
-    CHECK(nothingArrives(fd[3], 100));
-  }
-  CHECK(query_pending(fd[0], &pending));
-  CHECK(pending == 0);
   fprintf(stderr, "commit 2: admitted 1 newcomer as node 3\n");
 
   // COMMIT 3: node 1 (proc-2) leaves; the newcomer moves from 3 to 2.
   ClusterView v3;
-  Delta d3;
-  CHECK(commit(fd[0], v2, {1}, 0, &v3, &d3));
+  CHECK(commit(fd[0], v2, {1}, 0, &v3));
   const std::vector<std::string> m3 = {"proc-0", "proc-3", "new-0"};
-  CHECK(v3.nodeId == 0 && v3.epoch == 3);
-  CHECK(sameMembers(v3.members, m3));
-  s2.epoch = s3.epoch = 2;
-  s2.members = s3.members = v2.members;
-  expectDie(fd[2], s2);
+  CHECK(v3.nodeId == 0 && v3.epoch == 3 && sameMembers(v3.members, m3));
+  CHECK(await_die(fd[2]));
   close(fd[2]);
-  if (push) {
-    expectReconfig(fd[3], s3, 1, m3);
-    expectReconfig(nc, ncView, 2, m3);
-  } else {
-    CHECK(nothingArrives(fd[3], 100));
-    CHECK(nothingArrives(nc, 100));
-  }
   fprintf(stderr, "commit 3: killed node 1, newcomer renumbered to 2\n");
 
-  barrierAll({fd[0], fd[3], nc}, 3);
-
-  // Refused: a COMMIT for a past epoch closes the initiator's connection.
-  ClusterView stale;
-  CHECK(!commit(fd[0], v2, {}, 0, &stale));
-  close(fd[0]);
+  // Refused: node 1 (proc-3) asks to kill itself. Its connection is closed,
+  // so COMMIT 4 also kills a member that is already gone (no DIE to send).
+  ClusterView ignored;
+  CHECK(!commit(fd[3], as(v3, 1), {1}, 0, &ignored));
   close(fd[3]);
+
+  // COMMIT 4: two kills, given unsorted, and two admissions. The survivors
+  // are {proc-0}, so the newcomers are 1 and 2 (from S = 1, not from the old
+  // size 3).
+  int na = newcomer("new-a");
+  int nb = newcomer("new-b");
+  ClusterView v4;
+  Delta d4;
+  CHECK(commit(fd[0], v3, {2, 1}, 2, &v4, &d4));
+  const std::vector<std::string> m4 = {"proc-0", "new-a", "new-b"};
+  CHECK(v4.nodeId == 0 && v4.epoch == 4 && sameMembers(v4.members, m4));
+  CHECK((d4.killedOldIds == std::vector<uint32_t>{1, 2}));
+  CHECK(d4.added.size() == 2 && d4.added[0].nodeId == 1 &&
+        d4.added[1].nodeId == 2);
+  CHECK(await_die(nc));
   close(nc);
+  ClusterView va, vb;
+  CHECK(await_integrate(na, &va) && va.nodeId == 1 && va.epoch == 4 &&
+        sameMembers(va.members, m4));
+  CHECK(await_integrate(nb, &vb) && vb.nodeId == 2 && vb.epoch == 4 &&
+        sameMembers(vb.members, m4));
+  fprintf(stderr, "commit 4: killed 2, admitted 2 as nodes 1 and 2\n");
+
+  // COMMIT 5 from node 2 (new-b): node 0 leaves; the initiator becomes 1.
+  ClusterView v5;
+  CHECK(commit(nb, vb, {0}, 0, &v5));
+  const std::vector<std::string> m5 = {"new-a", "new-b"};
+  CHECK(v5.nodeId == 1 && v5.epoch == 5 && sameMembers(v5.members, m5));
+  CHECK(await_die(fd[0]));
+  close(fd[0]);
+  CHECK(nothingArrives(na, 50));
+  fprintf(stderr, "commit 5: node 2 killed node 0 and became node 1\n");
+
+  // Refused from strangers: a COMMIT from a non-member, an unknown type, an
+  // address with its bytes missing, and an address that is too long.
+  for (int kind = 0; kind < 4; ++kind) {
+    int x = connectOne();
+    std::vector<uint8_t> p;
+    if (kind == 0) {
+      put_u32(p, 5);
+      put_u32_vec(p, {});
+      put_u32(p, 0);
+      CHECK(send_frame(x, COMMIT, p));
+    } else if (kind == 1) {
+      CHECK(send_frame(x, 99, p));
+    } else if (kind == 2) {
+      put_u32(p, 9);  // claims 9 bytes, none follow
+      CHECK(send_frame(x, REGISTER_NEWCOMER, p));
+    } else {
+      std::string big(kMaxAddressBytes + 1, 'a');
+      put_bytes(p, big.data(), static_cast<uint32_t>(big.size()));
+      CHECK(send_frame(x, REGISTER_NEWCOMER, p));
+    }
+    CHECK(closedByPeer(x));
+    close(x);
+  }
+
+  // COMMIT 6 from node 0 (new-a): nothing changes but the epoch.
+  ClusterView v6;
+  Delta d6;
+  CHECK(commit(na, as(v5, 0), {}, 0, &v6, &d6));
+  CHECK(v6.nodeId == 0 && v6.epoch == 6 && sameMembers(v6.members, m5));
+  CHECK(d6.killedOldIds.empty() && d6.added.empty());
+
+  // Refused: a COMMIT for a past epoch closes nb's connection. Writing on
+  // that closed connection again must fail, not raise SIGPIPE.
+  ClusterView stale;
+  CHECK(!commit(nb, v5, {}, 0, &stale));
+  CHECK(!commit(nb, v5, {}, 0, &stale));
+  CHECK(!commit(nb, v5, {}, 0, &stale));
+  close(nb);
+  // Refused: a COMMIT that keeps nb, whose connection is closed.
+  CHECK(!commit(na, v6, {}, 0, &stale));
+  close(na);
 
   printf("coordinator_test: PASS\n");
   return 0;
