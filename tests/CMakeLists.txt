@@ -79,6 +79,9 @@ add_subdirectory(interop_flush)
 add_subdirectory(nodeq_sharing)
 add_subdirectory(randomized_msgq)
 add_subdirectory(c_program)
+if(TARGET charm_coordinator)
+  add_subdirectory(coordinator)
+endif()
 
 # Add a test that configures, builds, and runs standalone_project
 add_test(NAME standalone_project_build_and_test
