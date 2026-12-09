@@ -227,6 +227,11 @@ CLINKAGE void CcdCallBacksReset(void *ignored);
  * Initialize the callback containers
  */
 void CcdModuleInit() {
+  // A survivor pass after a rescale keeps every callback list and the
+  // periodic schedule (the timer epoch does not move), and must not register
+  // the idle-reset callbacks a second time. A thread's first call sets
+  // pcb.resolution, so it is zero only before that.
+  if (_Cmi_rescalePass > 0 && pcb.resolution != 0.0) return;
   _ccd_num_timed_cond_cbs = 0;
   _ccd_numchecks = 1;
   double curTime = CmiWallTimer();

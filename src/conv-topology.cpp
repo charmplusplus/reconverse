@@ -212,6 +212,9 @@ static int cpuTopoRecvHandlerIdx;
 static CpuTopology cpuTopo;
 static int done = 0;
 static int _noip = 0;
+// LrtsPeOnNode's answer when the gather did not run: logical node -> its PEs.
+static std::vector<std::vector<int>> bylogicalnode;
+
 
 }  // namespace CpuTopoDetails
 
@@ -232,6 +235,28 @@ using namespace CpuTopoDetails;
 // }
 
 static std::atomic<bool> cpuTopoSyncHandlerDone{};
+
+// The gather keeps its results in file-scope state. A survivor pass after a
+// rescale runs it again, for the job as it now is, so the previous pass's
+// answers go first. Rank 0 of each process, between node barriers.
+static void cpuTopoReset()
+{
+  // nodeIDs and startBindingGroups point into the broadcast message the
+  // last gather received, which is left allocated.
+  topomsg = NULL;
+  cpuTopo.nodeIDs = NULL;
+  startBindingGroups = NULL;
+  delete[] cpuTopo.bynodes;
+  cpuTopo.bynodes = NULL;
+  cpuTopo.numPes = 0;
+  cpuTopo.numNodes = 0;
+  CpuTopology::supported = 0;
+  hostTable.clear();
+  bindingTable.clear();
+  bylogicalnode.clear();
+  done = 0;
+  cpuTopoSyncHandlerDone = false;
+}
 
 static void cpuTopoSyncWait(std::atomic<bool>& done)
 {
@@ -382,7 +407,6 @@ void LrtsPeOnNode(int node, int** pelist, int* num)
 {
   if (!cpuTopo.supported)
   {
-    static std::vector<std::vector<int>> bylogicalnode;
     if (bylogicalnode.empty())
     {
       bylogicalnode.resize(CmiNumNodes());
@@ -545,6 +569,7 @@ void LrtsInitCpuTopo(char** argv)
       {
         CmiSyncNodeBroadcastAllAndFree(
             sizeof(nodeTopoMsg) + (CmiNumPes() + CmiNumNodes()) * sizeof(int), (char*)topomsg);
+        topomsg = NULL;  // freed by the broadcast
 
         CsdSchedulePoll();
       }
@@ -590,17 +615,30 @@ extern "C" void LrtsInitCpuTopo(char** argv)
  * Every PE sets the flag at the end of its own first call, and reads it at
  * the start of its next one, so no PE can skip a gather its peers are still
  * running: LrtsInitCpuTopo has a node barrier every PE must reach. */
+/* A survivor pass after a rescale (CmiRescalePass() > 0) gathers again, for
+ * the job as it now is: the flag holds the pass the last gather ran in, plus
+ * one. The gather also registers its handlers, so it has to run where it ran
+ * on the first pass, for the survivor's handler indices to match (see
+ * CmiRegisterHandler). */
 static std::atomic<int> cpuTopoInitDone{0};
 
 void CmiInitCPUTopology(char** argv)
 {
-  if (cpuTopoInitDone.load(std::memory_order_acquire))
+  const int pass = _Cmi_rescalePass;
+  const int seen = cpuTopoInitDone.load(std::memory_order_acquire);
+  if (seen == pass + 1)
   {
     CcdRaiseCondition(CcdTOPOLOGY_AVAIL);
     return;
   }
+  if (seen != 0)
+  {
+    CmiNodeAllBarrier();
+    if (CmiMyRank() == 0) cpuTopoReset();
+    CmiNodeAllBarrier();
+  }
   LrtsInitCpuTopo(argv);
-  cpuTopoInitDone.store(1, std::memory_order_release);
+  cpuTopoInitDone.store(pass + 1, std::memory_order_release);
 }
 
 int CmiCpuTopologyEnabled() { return LrtsCpuTopoEnabled(); }

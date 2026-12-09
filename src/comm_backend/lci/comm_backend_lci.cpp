@@ -198,6 +198,9 @@ void free_mempool_block(void *ptr, void* mem_hndl)
 void CommBackendLCI::init_mempool()
 {
   CpvInitialize(mempool_type*, mempool);
+  // Kept on a survivor pass after a rescale: messages from it are in flight
+  // and queued, and a new pool would cost a registration on every pass.
+  if (_Cmi_rescalePass > 0 && CpvAccess(mempool) != NULL) return;
 
   CpvAccess(mempool) = mempool_init(mempool_options.mempool_init_size,
     alloc_mempool_block,

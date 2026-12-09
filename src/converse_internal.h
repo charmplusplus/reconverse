@@ -79,6 +79,8 @@ extern int backend_poll_thread; // every backend_poll_thread threads will call p
 #if CMK_SHRINK_EXPAND
 // Set by ConverseInitRescalable: this run may rescale (rescale/rescale.cpp).
 extern bool _Cmi_rescalable;
+// Handler-table replay on a survivor pass (convcore.cpp).
+void CmiHandlerCheckStartupReplay(void);
 #endif
 
 // Priority of the message QueueTop would return (smaller runs first), or

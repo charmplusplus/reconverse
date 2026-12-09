@@ -150,6 +150,22 @@ extern CmiNodeLock CmiMemLock_lock;
                         static int CMK_TAG(Cpv_inited_,v) = 0;  \
                         static t ** CMK_TAG(Cpv_addr_,v)
 
+/* The number of rescales this process has come through: 0 until the first
+   one, k on the survivor pass through ConverseInit after the k-th (see
+   ConverseInitRescalable). Always 0 in a build without
+   RECONVERSE_SHRINK_EXPAND. Read it through CmiRescalePass(); it is a variable
+   only so that CpvInitialize can test it.
+
+   CpvInitialize allocates a new cell on every call during the first pass, as
+   it always has. On a survivor pass a variable this thread has already
+   initialized keeps its cell, so whatever it points at (a queue, a table)
+   survives the second pass through initialization. */
+#ifdef __cplusplus
+extern "C" int _Cmi_rescalePass;
+#else
+extern int _Cmi_rescalePass;
+#endif
+
 #define CpvInitialize(t,v)\
     do {                                                               \
       CmiMemLock();                                                    \
@@ -161,8 +177,10 @@ extern CmiNodeLock CmiMemLock_lock;
       }                                                                \
       else                                                             \
         CmiMemUnlock();                                                \
-      t* cpvobj = CpvInit_Alloc_scalar(t);                             \
-      CMK_TAG(Cpv_,v) = cpvobj;                                        \
+      if (_Cmi_rescalePass == 0 || CMK_TAG(Cpv_,v) == NULL) {          \
+        t* cpvobj = CpvInit_Alloc_scalar(t);                           \
+        CMK_TAG(Cpv_,v) = cpvobj;                                      \
+      }                                                                \
       CMK_TAG(Cpv_addr_,v)[CmiMyRank()] = CMK_TAG(Cpv_,v);             \
     } while(0)
 

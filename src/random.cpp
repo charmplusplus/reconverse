@@ -9,6 +9,8 @@ thread_local Generator *_defaultStream;
 thread_local Distribution *distribution;
 
 void CrnInit(void) {
+  // A survivor pass after a rescale keeps the PE's stream where it was.
+  if (_Cmi_rescalePass > 0 && _defaultStream != nullptr) return;
 
   distribution = new Distribution(0.0, 1.0);
   _defaultStream =

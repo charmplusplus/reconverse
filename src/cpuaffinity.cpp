@@ -761,6 +761,20 @@ void CmiInitCPUAffinity(char **argv) {
     if (pemap != NULL) pemap_logical_flag = check_logical_indices(&pemap);
     show_affinity_flag = CmiGetArgFlagDesc(argv,"+showcpuaffinity", "print cpu affinity");
     CmiAssignOnce(&cpuPhyNodeAffinityRecvHandlerIdx, CmiRegisterHandler((CmiHandler)cpuPhyNodeAffinityRecvHandler));
+    // A survivor pass after a rescale runs on the threads the first pass
+    // bound, so the binding stays as it is (since #360 it is chosen within the
+    // CPUs the process started on, which binding has since narrowed). Only
+    // the topology gather is repeated, where the first pass ran it: it
+    // registers handlers, and their indices depend on the order.
+    static bool gatheredTopology = false;
+    if (_Cmi_rescalePass > 0) {
+      if (gatheredTopology) CmiInitCPUTopology(argv);
+      if (show_affinity_flag && CmiMyPe() == 0)
+        CmiPrintf("Reconverse> Rescale %d: cpu affinity kept from the first "
+                  "pass\n", _Cmi_rescalePass);
+      CmiNodeAllBarrier();
+      return;
+    }
     // setting default affinity (always needed, not the same as setting cpu affinity)
     int done = 0;
     CmiNodeAllBarrier();
@@ -794,7 +808,10 @@ void CmiInitCPUAffinity(char **argv) {
            pemap_logical_flag ? "logical indices" : "OS indices", pemap);
     }
     // If no pemap provided (+setcpuaffinity) make sure topology is ready
-    if (pemap == NULL) CmiInitCPUTopology(argv);
+    if (pemap == NULL) {
+      CmiInitCPUTopology(argv);
+      gatheredTopology = true;
+    }
     // if a pemap is provided
     if (pemap != NULL){
       int mycore = search_pemap(pemap, CmiMyPeGlobal());

@@ -132,6 +132,10 @@ bool pollTaskQueue() { return runTaken(CmiTakeTaskQueue()); }
 void CmiQueueRegisterInitThread() {
   //+old-scheduler and +randomized_msgq poll queues directly
   if (CmiSchedulerIsOld() || CmiSchedulerIsRandomized()) return;
+  //a survivor pass after a rescale keeps the thread's table
+  if (_Cmi_rescalePass > 0 && CpvInitialized(poll_handlers) &&
+      CpvAccess(poll_handlers) != nullptr)
+    return;
   std::vector<std::pair<QueuePollHandlerFn, unsigned int>> handlers;
   handlers.push_back(std::make_pair(pollConverseThreadQueue, 16));
   handlers.push_back(std::make_pair(pollNodePrioQueue, 1));
