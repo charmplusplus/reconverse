@@ -215,14 +215,16 @@ namespace detail {
 // Waits until fd is readable or the deadline passes (*timedOut is set).
 inline bool wait_readable(int fd, Deadline deadline, bool *timedOut) {
   for (;;) {
-    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now());
-    if (left.count() <= 0) {
+    auto left = deadline - std::chrono::steady_clock::now();
+    if (left <= Deadline::duration::zero()) {
       *timedOut = true;
       return false;
     }
+    // The time left in whole milliseconds, rounded up.
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        left + std::chrono::milliseconds(1) - Deadline::duration(1));
     pollfd p = {fd, POLLIN, 0};
-    int r = ::poll(&p, 1, static_cast<int>(left.count()));
+    int r = ::poll(&p, 1, static_cast<int>(ms.count()));
     if (r > 0) return true;
     if (r == 0) {
       *timedOut = true;
