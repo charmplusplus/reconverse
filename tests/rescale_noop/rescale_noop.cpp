@@ -22,9 +22,11 @@
 //   PE sends one probe into each local queue (its own queue, the urgent
 //   queue, the node queue, the node priority queue), one to each neighbour,
 //   and one that is forwarded 2P times. Each local probe runs once per
-//   rescale, after the cut. Neighbour and forwarded probes run once per PE and
-//   rescale. With P > 1, at least one neighbour probe per rescale runs after
-//   the cut;
+//   rescale, after its cut, and may run after a later cut: the scheduler
+//   serves the thread queue, where tokens and the next arm message land,
+//   before the priority and node queues. Neighbour and forwarded probes run
+//   once per PE and rescale. With P > 1, at least one neighbour probe per
+//   rescale runs after the cut;
 // - a timer set just before each cut fires once, after it.
 // PE 0 prints "rescale_noop: PASS".
 //
@@ -209,7 +211,7 @@ void probeHandler(void *vmsg) {
     return;
   }
   s->runs[m->kind]++;
-  if (m->sentPass + 1 == CmiRescalePass()) s->afterCut[m->kind]++;
+  if (m->sentPass < CmiRescalePass()) s->afterCut[m->kind]++;
   CmiFree(m);
 }
 
@@ -482,12 +484,14 @@ void noteHandler(void *vmsg) {
   CmiFree(m);
 }
 
-// Sends this PE's final numbers once the timer of the last cut has fired, or
-// 10 s after the last arm.
+// Sends this PE's final numbers once the timer of the last cut has fired and
+// every local probe has run, or 10 s after the last arm.
 void sendStats(void *, double) {
   PeState *s = CpvAccess(st);
-  if (s->mode != kReduce && s->timerRuns < CmiRescalePass() &&
-      CmiWallTimer() - s->armTime < 10.0) {
+  bool waiting = s->timerRuns < CmiRescalePass();
+  for (int k = kSelf; k < kLocalKinds; k++)
+    if (s->runs[k] < CmiRescalePass()) waiting = true;
+  if (s->mode != kReduce && waiting && CmiWallTimer() - s->armTime < 10.0) {
     CcdCallFnAfter(sendStats, NULL, 5.0);
     return;
   }
