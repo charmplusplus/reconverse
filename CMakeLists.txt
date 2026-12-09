@@ -71,6 +71,17 @@ if(CMK_HAS_XPMEM)
 endif()
 option(CMK_TASKQUEUE "use the task queue for work stealing" OFF)
 
+# No-restart shrink/expand (Charm++'s rescale without a restart). Adds the
+# entry point ConverseInitRescalable, under which a running process can leave
+# its scheduler at a cut and run initialization a second time with its queues,
+# handler table and timer kept. Off by default; with it off the entry point is
+# plain ConverseInit and nothing else changes. Charm++ passes the CMK_ spelling.
+option(RECONVERSE_SHRINK_EXPAND "no-restart shrink/expand support (CMK_SHRINK_EXPAND)" OFF)
+if(CMK_SHRINK_EXPAND)
+  set(RECONVERSE_SHRINK_EXPAND ON)
+endif()
+set(CMK_SHRINK_EXPAND ${RECONVERSE_SHRINK_EXPAND})
+
 # Coverage builds (Charm++'s --coverage): CmiAbort writes reconverse's clang
 # profile before it aborts, which would otherwise skip the profile runtime's
 # write at exit. The compile flags (-fprofile-instr-generate) come from the

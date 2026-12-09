@@ -180,6 +180,12 @@ bool thread_queue_per_producer; // +thread_queue_per_producer: PE thread queues 
 int node_queue_max; // +node_queue_max: consecutive node-queue messages before the PE's own work gets a turn (both schedulers)
 int backend_poll_thread;
 
+#if CMK_SHRINK_EXPAND
+// Set by ConverseInitRescalable before it calls ConverseInit: this run may
+// rescale (rescale.cpp).
+bool _Cmi_rescalable = false;
+#endif
+
 void (*CmiTraceFn)(char **argv) = nullptr;
 void (*CmiIsomallocInitFn)(char **argv) = nullptr;
 
@@ -759,6 +765,27 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
 #endif
   }
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
+#if CMK_SHRINK_EXPAND
+  // A rescale leaves the scheduler on every PE and lands on the thread that
+  // called ConverseInitRescalable, which runs rank 0. Ranks 1 and up run on
+  // threads of their own and have no way back to that point, so a rescalable
+  // run has one PE per process. Several PEs per process is a later phase of
+  // the shrink/expand work.
+  if (_Cmi_rescalable && Cmi_mynodesize != 1) {
+    if (Cmi_mynode == 0)
+      fprintf(stderr,
+              "Error: a rescalable run (ConverseInitRescalable, shrink/expand) "
+              "needs one PE per process, and this one has %d PEs per process. "
+              "Start it with +ppn 1, or +pe equal to the number of processes. "
+              "Several PEs per process is a later phase of shrink/expand.\n",
+              Cmi_mynodesize);
+    comm_backend::exit();
+    CmiExitHookFn hook = exitHook.load();
+    if (hook != nullptr)
+      hook(1);
+    exit(1);
+  }
+#endif
   // register am handlers
   g_amHandler = comm_backend::registerAmHandler(CommRemoteHandler);
   // regions and counters: the counter table and the attachment table

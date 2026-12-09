@@ -76,6 +76,10 @@ extern int thread_queue_max;
 extern bool thread_queue_per_producer;
 extern int node_queue_max; // node messages in a row before local work gets a turn (both schedulers)
 extern int backend_poll_thread; // every backend_poll_thread threads will call progress
+#if CMK_SHRINK_EXPAND
+// Set by ConverseInitRescalable: this run may rescale (rescale/rescale.cpp).
+extern bool _Cmi_rescalable;
+#endif
 
 // Priority of the message QueueTop would return (smaller runs first), or
 // LLONG_MAX when the queue is empty. queueing.cpp.

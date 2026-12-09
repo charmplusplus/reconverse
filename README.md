@@ -54,6 +54,13 @@ Some general options include:
   header reconverse puts in front of each message is unaffected. Startup prints
   `Reconverse> allocator: jemalloc` when this is on.
 
+* **`RECONVERSE_SHRINK_EXPAND`** (`OFF` by default; Charm++ passes it as `CMK_SHRINK_EXPAND`)
+  No-restart shrink/expand: defines `CMK_SHRINK_EXPAND` in `converse_config.h`
+  and makes `ConverseInitRescalable` a real entry point (see
+  [No-restart rescale](#no-restart-rescale-reconverse_shrink_expand)). A run
+  started through it has one PE per process; `ConverseInit` refuses more at
+  startup. Runs started through plain `ConverseInit` are unaffected.
+
 * **`CMAKE_BUILD_TYPE`** (not set by default)
   Selects the build type and corresponding compiler flags. For example:
 

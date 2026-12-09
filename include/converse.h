@@ -343,6 +343,19 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
                   int initret);
 #endif
 
+/* ---------------------------------------------------------------------------
+ * No-restart shrink/expand (built with RECONVERSE_SHRINK_EXPAND, which
+ * defines CMK_SHRINK_EXPAND in converse_config.h). See README.md.
+ *
+ * ConverseInitRescalable is ConverseInit for a program whose job may change
+ * width while it runs. It takes the same arguments; usched may be 0 or 1, and
+ * initret must be 0, because the call must not return while the job runs.
+ * Such a run has one PE per process; ConverseInit refuses more at startup.
+ * In a build without the option it is ConverseInit.
+ * ------------------------------------------------------------------------- */
+void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn, int usched,
+                            int initret);
+
 static CmiStartFn Cmi_startfn;
 extern int CharmLibInterOperate;
 // Set before ConverseInit (MPI interop): ConverseExit synchronizes and stops
