@@ -799,13 +799,22 @@ processes take the cut while others exit aborts with `k of N processes took
 the rescale cut while the others exited` (`ConverseExit` casts a vote in the
 cut's first collective).
 
-The survivor pass keeps the process's state: the backend, the runtime
-options and arguments, the queues and the messages in them, the handler
-table, the reduction tables and counters, `Cpv` variables the thread
-already has, Ccd callbacks, the CCS table and server, the message pool, and
-the timer epoch (`CmiWallTimer` does not go backwards). It calls the start
-function again, with the first pass's arguments; `CmiRescalePass()` returns
-1 after the first rescale, 2 after the second, and so on. Code above
+The survivor pass keeps the process's state and does not run Converse's
+initialization again: the backend, the runtime options, the queues and the
+messages in them, the handler table, the reduction tables and counters,
+`Cpv` variables (`CpvInitialize` keeps a cell the thread already has), Ccd
+callbacks, the CCS table and server, the message pool, the user-level
+thread state, and the timer epoch (`CmiWallTimer` does not go backwards).
+The hooks the layer above set for initialization (isomalloc, tracing) are not
+called again. A no-op rescale keeps the topology too: `CmiInitCPUTopology`
+then only repeats its handler registrations, and `CmiInitCPUAffinity`
+keeps the binding. The survivor pass calls the start function again, with
+the arguments it had on the first pass; `CmiRescalePass()` returns 1 after
+the first rescale, 2 after the second, and so on. Messages queued at the cut,
+and Ccd callbacks that are due, can run inside the start function wherever
+it polls the scheduler (`CsdSchedulePoll`, the topology gather of a
+membership-changing rescale), before it returns: a layer that cannot take
+them yet points its handlers at a buffer in the resume hook. Code above
 Converse must:
 
 - repeat its handler registrations on the survivor pass, in the first

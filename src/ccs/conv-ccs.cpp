@@ -471,12 +471,7 @@ static void CcsServerCheck(void *)
 void CcsInit(char **argv)
 {
   CpvInitialize(CcsHandlerTable *, ccsTab);
-  // A survivor pass after a rescale keeps the table: the handlers the layers
-  // above registered (Charm++'s from group constructors, which do not run
-  // again) must still answer. The server socket stays open on PE 0.
-  const bool keep = _Cmi_rescalePass > 0 && CpvAccess(ccsTab) != NULL;
-  if (!keep)
-    CpvAccess(ccsTab) = new CcsHandlerTable();
+  CpvAccess(ccsTab) = new CcsHandlerTable();
   CpvInitialize(CcsImplHeader *, ccsReq);
   CpvAccess(ccsReq) = NULL;
   CmiAssignOnce(&_ccsHandlerIdx,CmiRegisterHandler((CmiHandler)req_fw_handler));
@@ -490,7 +485,7 @@ void CcsInit(char **argv)
   if (CmiGetArgFlagDesc(argv,"++server", "Create a CCS server port") |
       CmiGetArgIntDesc(argv,"++server-port",&ccs_serverPort, "Listen on this TCP/IP port number") |
       CmiGetArgStringDesc(argv,"++server-auth",&ccs_serverAuth, "Use this CCS authentication file"))
-    if (CmiMyPe()==0 && !keep)
+    if (CmiMyPe()==0)
     {/*Create and occasionally poll on a CCS server port*/
       CcsServer_new(NULL,&ccs_serverPort,ccs_serverAuth);
       CcdCallOnConditionKeep(CcdPERIODIC,CcsServerCheck,NULL);

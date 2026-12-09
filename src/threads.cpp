@@ -216,20 +216,6 @@ static void CthThreadInit(CthThread t) {
 void CthInit(char **argv) {
   CthThread t;
 
-  // A survivor pass after a rescale, on the thread that ran the first pass:
-  // keep the thread's Cth state. CthCurrent is the thread record of the code
-  // now running (the rescale cut is taken only from the PE's main thread),
-  // and its thread-private data holds the Ctv variables, whose offsets are
-  // registered once per process and are not registered again.
-  if (_Cmi_rescalePass > 0 && CpvInitialized(CthCurrent) &&
-      CpvAccess(CthCurrent) != NULL) {
-    char *str;
-    if (argv != NULL && CmiGetArgStringDesc(argv, "+stacksize", &str,
-                                            "Default user-level thread stack size"))
-      CpvAccess(_defaultStackSize) = (int)CmiReadSize(str);
-    return;
-  }
-
   CthBaseInit(argv);
   t = (CthThread)malloc(sizeof(struct CthThreadStruct));
   //_MEMCHECK(t);

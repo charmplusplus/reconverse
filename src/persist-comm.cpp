@@ -499,16 +499,8 @@ void persistentDestroyHandler(void *env) {
 
 /* ------------------------------ public API ------------------------------ */
 
-static void CmiPersistentRegisterHandlers(void);
-
 void CmiPersistentInit(void) {
   CpvInitialize(int, persistentInited);
-  // A survivor pass after a rescale keeps the tables but registers the
-  // handlers again, in the same place in the order (see CmiRegisterHandler).
-  if (_Cmi_rescalePass > 0 && CpvAccess(persistentInited)) {
-    CmiPersistentRegisterHandlers();
-    return;
-  }
   if (CpvAccess(persistentInited))
     return;
   CpvAccess(persistentInited) = 1;
@@ -527,10 +519,6 @@ void CmiPersistentInit(void) {
   CpvAccess(persistentReceivesTable) =
       new std::vector<PersistentReceivesTable *>();
 
-  CmiPersistentRegisterHandlers();
-}
-
-static void CmiPersistentRegisterHandlers(void) {
   CpvInitialize(int, persistentRequestHandlerIdx);
   CpvInitialize(int, persistentReqGrantedHandlerIdx);
   CpvInitialize(int, persistentDataHandlerIdx);

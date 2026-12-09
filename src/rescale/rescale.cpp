@@ -39,6 +39,8 @@
 
 int CthIsMainThread(CthThread t); // threads.cpp
 
+bool _Cmi_rescaleMembershipChanged = false;
+
 // The cut's allreduce, and ConverseExit's matching vote (CmiRescaleExitVote).
 enum {
   kSent,          // Converse messages sent to another process

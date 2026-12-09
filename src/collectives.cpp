@@ -46,17 +46,9 @@ void collectiveInit(void) {
   // Every PE registers in the same order, so the index is the same on every PE
   // of every process; CmiAssignOnce publishes it once per process.
   CmiAssignOnce(&Cmi_fanoutHandler, CmiRegisterHandler(CmiFanoutHandler));
-  // A survivor pass after a rescale keeps the groups this PE knows, and its
-  // reduction tables and counters: no reduction is open at a cut (the cut is
-  // postponed otherwise, CmiReductionsCutState), and every process kept the
-  // same counters, so the next ids still agree.
-  if (_Cmi_rescalePass == 0 || CmiGroupTable == nullptr) {
-    CmiGroupTable = (GroupDef *)calloc(GROUPTAB_SIZE, sizeof(GroupDef));
-    CmiGroupCounter = 0;
-  }
-  if (_Cmi_rescalePass == 0 || !CpvInitialized(_reduction_info) ||
-      CpvAccess(_reduction_info) == nullptr)
-    CmiReductionsInit();
+  CmiGroupTable = (GroupDef *)calloc(GROUPTAB_SIZE, sizeof(GroupDef));
+  CmiGroupCounter = 0;
+  CmiReductionsInit();
 }
 
 #if CMK_SHRINK_EXPAND

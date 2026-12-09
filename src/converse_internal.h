@@ -82,6 +82,10 @@ extern bool _Cmi_rescalable;
 // Handler-table replay on a survivor pass (convcore.cpp).
 void CmiHandlerCheckStartupReplay(void);
 void CmiCheckNumberedHandler(int n);
+void CmiRescaleSaveStart(char **argv);
+// The last rescale changed the membership (never yet: R2a carries out the
+// no-op only); a survivor pass then gathers the topology again.
+extern bool _Cmi_rescaleMembershipChanged;
 // Exit against the cut (convcore.cpp, rescale.cpp).
 extern bool _Cmi_exitStarted;
 void CmiRescaleExitVote(void);

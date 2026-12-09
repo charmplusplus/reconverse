@@ -214,6 +214,9 @@ static int done = 0;
 static int _noip = 0;
 // LrtsPeOnNode's answer when the gather did not run: logical node -> its PEs.
 static std::vector<std::vector<int>> bylogicalnode;
+// The broadcast message the last gather kept (nodeIDs and startBindingGroups
+// point into it).
+static nodeTopoMsg* keptTopoMsg = NULL;
 
 
 }  // namespace CpuTopoDetails
@@ -241,9 +244,9 @@ static std::atomic<bool> cpuTopoSyncHandlerDone{};
 // answers go first. Rank 0 of each process, between node barriers.
 static void cpuTopoReset()
 {
-  // nodeIDs and startBindingGroups point into the broadcast message the
-  // last gather received, which is left allocated.
   topomsg = NULL;
+  if (keptTopoMsg != NULL) CmiFree(keptTopoMsg);
+  keptTopoMsg = NULL;
   cpuTopo.nodeIDs = NULL;
   startBindingGroups = NULL;
   delete[] cpuTopo.bynodes;
@@ -332,6 +335,7 @@ static void cpuTopoRecvHandler(void* msg)
 
   if (cpuTopo.nodeIDs == NULL)
   {
+    keptTopoMsg = m;
     cpuTopo.nodeIDs = m->nodes;
     startBindingGroups = m->nodes + CmiNumPes();
     cpuTopo.sort();
@@ -450,6 +454,31 @@ int LrtsNodeFirst(int node)
   return cpuTopo.bynodes[node][0];
 }
 
+// The gather's handlers; registered wherever the gather would run, also on a
+// survivor pass that keeps the last gather's answers (CmiInitCPUTopology).
+static void LrtsCpuTopoRegister()
+{
+  CmiAssignOnce(&cpuTopoHandlerIdx, CmiRegisterHandler((CmiHandler)cpuTopoHandler));
+  CmiAssignOnce(&cpuTopoRecvHandlerIdx,
+                CmiRegisterHandler((CmiHandler)cpuTopoRecvHandler));
+}
+
+#if CMK_SHRINK_EXPAND
+// A survivor pass of a rescale that kept the membership: the answers of the
+// last gather still hold. Consume the gather's flags and register its
+// handlers, as the gather would, and run nothing.
+static void LrtsKeepCpuTopo(char** argv)
+{
+  CmiGetArgFlagDesc(argv, "+obtain_cpu_topology", "obtain cpu topology info");
+  CmiGetArgFlagDesc(argv, "+skip_cpu_topology",
+                    "skip the processof getting cpu topology info");
+  CmiGetArgFlagDesc(argv, "+show_cpu_topology", "Show cpu topology info");
+  LrtsCpuTopoRegister();
+  CmiNodeAllBarrier();
+  CcdRaiseCondition(CcdTOPOLOGY_AVAIL);
+}
+#endif
+
 void LrtsInitCpuTopo(char** argv)
 {
   static skt_ip_t myip;
@@ -469,9 +498,7 @@ void LrtsInitCpuTopo(char** argv)
   if (CmiGetArgFlagDesc(argv, "+show_cpu_topology", "Show cpu topology info"))
     show_flag = 1;
 
-  CmiAssignOnce(&cpuTopoHandlerIdx, CmiRegisterHandler((CmiHandler)cpuTopoHandler));
-  CmiAssignOnce(&cpuTopoRecvHandlerIdx,
-                CmiRegisterHandler((CmiHandler)cpuTopoRecvHandler));
+  LrtsCpuTopoRegister();
 
   if (!obtain_flag)
   {
@@ -615,11 +642,13 @@ extern "C" void LrtsInitCpuTopo(char** argv)
  * Every PE sets the flag at the end of its own first call, and reads it at
  * the start of its next one, so no PE can skip a gather its peers are still
  * running: LrtsInitCpuTopo has a node barrier every PE must reach. */
-/* A survivor pass after a rescale (CmiRescalePass() > 0) gathers again, for
- * the job as it now is: the flag holds the pass the last gather ran in, plus
- * one. The gather also registers its handlers, so it has to run where it ran
- * on the first pass, for the survivor's handler indices to match (see
- * CmiRegisterHandler). */
+/* On a survivor pass after a rescale (CmiRescalePass() > 0) the first call
+ * runs again: the flag holds the pass the last call ran in, plus one. If the
+ * rescale changed the membership it gathers again, for the job as it now
+ * is; if not (a no-op rescale), the last answers stand and only the gather's
+ * flags and handler registrations are repeated. Either way the handlers are
+ * registered where the first pass registered them, so the survivor's handler
+ * indices match (see CmiRegisterHandler). */
 static std::atomic<int> cpuTopoInitDone{0};
 
 void CmiInitCPUTopology(char** argv)
@@ -631,6 +660,14 @@ void CmiInitCPUTopology(char** argv)
     CcdRaiseCondition(CcdTOPOLOGY_AVAIL);
     return;
   }
+#if CMK_SHRINK_EXPAND
+  if (seen != 0 && !_Cmi_rescaleMembershipChanged)
+  {
+    LrtsKeepCpuTopo(argv);
+    cpuTopoInitDone.store(pass + 1, std::memory_order_release);
+    return;
+  }
+#endif
   if (seen != 0)
   {
     CmiNodeAllBarrier();

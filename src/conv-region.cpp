@@ -1005,9 +1005,7 @@ void CmiRegionNodeInit(char **argv) {
 
 void CmiRegionPeInit(void) {
   CpvInitialize(PeState *, regionPeState);
-  // kept on a survivor pass after a rescale; the handlers are registered again
-  if (_Cmi_rescalePass == 0 || CpvAccess(regionPeState) == nullptr)
-    CpvAccess(regionPeState) = new PeState();
+  CpvAccess(regionPeState) = new PeState();
   CpvAccess(regionPeState)->rank = CmiMyRank();
   CpvInitialize(int, regionFireHandlerIdx);
   CpvAccess(regionFireHandlerIdx) = CmiRegisterHandler(fireHandler);
