@@ -72,7 +72,7 @@ A Converse reduction (`CmiReduce`, `CmiNodeReduce`) may not be open at the cut. 
 
 A contribution that has arrived but has not run is in a queue, and every slot is still empty. The counters show it: the process that sent it has moved its counter past the receiver's.
 
-The counters are compared without an extra round. Each process contributes the low 20 bits of each counter (`kCounterMask`) and its square. For N values, N times the sum of squares equals the square of the sum exactly when all the values are equal. The mask keeps N times the sum of squares within a long. Counters that differ by a multiple of 2^20 (a million reductions) look equal.
+The counters are compared without an extra round. Each process contributes the low 20 bits of each counter (`kCounterMask`) and its square. N values are all equal to m exactly when their sum is N m and the sum of their squares is N m^2 (the sum of (c - m)^2 is then zero); `allEqual` tests this. Counters that differ by a multiple of 2^20 (a million reductions) look equal. The largest number it computes is the sum of squares, below N times 2^40, which fits in a signed 64-bit long for N up to 2^23 (about 8.4 million processes).
 
 If a slot is open or the counters differ, the cut is postponed. Every process sees the same sums and takes the same decision. `ConverseCleanup` returns `CMI_RESCALE_POSTPONED` on every PE, and the pending flag stays set. PE 0 prints the warning once per request; `g_postponeWarned` is cleared by `CmiRescaleRequest`.
 

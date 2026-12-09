@@ -67,6 +67,14 @@ const char *refusal(void) {
   return nullptr;
 }
 
+// Whether N values with this sum and sum of squares are all equal: they are
+// exactly when the sum is N m and the sum of squares is N m^2.
+bool allEqual(long sum, long sumSq, long N) {
+  if (sum % N != 0) return false;
+  const long m = sum / N;
+  return sumSq == N * m * m;
+}
+
 } // namespace
 
 // PE 0, at startup: prints a warning if this run cannot rescale.
@@ -204,11 +212,9 @@ int ConverseCleanup(void) {
                kFlushLimitSeconds, round, v[kSent], v[kArrived]);
   }
 
-  // Postpone if a reduction slot is open or the counters differ. The counters
-  // are all equal when N times the sum of squares equals the square of the sum.
-  const bool countersDiffer =
-      N * v[kPeCountSq] != v[kPeCount] * v[kPeCount] ||
-      N * v[kNodeCountSq] != v[kNodeCount] * v[kNodeCount];
+  // Postpone if a reduction slot is open or the counters differ.
+  const bool countersDiffer = !allEqual(v[kPeCount], v[kPeCountSq], N) ||
+                              !allEqual(v[kNodeCount], v[kNodeCountSq], N);
   if (v[kOpenPe] != 0 || v[kOpenNode] != 0 || countersDiffer) {
     if (myNode == 0 && !g_postponeWarned) {
       g_postponeWarned = true;
