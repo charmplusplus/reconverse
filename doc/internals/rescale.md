@@ -76,7 +76,7 @@ The counters are compared without an extra round. Each process contributes the l
 
 If a slot is open or the counters differ, the cut is postponed. Every process sees the same sums and takes the same decision. `ConverseCleanup` returns `CMI_RESCALE_POSTPONED` on every PE, and the pending flag stays set. PE 0 prints the warning once per request; `g_postponeWarned` is cleared by `CmiRescaleRequest`.
 
-The program then lets its reductions complete and calls `ConverseCleanup` again.
+The program then lets its reductions complete and calls `ConverseCleanup` again. `tests/rescale_noop -reduce` does this from a separate handler that the reduction's result handler broadcasts, not from inside the result handler: while the result handler runs, the reduction code still holds its slot.
 
 ### The layer above's check
 
@@ -89,7 +89,7 @@ In each flush round, after reading its own counts, the cut calls `fn` with the `
 
 The cut looks at the entries only when the message counts are quiet, after the flush. If the Converse reduction check passes and an OPEN sum is not zero or a PAIR's sums differ, the cut is postponed as for an open reduction, and PE 0's warning gives the first such entry's name and sums (`cutCheckFailure`), for example `test-open: 1 open` or `test-pair: 1 sent, 0 done`. The warning is printed once per request, as for reductions.
 
-`fn` runs inside the cut on the PE's main thread. It must not send or call the scheduler: the cut is between collectives, and no handler may run. Every process must register the same entries; the sums are added entry by entry. `tests/rescale_noop -reduce` does this from a separate handler that the reduction's result handler broadcasts, not from inside the result handler: while the result handler runs, the reduction code still holds its slot.
+`fn` runs inside the cut on the PE's main thread. It must not send or call the scheduler: the cut is between collectives, and no handler may run. Every process must register the same entries; the sums are added entry by entry.
 
 ## Exit against the cut
 
