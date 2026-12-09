@@ -2,8 +2,10 @@
 // device (#346). Two processes of R >= 2 PEs, one device per process: rank 1
 // of each process registers and deregisters a buffer many times, while rank 0
 // sits idle in the scheduler, polling the device. On the OFI tcp provider both
-// take the provider's progress lock. The test fails if the registrations take
-// more than 3 s in all (about 0.1 s when none of them waits).
+// take the provider's progress lock, and on macOS the registrations starved
+// unless polls gave way to them (+lci_poll_yields_to_mr, on there by default).
+// The test fails if the registrations take more than 3 s in all (about 0.1 s
+// when none of them waits).
 //
 // Usage: <launcher> -n 2 ./reconverse_rdma_register_while_polling +pe 2R
 //        [registrations, default 10000]

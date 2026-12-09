@@ -14,6 +14,18 @@ namespace comm_backend {
 namespace lci_impl {
 struct localCallbackArgs;
 
+// Registrations and deregistrations in progress on one device, and the polls
+// that gave way to them (see CommBackendLCI::pollGivesWayToMR). On its own
+// cache line.
+struct alignas(CMI_CACHE_LINE_SIZE) DeviceMRCalls {
+  std::atomic<int> count{0};
+  // When a poll first gave way since count was last zero, in steady_clock
+  // nanoseconds; 0 if none has.
+  std::atomic<int64_t> givingWaySince{0};
+  std::atomic<uint64_t> skipped{0};     // polls skipped, for +lci_send_stats
+  std::atomic<uint64_t> overLimit{0};   // polls made past kMRWaitLimitNs
+};
+
 // A breach of the comm_backend interface with direct access to CmiAlloc/CmiFree
 // There are another way to do this, but this is the simplest way to do it
 struct AllocatorLCI : lci::allocator_base_t {
@@ -125,13 +137,13 @@ private:
     std::atomic<bool> v{false};
   };
   std::vector<PaddedLock> m_progress_locks;
-  // Registrations and deregistrations in progress on each device (see
-  // progressDevice).
-  struct alignas(CMI_CACHE_LINE_SIZE) PaddedCount {
-    std::atomic<int> v{0};
-  };
-  std::vector<PaddedCount> m_mr_calls;
+  std::vector<DeviceMRCalls> m_mr_calls;
+  // +lci_poll_yields_to_mr; on by default on macOS with the OFI backend
   bool m_poll_yields_to_mr = false;
+  // Where to count an LCI call that registers or deregisters on dev, or null
+  // if nothing is counted (registers false, or the option is off)
+  DeviceMRCalls *mrCallsFor(int dev, bool registers = true);
+  bool pollGivesWayToMR(int dev);
   lci::comp_t m_local_comp;
   lci::comp_t m_remote_comp;
   lci::rcomp_t m_rcomp;
