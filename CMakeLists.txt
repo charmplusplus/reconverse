@@ -372,6 +372,16 @@ install(FILES src/queue.h src/concurrentqueue.h
 # ##############################################################################
 add_subdirectory(boost-context)
 
+# The shrink/expand coordinator (tools/coordinator) is a POSIX socket program.
+if(NOT WIN32 AND NOT CHARM_OS STREQUAL "win")
+  option(RECONVERSE_BUILD_COORDINATOR "Build and install charm_coordinator" ON)
+else()
+  set(RECONVERSE_BUILD_COORDINATOR OFF)
+endif()
+if(RECONVERSE_BUILD_COORDINATOR)
+  add_subdirectory(tools/coordinator)
+endif()
+
 if(RECONVERSE_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
