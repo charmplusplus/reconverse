@@ -164,12 +164,15 @@ int ConverseCleanup(void) {
   // "The cut".
   long v[kVoteLen];
   long prev[2] = {-1, -1};
+  long mySent = 0, myArrived = 0; // this process's counts in the last round
   double start = -1;
   int round = 0;
   for (;; ++round) {
     comm_backend::flushSends(false);
     comm_backend::barrier();
     CmiRescaleAmCounts(&v[kSent], &v[kArrived]);
+    mySent = v[kSent];
+    myArrived = v[kArrived];
     v[kCutting] = 1;
     long pe, node;
     CmiReductionsCutState(&v[kOpenPe], &v[kOpenNode], &pe, &node);
@@ -189,8 +192,8 @@ int ConverseCleanup(void) {
     if (same && v[kSent] == v[kArrived]) break;
     if (same && v[kArrived] > v[kSent])
       CmiAbort("ConverseCleanup: %ld Converse messages arrived from other "
-               "processes and only %ld were sent to them; a message crossed "
-               "an earlier cut, or was sent on a path the counts miss\n",
+               "processes and only %ld were sent to them; a message was sent "
+               "on a path the counts miss\n",
                v[kArrived], v[kSent]);
     prev[0] = v[kSent];
     prev[1] = v[kArrived];
@@ -224,11 +227,14 @@ int ConverseCleanup(void) {
               "rounds (%.3f ms)\n",
               _Cmi_rescalePass + 1, round + 1,
               (CmiWallTimer() - start) * 1e3);
-  CmiRescaleResetAmCounts();
+  // Completion callbacks can send and receive during the cut; what they
+  // counted after the last read stays for the next cut.
+  CmiRescaleSubtractAmCounts(mySent, myArrived);
 
   // A membership change, not implemented yet, goes here.
 
-  // No process sends again until every process has reset its counts.
+  // No process starts its survivor pass until every process has finished the
+  // cut.
   comm_backend::barrier();
 
   g_pending = false;

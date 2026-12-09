@@ -92,7 +92,7 @@ void CmiRescaleStartupCheck(void);
 // The rescale cut's message counts (convcore.cpp) and reduction state
 // (collectives.cpp).
 void CmiRescaleAmCounts(long *sent, long *arrived);
-void CmiRescaleResetAmCounts(void);
+void CmiRescaleSubtractAmCounts(long sent, long arrived);
 void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
                            long *nodeCounter);
 #endif

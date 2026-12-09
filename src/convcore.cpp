@@ -272,10 +272,11 @@ void CmiRescaleAmCounts(long *sent, long *arrived) {
   *arrived = Cmi_amArrived.load(std::memory_order_relaxed);
 }
 
-// Sets both counts to 0. The cut calls it once the job is quiet.
-void CmiRescaleResetAmCounts(void) {
-  Cmi_amSent.store(0, std::memory_order_relaxed);
-  Cmi_amArrived.store(0, std::memory_order_relaxed);
+// Subtracts the counts this process read in the cut's final round. What
+// remains was counted after that read.
+void CmiRescaleSubtractAmCounts(long sent, long arrived) {
+  Cmi_amSent.fetch_sub(sent, std::memory_order_relaxed);
+  Cmi_amArrived.fetch_sub(arrived, std::memory_order_relaxed);
 }
 #else
 #define CMI_COUNT_AM_SENT() ((void)0)

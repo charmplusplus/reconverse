@@ -41,11 +41,13 @@ Each round does the following:
 3. The process reads its two counts and its reduction state into a vector of `kVoteLen` longs, with `kCutting` set to 1.
 4. `comm_backend::allreduceSumLong` sums the vector over the job.
 
-The flush ends when the summed sent and arrived counts are equal and are the same as in the previous round. A single round is not enough: each process reads its counts at a different moment, and a message can arrive between one process's reading and another's. Two rounds with the same sums show that the counts did not change.
+The flush ends when the summed sent and arrived counts are equal and are the same as in the previous round.
 
-No handler runs during the flush. LCI's `allreduceSumLong` waits by calling `progress()`, as its `barrier()` does, so messages keep arriving and are queued.
+No Converse handler runs during the flush: the cut does not call the scheduler. LCI's `barrier()` and `allreduceSumLong` wait by calling `progress()`, so messages keep arriving and are queued, and network completion callbacks run. Some of these callbacks send counted messages: `persistentPutDone` (`src/persist-comm.cpp`) sends the notification of a persistent-channel message, and `CommRputLocalHandler` and `CommRgetLocalHandler` (`src/conv-rdma.cpp`) send the zerocopy acks.
 
-A message is counted as sent before it can arrive. If more messages arrived than were sent, and the sums are the same in two rounds, the cut aborts with the counts. This means a message from before an earlier cut (the counts restart at zero after each cut), or a message sent on a path the counts miss, for example from a thread that is not a PE.
+If nothing were sent during the cut, one round would be enough. Every process reads its counts after the round's barrier, so the sent sum would be final, and arrivals only raise the arrived sum toward it. The second round is needed because completion callbacks can send during the cut: a message sent after one process's read can arrive before another process's read, and the sums can then be equal while a counted send has not arrived. Two rounds with the same equal sums exclude this. The counts only grow during the cut, so no process counted a send or an arrival between its last two reads. A message sent after its sender's final read was sent after the final round's barrier, and so after every process's read of the previous round; had it arrived before its receiver's final read, that receiver's arrived count would have changed between its two reads. Every message counted as arrived in the final round was therefore counted as sent in it, and since the sums are equal, every message counted in the final round was counted on both sides.
+
+A message is counted as sent before it can arrive. If more messages arrived than were sent, and the sums are the same in two rounds, the cut aborts with the counts. This means a message sent on a path the counts miss, for example from a thread that is not a PE, or a fault in the counting.
 
 ### The time limit
 
@@ -53,11 +55,13 @@ If the job is not quiet `kFlushLimitSeconds` (120 s) after the first round, the 
 
 ### After the flush
 
-Once the job is quiet, `CmiRescaleResetAmCounts` sets both counts to zero. Each cut starts a new count from zero, because a process that leaves in a membership change takes its share of both sums with it.
+Once the job is quiet, each process subtracts from its counts the values it read in the final round (`CmiRescaleSubtractAmCounts`). Every message counted in the final round was counted on both sides (see "Flush rounds"), so the amounts subtracted pair up over the job. What remains on a process is what it counted after its final read: sends made by completion callbacks during the rest of the cut, and arrivals. These sends and arrivals pair up with each other in the next cut. Setting the counts to zero instead would lose such a send or arrival on one side only: the next cut would abort with more messages arrived than sent, or never become quiet and stop at the time limit.
 
-A final `comm_backend::barrier()` follows. No process starts its survivor pass, and so no process sends, until every process has reset its counts. The cut then clears the pending flag, increments `_Cmi_rescalePass` and jumps to the landing point (see "The resume path").
+The counts therefore stay small: after each cut they hold only what was counted after the final read. A process that leaves in a membership change takes those counts with it, so the membership change must also wait until no one-sided transfer is in flight.
 
-A membership change, when it is added, goes between the reset and the final barrier: the coordinator's commit, the exit of the processes that leave, and the reconfiguration of the backend, which also sets each process's new place in the job.
+A final `comm_backend::barrier()` follows. No process starts its survivor pass until every process has finished the cut. The counts do not need this barrier: a message from a process already in its survivor pass that arrives at a process still in the cut is counted after the receiver's final read and stays in its count. The cut then clears the pending flag, increments `_Cmi_rescalePass` and jumps to the landing point (see "The resume path").
+
+A membership change, when it is added, goes between the subtraction and the final barrier: the coordinator's commit, the exit of the processes that leave, and the reconfiguration of the backend, which also sets each process's new place in the job.
 
 ## Reductions and postponement
 
