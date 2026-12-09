@@ -2,6 +2,7 @@
 #include "lci.hpp"
 #include "lct.h"
 #include "comm_backend/lci/comm_backend_lci.h"
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <memory>
@@ -155,6 +156,33 @@ struct LazyMR {
     for (size_t i = 0; i < ndevices; i++)
       slots[i].store(nullptr, std::memory_order_relaxed);
   }
+};
+
+// The longest stretch progressDevice leaves a device unpolled for
+// registrations, so that a run of overlapping ones cannot keep it unpolled.
+constexpr int64_t kMRWaitLimitNs = 1000 * 1000;
+
+static int64_t steadyNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Counts a registration or deregistration on a device while it runs; does
+// nothing given null. Never held across progress(): the thread's own poll
+// would skip the device.
+class MRCallScope {
+public:
+  explicit MRCallScope(DeviceMRCalls *calls) : m_calls(calls) {
+    if (m_calls) m_calls->count.fetch_add(1, std::memory_order_relaxed);
+  }
+  ~MRCallScope() {
+    if (m_calls && m_calls->count.fetch_sub(1, std::memory_order_relaxed) == 1)
+      m_calls->givingWaySince.store(0, std::memory_order_relaxed);
+  }
+
+private:
+  DeviceMRCalls *m_calls;
 };
 
 void *alloc_mempool_block(size_t *size, void **mem_hndl, int expand_flag)
@@ -374,6 +402,18 @@ void CommBackendLCI::init(char **argv) {
   lci::g_runtime_init_x().alloc_default_device(false)();
   m_devices.resize(num_devices);
   m_progress_locks = std::vector<PaddedLock>(num_devices);
+  m_mr_calls = std::vector<DeviceMRCalls>(num_devices);
+#ifdef __APPLE__
+  m_poll_yields_to_mr = g_attr.backend == lci::attr_backend_t::ofi;
+#endif
+  if (CmiGetArgFlagDesc(argv, "+lci_poll_yields_to_mr",
+                        "leave a device unpolled while memory is registered "
+                        "on it, except for one poll per ms (default on macOS "
+                        "with OFI)"))
+    m_poll_yields_to_mr = true;
+  if (CmiGetArgFlagDesc(argv, "+nolci_poll_yields_to_mr",
+                        "poll a device while memory is registered on it"))
+    m_poll_yields_to_mr = false;
   for (int i = 0; i < num_devices; i++) {
     m_devices[i] = lci::alloc_device();
     m_progress_locks[i].v.store(false, std::memory_order_relaxed);
@@ -472,6 +512,21 @@ void CommBackendLCI::abortAll(int exit_code, const char *msg) {
 }
 
 void CommBackendLCI::exit() {
+  if (m_sendStats && m_poll_yields_to_mr) {
+    unsigned long long skipped = 0, overLimit = 0;
+    std::string perDevice;
+    for (const DeviceMRCalls &c : m_mr_calls) {
+      uint64_t n = c.skipped.load(std::memory_order_relaxed);
+      skipped += n;
+      overLimit += c.overLimit.load(std::memory_order_relaxed);
+      perDevice += " " + std::to_string(n);
+    }
+    CmiError("Reconverse> LCI, process %d: %llu polls skipped while memory "
+             "was registered [per device:%s]; %llu polls made after %lld us "
+             "of skipping\n",
+             lci::get_rank_me(), skipped, perDevice.c_str(), overLimit,
+             (long long)(kMRWaitLimitNs / 1000));
+  }
   // Operations still queued (ConverseExit's flushSends gave up, or they were
   // issued after it) are dropped and reported. A message's buffer goes back
   // to its owner; a get or put has no completion to report, so its handler
@@ -641,6 +696,11 @@ CommBackendLCI::PostResult CommBackendLCI::postOp(PendingOp &op) {
   localCallbackArgs *args = op.args;
   void *buf = const_cast<void *>(op.local_buf);
   lci::status_t status;
+  // LCI registers the buffer of a get or put that has no registration and is
+  // too large to copy into a packet
+  MRCallScope scope(mrCallsFor(op.dev, op.kind != PendingOp::AM &&
+                                           op.mr == MR_NULL &&
+                                           op.size > m_maxEager));
   switch (op.kind) {
   case PendingOp::AM:
     // the LCI tag carries remoteComp
@@ -965,19 +1025,27 @@ void CommBackendLCI::issueRputSignal(int rank, const void *local_buf,
   int dev = checkedDeviceIndex(remote.device_idx);
   // Same reentrancy guard as issueRput.
   bool allow_retry = !detail::g_in_progress_callback;
+  // As in postOp; LCI may copy the signal's tag and rcomp with the data.
+  DeviceMRCalls *mrCalls = mrCallsFor(
+      dev, local_mr == MR_NULL &&
+               size + sizeof(lci::tag_t) + sizeof(lci::rcomp_t) > m_maxEager);
   if (m_put_signal_emulate) {
     // A plain write, reported when the network has completed it (not merely
     // when the source is free, as a buffer-copied put is), then the message.
     auto args = new EmulatedSignalArgs{localComp, user_context, rank, dev,
                                        rcomp, signal};
     do {
-      status = lci::post_put_x(rank, const_cast<void *>(local_buf), size,
-                               m_emulated_signal_comp, remote_disp, remote.rmr)
-                   .mr(getDeviceMR(local_mr, dev))
-                   .device(m_devices[dev])
-                   .comp_semantic(lci::comp_semantic_t::network)
-                   .user_context(args)
-                   .allow_retry(allow_retry)();
+      {
+        MRCallScope scope(mrCalls);
+        status = lci::post_put_x(rank, const_cast<void *>(local_buf), size,
+                                 m_emulated_signal_comp, remote_disp,
+                                 remote.rmr)
+                     .mr(getDeviceMR(local_mr, dev))
+                     .device(m_devices[dev])
+                     .comp_semantic(lci::comp_semantic_t::network)
+                     .user_context(args)
+                     .allow_retry(allow_retry)();
+      }
       if (allow_retry) progressForPost(dev);
     } while (status.is_retry());
     if (status.is_done()) {
@@ -989,17 +1057,20 @@ void CommBackendLCI::issueRputSignal(int rank, const void *local_buf,
   }
   auto args = new localCallbackArgs{localComp, user_context};
   do {
-    status = lci::post_put_x(rank, const_cast<void *>(local_buf), size,
-                             m_local_comp, remote_disp, remote.rmr)
-                 .mr(getDeviceMR(local_mr, dev))
-                 .device(m_devices[dev])
-                 .remote_comp(rcomp)
-                 .tag(signal)
-                 .comp_semantic(m_put_signal_native
-                                    ? lci::comp_semantic_t::memory
-                                    : lci::comp_semantic_t::network)
-                 .user_context(args)
-                 .allow_retry(allow_retry)();
+    {
+      MRCallScope scope(mrCalls);
+      status = lci::post_put_x(rank, const_cast<void *>(local_buf), size,
+                               m_local_comp, remote_disp, remote.rmr)
+                   .mr(getDeviceMR(local_mr, dev))
+                   .device(m_devices[dev])
+                   .remote_comp(rcomp)
+                   .tag(signal)
+                   .comp_semantic(m_put_signal_native
+                                      ? lci::comp_semantic_t::memory
+                                      : lci::comp_semantic_t::network)
+                   .user_context(args)
+                   .allow_retry(allow_retry)();
+    }
     if (allow_retry) progressForPost(dev);
   } while (status.is_retry());
   if (status.is_done()) {
@@ -1027,7 +1098,40 @@ bool CommBackendLCI::threadMustPoll() {
   return detail::g_thread_context.device_poller;
 }
 
+DeviceMRCalls *CommBackendLCI::mrCallsFor(int dev, bool registers) {
+  return m_poll_yields_to_mr && registers ? &m_mr_calls[dev] : nullptr;
+}
+
+// Whether to leave dev unpolled because memory is being registered on it.
+// OFI providers take the lock a CQ read holds to register or deregister memory
+// (tcp: the domain's progress lock; cxi: the endpoint's), and on macOS a
+// thread polling in a loop takes it back before a waiting registration wakes
+// up (#346). A registration then waits for at most the CQ read each polling
+// thread has already begun. Once the device has gone unpolled for
+// kMRWaitLimitNs, a poll goes ahead and the wait starts over, so overlapping
+// registrations still leave it polled about once per kMRWaitLimitNs.
+bool CommBackendLCI::pollGivesWayToMR(int dev) {
+  DeviceMRCalls &c = m_mr_calls[dev];
+  if (c.count.load(std::memory_order_relaxed) == 0) return false;
+  int64_t now = steadyNs();
+  int64_t since = c.givingWaySince.load(std::memory_order_relaxed);
+  if (since == 0 && c.givingWaySince.compare_exchange_strong(
+                        since, now, std::memory_order_relaxed))
+    since = now;
+  if (now - since > kMRWaitLimitNs) {
+    // Starting the wait over also limits a stale stamp, left by a poller that
+    // stamped just after the count fell to 0, to one poll.
+    c.givingWaySince.store(now, std::memory_order_relaxed);
+    c.overLimit.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  c.skipped.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
 bool CommBackendLCI::progressDevice(int dev_idx) {
+  // Returns false without polling while a registration has the device
+  if (m_poll_yields_to_mr && pollGivesWayToMR(dev_idx)) return false;
   // OFI fi_cq_read is not thread-safe. Use a per-device trylock so at most
   // one thread polls each device CQ at a time. Callers that lose the race
   // simply return without making progress — the winning thread covers them.
@@ -1155,6 +1259,7 @@ void CommBackendLCI::releaseRegion(mr_t mr) {
     lci::mr_impl_t *impl = region->slots[i].load(std::memory_order_acquire);
     if (impl != nullptr) {
       lci::mr_t m(impl);
+      MRCallScope scope(mrCallsFor(i));
       lci::deregister_memory(&m);
     }
   }
@@ -1194,6 +1299,7 @@ lci::mr_t CommBackendLCI::getDeviceMR(mr_t mr, int device_idx) {
   std::atomic<lci::mr_impl_t *> &slot = region->slots[device_idx];
   lci::mr_impl_t *impl = slot.load(std::memory_order_acquire);
   if (impl == nullptr) {
+    MRCallScope scope(mrCallsFor(device_idx));
     lci::mr_impl_t *mine = lci::register_memory_x(region->addr, region->size)
                                .device(m_devices[device_idx])()
                                .get_impl();

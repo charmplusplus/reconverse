@@ -97,7 +97,10 @@ static bool pollNodeQueuesFirst() {
 // false to a thread that loses a device's trylock, so for the rest of that
 // sweep it can mean "another thread is polling this device". That is
 // harmless, since the winner delivers into this PE's thread queue, which every
-// iteration drains first.
+// iteration drains first. With +lci_poll_yields_to_mr it also returns false,
+// with no thread polling, while memory is registered on the device (after
+// 1 ms of this, one poll goes ahead and the wait starts over); the next sweep
+// polls again.
 static thread_local bool t_progressFoundNothing = false;
 
 // +backend_poll_thread k: only every k-th rank polls -- plus the first rank of
