@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <set>
 #include <string>
@@ -100,7 +101,11 @@ class Coordinator {
     startListening();
     for (;;) {
       std::vector<pollfd> pfds;
-      pfds.push_back({listenFd_, POLLIN, 0});
+      // Parked, the listener is polled for nothing: no spare descriptor is
+      // left to refuse a queued connection with, and reporting it would make
+      // poll() return at once on every round.
+      pfds.push_back({listenFd_,
+                      static_cast<short>(listenerParked_ ? 0 : POLLIN), 0});
       for (auto &kv : clients_) pfds.push_back({kv.first, POLLIN, 0});
 
       int n = ::poll(pfds.data(), pfds.size(), -1);
@@ -126,6 +131,10 @@ class Coordinator {
   double ioTimeout_;
   std::string token_;
   int spareFd_ = -1;  // given up to refuse a connection when out of fds
+  bool fdsReported_ = false;  // out of fds reported; cleared by a close
+  // Out of fds with no spare: stop polling the listener until a client
+  // closes or the spare is reopened.
+  bool listenerParked_ = false;
   int listenFd_ = -1;
   uint32_t epoch_ = 0;
   bool initialDone_ = false;  // every initial process has registered
@@ -180,19 +189,25 @@ class Coordinator {
     }
   }
 
+  // Fails quietly (spareFd_ stays -1) when no descriptor is free; it is
+  // tried again when a client closes and at each accept pass.
   void openSpare() {
+    if (spareFd_ >= 0) return;
     spareFd_ = ::open("/dev/null", O_RDONLY);
-    if (spareFd_ < 0) die("open /dev/null");
-    fcntl(spareFd_, F_SETFD, FD_CLOEXEC);
+    if (spareFd_ >= 0) {
+      fcntl(spareFd_, F_SETFD, FD_CLOEXEC);
+      listenerParked_ = false;
+    }
   }
 
   // Out of descriptors, a connection left queued would make poll() report
   // the listener again at once, forever (Linux; macOS drops it in the failed
   // accept). Free the spare descriptor, take the connection with it and close
-  // it, then take the spare back. Returns false if nothing was queued: Linux
-  // reports EMFILE before it looks at the queue.
+  // it, then take the spare back. Returns false if nothing was queued (Linux
+  // reports EMFILE before it looks at the queue). Needs spareFd_ >= 0.
   bool refuseForLackOfFds() {
     ::close(spareFd_);
+    spareFd_ = -1;
     int fd = ::accept(listenFd_, nullptr, nullptr);
     int err = errno;
     if (fd >= 0) ::close(fd);
@@ -201,18 +216,24 @@ class Coordinator {
   }
 
   void acceptAll() {
-    bool reported = false;
+    openSpare();
     for (;;) {
       int fd = ::accept(listenFd_, nullptr, nullptr);
       if (fd < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
         if (pendingNetworkError(errno)) continue;
         if (errno == EMFILE || errno == ENFILE) {
-          if (!reported)
+          if (!fdsReported_)
             fprintf(stderr, "[coord] out of file descriptors (%zu clients): "
                     "refusing new connections until some close\n",
                     clients_.size());
-          reported = true;
+          fdsReported_ = true;
+          // No spare to refuse it with: leave the connection queued and the
+          // listener parked until a client closes.
+          if (spareFd_ < 0) {
+            listenerParked_ = true;
+            return;
+          }
           if (refuseForLackOfFds()) continue;
           return;
         }
@@ -242,6 +263,9 @@ class Coordinator {
       clients_.erase(it);
     }
     ::close(fd);
+    fdsReported_ = false;
+    listenerParked_ = false;
+    openSpare();
   }
 
   void refuse(int fd, const std::string &why) {
@@ -295,6 +319,14 @@ class Coordinator {
     put_u32(buf, 0);
     put_u32(buf, epoch_);
     put_members(buf, members_);
+    if (buf.size() > kMaxFrameBytes) {
+      fprintf(stderr,
+              "[coord] message type %u with %zu members is %zu bytes, over "
+              "kMaxFrameBytes (%u); closing its %zu recipients\n",
+              type, members_.size(), buf.size(), kMaxFrameBytes, fds.size());
+      for (int fd : fds) closeClient(fd);
+      return;
+    }
     for (size_t i = 0; i < fds.size(); ++i) {
       uint32_t be = htonl(ids[i]);
       memcpy(buf.data(), &be, 4);
@@ -454,7 +486,8 @@ void usage() {
           "  --port P          TCP port; 0 lets the OS choose (it is printed)\n"
           "  --initial-size N  number of processes the job starts with\n"
           "  --io-timeout S    drop a client whose frame is not complete S\n"
-          "                    seconds after it starts (default 2; 0 = never)\n"
+          "                    seconds after it starts (default 2; at most\n"
+          "                    86400)\n"
           "CHARM_COORDINATOR_TOKEN (required, 1-%u bytes) is the job's token;\n"
           "every process of the job is started with the same value.\n"
           "The open-file limit must cover a connection per initial member and\n"
@@ -499,7 +532,8 @@ int main(int argc, char **argv) {
     }
   }
   if (optind != argc || port < 0 || port > 65535 || initialSize <= 0 ||
-      initialSize > 1000000 || ioTimeout < 0)
+      initialSize > 1000000 || !std::isfinite(ioTimeout) || ioTimeout <= 0 ||
+      ioTimeout > 86400)
     usage();
 
   // Taken from the environment, not the command line, which other users of the
