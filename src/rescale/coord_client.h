@@ -8,6 +8,10 @@
 // process has registered) and await_integrate (until a rescale admits the
 // newcomer). set_io_timeout (wire.h) bounds the others; it stays on the
 // socket, so it bounds every later wait too until it is reset.
+//
+// token is the job's coordinator token (protocol.h). A runtime takes it from
+// the environment variable CHARM_COORDINATOR_TOKEN, which the launcher sets
+// for the coordinator and for every process of the job.
 
 #ifndef RECONVERSE_RESCALE_COORD_CLIENT_H
 #define RECONVERSE_RESCALE_COORD_CLIENT_H
@@ -93,9 +97,11 @@ inline bool read_view(const Frame &f, ClusterView *out) {
 }  // namespace detail
 
 // rank is the launcher's rank for this process; it becomes its nodeId.
-inline bool register_initial(int fd, uint32_t rank, const void *addr,
-                             uint32_t addrLen, ClusterView *out) {
+inline bool register_initial(int fd, const std::string &token, uint32_t rank,
+                             const void *addr, uint32_t addrLen,
+                             ClusterView *out) {
   std::vector<uint8_t> p;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
   put_u32(p, rank);
   put_bytes(p, addr, addrLen);
   if (!send_frame(fd, REGISTER_INITIAL, p)) return false;
@@ -107,8 +113,10 @@ inline bool register_initial(int fd, uint32_t rank, const void *addr,
 // A newcomer registers in two steps. register_newcomer returns once the
 // coordinator has queued it for admission; await_integrate then blocks until
 // a COMMIT admits it and returns the membership it joins.
-inline bool register_newcomer(int fd, const void *addr, uint32_t addrLen) {
+inline bool register_newcomer(int fd, const std::string &token,
+                              const void *addr, uint32_t addrLen) {
   std::vector<uint8_t> p;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
   put_bytes(p, addr, addrLen);
   if (!send_frame(fd, REGISTER_NEWCOMER, p)) return false;
   Frame f = read_frame(fd);

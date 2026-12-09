@@ -1,29 +1,45 @@
 #!/bin/sh
 # Arguments: COORDINATOR TEST_CLIENT
-# Starts the coordinator on an OS-chosen port for 4 initial members, reads
-# the port from its output, runs the test client against it, then kills the
-# coordinator (it serves until killed) and checks from its output that each
-# request the client expects to be refused was refused for that reason.
+# Runs the test client twice, each time against a coordinator of its own on
+# an OS-chosen port: the protocol run (4 initial members, --io-timeout 1),
+# then the descriptor run (1 member, open-file limit 32). Each coordinator is
+# killed afterwards (it serves until killed), and its output must show every
+# refusal the client expects, for the reason expected.
 coord=$1; client=$2
-out=$(mktemp -t coordinator.XXXXXX)
-"$coord" --port 0 --initial-size 4 > "$out" 2>&1 &
-cpid=$!
-port=""
-i=0
-while [ $i -lt 100 ]; do
-  port=$(sed -n 's/.*listening on port \([0-9][0-9]*\).*/\1/p' "$out" | head -1)
-  [ -n "$port" ] && break
-  if ! kill -0 $cpid 2>/dev/null; then echo "coordinator exited before listening:"; cat "$out"; exit 1; fi
-  sleep 0.1; i=$((i+1))
-done
-if [ -z "$port" ]; then echo "coordinator never printed its port:"; cat "$out"; kill -9 $cpid 2>/dev/null; exit 1; fi
-"$client" 127.0.0.1 "$port"
-rc=$?
-kill -0 $cpid 2>/dev/null || { echo "coordinator exited during the test"; rc=1; }
-kill -9 $cpid 2>/dev/null
-wait $cpid 2>/dev/null
-echo "--- coordinator output ---"; cat "$out"
-for why in "REGISTER_INITIAL after the job started" \
+CHARM_COORDINATOR_TOKEN=test-token-$$; export CHARM_COORDINATOR_TOKEN
+rc=0
+
+# run NAME FDLIMIT CLIENT_MODE COORDINATOR_ARGS...; output in $out
+run() {
+  name=$1; fdlimit=$2; mode=$3; shift 3
+  out=$(mktemp -t coordinator.XXXXXX)
+  ( [ -n "$fdlimit" ] && ulimit -n "$fdlimit"; exec "$coord" --port 0 "$@" ) > "$out" 2>&1 &
+  cpid=$!
+  port=""
+  i=0
+  while [ $i -lt 100 ]; do
+    port=$(sed -n 's/.*listening on port \([0-9][0-9]*\).*/\1/p' "$out" | head -1)
+    [ -n "$port" ] && break
+    if ! kill -0 $cpid 2>/dev/null; then echo "$name: coordinator exited before listening:"; cat "$out"; rc=1; return; fi
+    sleep 0.1; i=$((i+1))
+  done
+  if [ -z "$port" ]; then echo "$name: coordinator never printed its port:"; cat "$out"; kill -9 $cpid 2>/dev/null; rc=1; return; fi
+  "$client" 127.0.0.1 "$port" $mode || rc=1
+  kill -0 $cpid 2>/dev/null || { echo "$name: coordinator exited during the test"; rc=1; }
+  kill -9 $cpid 2>/dev/null
+  wait $cpid 2>/dev/null
+  echo "--- $name: coordinator output ---"; cat "$out"
+}
+
+expect() {
+  grep -qF "$1" "$out" || { echo "$name: not seen: $1"; rc=1; }
+}
+
+run protocol "" "" --initial-size 4 --io-timeout 1
+for why in "REGISTER_INITIAL with a wrong token" \
+           "REGISTER_NEWCOMER with a wrong token" \
+           "frame not complete within --io-timeout" \
+           "REGISTER_INITIAL after the job started" \
            "COMMIT kills its own initiator" \
            "COMMIT from a process that is not a member" \
            "unknown message type" \
@@ -32,7 +48,21 @@ for why in "REGISTER_INITIAL after the job started" \
            "REGISTER_NEWCOMER address longer than kMaxAddressBytes" \
            "COMMIT for another epoch" \
            "COMMIT keeps a member whose connection closed (nodeId 1)"; do
-  grep -qF "$why" "$out" || { echo "refusal not seen: $why"; rc=1; }
+  expect "$why"
 done
 rm -f "$out"
+
+run descriptors 32 fds --initial-size 1
+expect "out of file descriptors"
+rm -f "$out"
+
+# Without a token the coordinator must refuse to start (exit at once).
+env -u CHARM_COORDINATOR_TOKEN "$coord" --port 0 --initial-size 1 > /dev/null 2>&1 &
+cpid=$!
+i=0
+while kill -0 $cpid 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+if kill -0 $cpid 2>/dev/null; then
+  echo "coordinator started without a token"; kill -9 $cpid; rc=1
+fi
+wait $cpid 2>/dev/null
 exit $rc

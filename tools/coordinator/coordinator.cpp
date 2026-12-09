@@ -4,9 +4,10 @@
 // One thread, poll() over one TCP connection per process. It depends on
 // nothing but the protocol headers.
 //
-// Usage: charm_coordinator --port P --initial-size N [--io-timeout S]
-//                          [--verbose]
+// Usage: CHARM_COORDINATOR_TOKEN=T charm_coordinator --port P --initial-size N
+//                          [--io-timeout S] [--verbose]
 // --port 0 takes a port the OS chooses; the "listening on port" line names it.
+// The job's processes must be given the same token (protocol.h).
 
 #include <fcntl.h>
 #include <getopt.h>
@@ -15,6 +16,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -87,8 +89,12 @@ void ensureFdLimit(uint32_t initialSize) {
 
 class Coordinator {
  public:
-  Coordinator(int port, uint32_t initialSize, double ioTimeout)
-      : port_(port), initialSize_(initialSize), ioTimeout_(ioTimeout) {}
+  Coordinator(int port, uint32_t initialSize, double ioTimeout,
+              std::string token)
+      : port_(port),
+        initialSize_(initialSize),
+        ioTimeout_(ioTimeout),
+        token_(std::move(token)) {}
 
   void run() {
     startListening();
@@ -118,6 +124,8 @@ class Coordinator {
   int port_;
   uint32_t initialSize_;
   double ioTimeout_;
+  std::string token_;
+  int spareFd_ = -1;  // given up to refuse a connection when out of fds
   int listenFd_ = -1;
   uint32_t epoch_ = 0;
   bool initialDone_ = false;  // every initial process has registered
@@ -151,6 +159,7 @@ class Coordinator {
     socklen_t len = sizeof(addr);
     if (getsockname(listenFd_, reinterpret_cast<sockaddr *>(&addr), &len) < 0)
       die("getsockname");
+    openSpare();
     fprintf(stderr, "[coord] listening on port %d, expecting %u initial ranks\n",
             ntohs(addr.sin_port), initialSize_);
     fflush(stderr);
@@ -171,14 +180,42 @@ class Coordinator {
     }
   }
 
+  void openSpare() {
+    spareFd_ = ::open("/dev/null", O_RDONLY);
+    if (spareFd_ < 0) die("open /dev/null");
+    fcntl(spareFd_, F_SETFD, FD_CLOEXEC);
+  }
+
+  // Out of descriptors, a connection left queued would make poll() report
+  // the listener again at once, forever (Linux; macOS drops it in the failed
+  // accept). Free the spare descriptor, take the connection with it and close
+  // it, then take the spare back. Returns false if nothing was queued: Linux
+  // reports EMFILE before it looks at the queue.
+  bool refuseForLackOfFds() {
+    ::close(spareFd_);
+    int fd = ::accept(listenFd_, nullptr, nullptr);
+    int err = errno;
+    if (fd >= 0) ::close(fd);
+    openSpare();
+    return fd >= 0 || (err != EAGAIN && err != EWOULDBLOCK);
+  }
+
   void acceptAll() {
+    bool reported = false;
     for (;;) {
       int fd = ::accept(listenFd_, nullptr, nullptr);
       if (fd < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
         if (pendingNetworkError(errno)) continue;
-        // Out of descriptors: the queued connection would make poll() report
-        // the listener again at once, forever.
+        if (errno == EMFILE || errno == ENFILE) {
+          if (!reported)
+            fprintf(stderr, "[coord] out of file descriptors (%zu clients): "
+                    "refusing new connections until some close\n",
+                    clients_.size());
+          reported = true;
+          if (refuseForLackOfFds()) continue;
+          return;
+        }
         die("accept");
       }
       // macOS and the BSDs pass the listener's O_NONBLOCK on to the accepted
@@ -186,10 +223,6 @@ class Coordinator {
       int fl = fcntl(fd, F_GETFL);
       if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
       configure_socket(fd);
-      // poll() says only that a frame has started; a client that stops in the
-      // middle of one must not stall every other client. Sends are not
-      // bounded: each goes to a process that is waiting for it.
-      set_recv_timeout(fd, ioTimeout_);
       clients_[fd] = Client{};
       LOG("accept fd=%d", fd);
     }
@@ -216,10 +249,18 @@ class Coordinator {
     closeClient(fd);
   }
 
+  // poll() says only that a frame has started. The rest must arrive within
+  // --io-timeout, however it trickles in, since every other client waits
+  // meanwhile; that bounds the stall one slow client causes. Sends are not
+  // bounded: each goes to a process that is waiting for it.
   void handleClient(int fd) {
-    Frame f = read_frame(fd);
+    bool timedOut = false;
+    Frame f = read_frame(fd, ioTimeout_, &timedOut);
     if (f.type == 0) {
-      closeClient(fd);
+      if (timedOut)
+        refuse(fd, "frame not complete within --io-timeout");
+      else
+        closeClient(fd);
       return;
     }
     Reader r(f.payload);
@@ -232,6 +273,17 @@ class Coordinator {
   }
 
   void send(int fd, uint32_t type, const std::vector<uint8_t> &payload) {
+    if (payload.size() > kMaxFrameBytes) {
+      auto it = clients_.find(fd);
+      bool member = it != clients_.end() && it->second.isMember;
+      fprintf(stderr,
+              "[coord] fd=%d (%s %u): message type %u of %zu bytes exceeds "
+              "kMaxFrameBytes (%u); closing it\n",
+              fd, member ? "nodeId" : "not a member", member ? it->second.nodeId : 0,
+              type, payload.size(), kMaxFrameBytes);
+      closeClient(fd);
+      return;
+    }
     if (!send_frame(fd, type, payload)) closeClient(fd);
   }
 
@@ -251,10 +303,12 @@ class Coordinator {
   }
 
   void handleRegisterInitial(int fd, Reader &r) {
+    std::string token = r.bytes();
     uint32_t nodeId = r.u32();
     std::string address = r.bytes();
     Client &c = clients_[fd];
     if (!r.done()) return refuse(fd, "malformed REGISTER_INITIAL");
+    if (token != token_) return refuse(fd, "REGISTER_INITIAL with a wrong token");
     if (initialDone_) return refuse(fd, "REGISTER_INITIAL after the job started");
     if (nodeId >= initialSize_)
       return refuse(fd, "REGISTER_INITIAL nodeId beyond --initial-size");
@@ -285,9 +339,11 @@ class Coordinator {
   }
 
   void handleRegisterNewcomer(int fd, Reader &r) {
+    std::string token = r.bytes();
     std::string address = r.bytes();
     Client &c = clients_[fd];
     if (!r.done()) return refuse(fd, "malformed REGISTER_NEWCOMER");
+    if (token != token_) return refuse(fd, "REGISTER_NEWCOMER with a wrong token");
     if (c.isMember || c.isPending) return refuse(fd, "REGISTER_NEWCOMER repeated");
     if (address.size() > kMaxAddressBytes)
       return refuse(fd, "REGISTER_NEWCOMER address longer than kMaxAddressBytes");
@@ -393,14 +449,17 @@ class Coordinator {
 
 void usage() {
   fprintf(stderr,
-          "Usage: charm_coordinator --port P --initial-size N [--io-timeout S]\n"
-          "                         [--verbose]\n"
+          "Usage: CHARM_COORDINATOR_TOKEN=T charm_coordinator --port P\n"
+          "           --initial-size N [--io-timeout S] [--verbose]\n"
           "  --port P          TCP port; 0 lets the OS choose (it is printed)\n"
           "  --initial-size N  number of processes the job starts with\n"
-          "  --io-timeout S    drop a client that stops for S seconds in the\n"
-          "                    middle of a frame (default 10; 0 = never)\n"
+          "  --io-timeout S    drop a client whose frame is not complete S\n"
+          "                    seconds after it starts (default 2; 0 = never)\n"
+          "CHARM_COORDINATOR_TOKEN (required, 1-%u bytes) is the job's token;\n"
+          "every process of the job is started with the same value.\n"
           "The open-file limit must cover a connection per initial member and\n"
-          "per newcomer, plus a few.\n");
+          "per newcomer, plus a few.\n",
+          kMaxTokenBytes);
   exit(1);
 }
 
@@ -411,7 +470,7 @@ int main(int argc, char **argv) {
 
   long port = -1;
   long initialSize = -1;
-  double ioTimeout = 10;
+  double ioTimeout = 2;
   static struct option opts[] = {
       {"port", required_argument, nullptr, 'p'},
       {"initial-size", required_argument, nullptr, 'n'},
@@ -443,9 +502,18 @@ int main(int argc, char **argv) {
       initialSize > 1000000 || ioTimeout < 0)
     usage();
 
+  // Taken from the environment, not the command line, which other users of the
+  // host can read.
+  const char *token = getenv("CHARM_COORDINATOR_TOKEN");
+  if (!token || !*token || strlen(token) > kMaxTokenBytes) {
+    fprintf(stderr, "[coord] set CHARM_COORDINATOR_TOKEN to the job's token "
+            "(1-%u bytes)\n", kMaxTokenBytes);
+    usage();
+  }
+
   ensureFdLimit(static_cast<uint32_t>(initialSize));
   Coordinator coord(static_cast<int>(port), static_cast<uint32_t>(initialSize),
-                    ioTimeout);
+                    ioTimeout, token);
   coord.run();
   return 0;
 }

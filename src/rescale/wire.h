@@ -10,10 +10,12 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -196,34 +198,54 @@ inline void configure_socket(int fd) {
   if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
-namespace detail {
-inline timeval to_timeval(double seconds) {
+// Bounds every later blocking send and receive on fd (the setting stays on
+// the socket); one that waits longer fails as a closed connection would. 0
+// waits forever, the default for a new socket.
+inline void set_io_timeout(int fd, double seconds) {
   timeval tv;
   tv.tv_sec = static_cast<time_t>(seconds);
   tv.tv_usec = static_cast<suseconds_t>((seconds - tv.tv_sec) * 1e6);
-  return tv;
-}
-}  // namespace detail
-
-// Bounds every later blocking receive on fd (the setting stays on the
-// socket); one that waits longer fails as a closed connection would. 0 waits
-// forever, the default for a new socket.
-inline void set_recv_timeout(int fd, double seconds) {
-  timeval tv = detail::to_timeval(seconds);
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-}
-
-// As set_recv_timeout, for sends too.
-inline void set_io_timeout(int fd, double seconds) {
-  set_recv_timeout(fd, seconds);
-  timeval tv = detail::to_timeval(seconds);
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-// Reads exactly n bytes; false on end of file, error or timeout.
-inline bool read_exact(int fd, void *buf, size_t n) {
+using Deadline = std::chrono::steady_clock::time_point;
+
+namespace detail {
+// Waits until fd is readable or the deadline passes (*timedOut is set).
+inline bool wait_readable(int fd, Deadline deadline, bool *timedOut) {
+  for (;;) {
+    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    if (left.count() <= 0) {
+      *timedOut = true;
+      return false;
+    }
+    pollfd p = {fd, POLLIN, 0};
+    int r = ::poll(&p, 1, static_cast<int>(left.count()));
+    if (r > 0) return true;
+    if (r == 0) {
+      *timedOut = true;
+      return false;
+    }
+    if (errno != EINTR) return false;
+  }
+}
+}  // namespace detail
+
+// Reads exactly n bytes; false on end of file, error or timeout. With a
+// deadline, each receive waits only for the time left until it, so the
+// deadline bounds the whole read however the bytes trickle in.
+inline bool read_exact(int fd, void *buf, size_t n,
+                       const Deadline *deadline = nullptr,
+                       bool *timedOut = nullptr) {
+  bool late = false;
   uint8_t *p = static_cast<uint8_t *>(buf);
   while (n > 0) {
+    if (deadline && !detail::wait_readable(fd, *deadline, &late)) {
+      if (timedOut) *timedOut = late;
+      return false;
+    }
     ssize_t r = ::recv(fd, p, n, 0);
     if (r == 0) return false;
     if (r < 0) {
@@ -262,16 +284,25 @@ struct Frame {
   std::vector<uint8_t> payload;
 };
 
-inline Frame read_frame(int fd) {
+// Reads one frame. timeoutSec > 0 bounds the whole frame, and *timedOut (if
+// given) says whether that is why it failed; 0 waits as long as it takes.
+inline Frame read_frame(int fd, double timeoutSec = 0,
+                        bool *timedOut = nullptr) {
   Frame f;
+  if (timedOut) *timedOut = false;
+  Deadline deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(timeoutSec));
+  const Deadline *dl = timeoutSec > 0 ? &deadline : nullptr;
   uint32_t hdr[2];
-  if (!read_exact(fd, hdr, sizeof(hdr))) return f;
+  if (!read_exact(fd, hdr, sizeof(hdr), dl, timedOut)) return f;
   uint32_t totalLen = ntohl(hdr[0]);
   uint32_t type = ntohl(hdr[1]);
   if (totalLen < 4 || totalLen - 4 > kMaxFrameBytes) return f;
   f.payload.resize(totalLen - 4);
   if (!f.payload.empty() &&
-      !read_exact(fd, f.payload.data(), f.payload.size())) {
+      !read_exact(fd, f.payload.data(), f.payload.size(), dl, timedOut)) {
     f.payload.clear();
     return f;
   }
