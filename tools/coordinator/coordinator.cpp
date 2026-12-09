@@ -101,9 +101,7 @@ class Coordinator {
     startListening();
     for (;;) {
       std::vector<pollfd> pfds;
-      // Parked, the listener is polled for nothing: no spare descriptor is
-      // left to refuse a queued connection with, and reporting it would make
-      // poll() return at once on every round.
+      // A parked listener is not polled.
       pfds.push_back({listenFd_,
                       static_cast<short>(listenerParked_ ? 0 : POLLIN), 0});
       for (auto &kv : clients_) pfds.push_back({kv.first, POLLIN, 0});
@@ -130,11 +128,9 @@ class Coordinator {
   uint32_t initialSize_;
   double ioTimeout_;
   std::string token_;
-  int spareFd_ = -1;  // given up to refuse a connection when out of fds
-  bool fdsReported_ = false;  // out of fds reported; cleared by a close
-  // Out of fds with no spare: stop polling the listener until a client
-  // closes or the spare is reopened.
-  bool listenerParked_ = false;
+  int spareFd_ = -1;  // a descriptor on /dev/null, closed to refuse a connection
+  bool fdsReported_ = false;  // the out-of-descriptors line was printed
+  bool listenerParked_ = false;  // the listener is not polled
   int listenFd_ = -1;
   uint32_t epoch_ = 0;
   bool initialDone_ = false;  // every initial process has registered
@@ -189,8 +185,8 @@ class Coordinator {
     }
   }
 
-  // Fails quietly (spareFd_ stays -1) when no descriptor is free; it is
-  // tried again when a client closes and at each accept pass.
+  // Opens the spare descriptor if it is closed and a descriptor is free, and
+  // unparks the listener when it does.
   void openSpare() {
     if (spareFd_ >= 0) return;
     spareFd_ = ::open("/dev/null", O_RDONLY);
@@ -200,11 +196,9 @@ class Coordinator {
     }
   }
 
-  // Out of descriptors, a connection left queued would make poll() report
-  // the listener again at once, forever (Linux; macOS drops it in the failed
-  // accept). Free the spare descriptor, take the connection with it and close
-  // it, then take the spare back. Returns false if nothing was queued (Linux
-  // reports EMFILE before it looks at the queue). Needs spareFd_ >= 0.
+  // Closes the spare, accepts one queued connection and closes it, then reopens
+  // the spare. Returns false if no connection was queued. The spare must be
+  // open. See doc/internals/coordinator.md, "Out of file descriptors".
   bool refuseForLackOfFds() {
     ::close(spareFd_);
     spareFd_ = -1;
@@ -228,8 +222,7 @@ class Coordinator {
                     "refusing new connections until some close\n",
                     clients_.size());
           fdsReported_ = true;
-          // No spare to refuse it with: leave the connection queued and the
-          // listener parked until a client closes.
+          // No spare: park the listener; the connection stays queued.
           if (spareFd_ < 0) {
             listenerParked_ = true;
             return;

@@ -57,17 +57,18 @@ n=$(grep -c "out of file descriptors" "$out")
 [ "$n" -eq 1 ] || { echo "descriptors: out-of-fds line printed $n times, not once"; rc=1; }
 rm -f "$out"
 
-# must_not_start WHY COMMAND...: the coordinator must exit at once, unsuccessfully.
+# must_not_start DESC COMMAND...: fails the test unless COMMAND exits within
+# 5 seconds with a nonzero status.
 must_not_start() {
-  why=$1; shift
+  desc=$1; shift
   "$@" > /dev/null 2>&1 &
   cpid=$!
   i=0
   while kill -0 $cpid 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
   if kill -0 $cpid 2>/dev/null; then
-    echo "coordinator started $why"; kill -9 $cpid; rc=1
+    echo "coordinator started $desc"; kill -9 $cpid; rc=1
   fi
-  wait $cpid && { echo "coordinator exited 0 $why"; rc=1; }
+  wait $cpid && { echo "coordinator exited 0 $desc"; rc=1; }
 }
 for t in nan inf -inf 0 -1 86401; do
   must_not_start "with --io-timeout $t" "$coord" --port 0 --initial-size 1 --io-timeout $t
