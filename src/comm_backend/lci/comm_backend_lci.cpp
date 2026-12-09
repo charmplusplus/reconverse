@@ -407,8 +407,9 @@ void CommBackendLCI::init(char **argv) {
   m_poll_yields_to_mr = g_attr.backend == lci::attr_backend_t::ofi;
 #endif
   if (CmiGetArgFlagDesc(argv, "+lci_poll_yields_to_mr",
-                        "leave a device unpolled, for up to 1 ms, while memory "
-                        "is registered on it (default on macOS with OFI)"))
+                        "leave a device unpolled while memory is registered "
+                        "on it, except for one poll per ms (default on macOS "
+                        "with OFI)"))
     m_poll_yields_to_mr = true;
   if (CmiGetArgFlagDesc(argv, "+nolci_poll_yields_to_mr",
                         "poll a device while memory is registered on it"))
@@ -1103,8 +1104,9 @@ DeviceMRCalls *CommBackendLCI::mrCallsFor(int dev, bool registers) {
 // (tcp: the domain's progress lock; cxi: the endpoint's), and on macOS a
 // thread polling in a loop takes it back before a waiting registration wakes
 // up (#346). A registration then waits for at most the CQ read each polling
-// thread has already begun. The device goes unpolled for at most
-// kMRWaitLimitNs at a stretch.
+// thread has already begun. Once the device has gone unpolled for
+// kMRWaitLimitNs, a poll goes ahead and the wait starts over, so overlapping
+// registrations still leave it polled about once per kMRWaitLimitNs.
 bool CommBackendLCI::pollGivesWayToMR(int dev) {
   DeviceMRCalls &c = m_mr_calls[dev];
   if (c.count.load(std::memory_order_relaxed) == 0) return false;
@@ -1114,6 +1116,9 @@ bool CommBackendLCI::pollGivesWayToMR(int dev) {
                         since, now, std::memory_order_relaxed))
     since = now;
   if (now - since > kMRWaitLimitNs) {
+    // Starting the wait over also limits a stale stamp, left by a poller that
+    // stamped just after the count fell to 0, to one poll.
+    c.givingWaySince.store(now, std::memory_order_relaxed);
     c.overLimit.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
