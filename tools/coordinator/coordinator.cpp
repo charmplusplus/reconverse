@@ -106,11 +106,13 @@ class Coordinator {
                       static_cast<short>(listenerParked_ ? 0 : POLLIN), 0});
       for (auto &kv : clients_) pfds.push_back({kv.first, POLLIN, 0});
 
-      int n = ::poll(pfds.data(), pfds.size(), -1);
+      // While parked, wakes every second to try to reopen the spare.
+      int n = ::poll(pfds.data(), pfds.size(), listenerParked_ ? 1000 : -1);
       if (n < 0) {
         if (errno == EINTR) continue;
         die("poll");
       }
+      if (listenerParked_) openSpare();
       for (size_t i = 1; i < pfds.size(); ++i) {
         // A handler may have closed a later fd of this round.
         if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) &&

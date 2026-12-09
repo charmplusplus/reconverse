@@ -15,11 +15,11 @@ The coordinator therefore keeps a spare descriptor, open on `/dev/null`. When it
 
 1. It closes the spare, accepts the queued connection on the descriptor this frees, and closes that connection at once, so the client sees it refused. Then it reopens the spare. This repeats until the queue is empty.
 2. If the spare cannot be reopened, because another descriptor was taken in between, nothing is left to refuse with. The coordinator then **parks** the listener: it stops polling it, and queued connections wait. A parked listener does not make `poll()` return, so the coordinator does not spin.
-3. When a client closes, the coordinator reopens the spare and unparks the listener.
+3. When a client closes, and once a second while the listener is parked, the coordinator tries to reopen the spare. When it succeeds, it unparks the listener.
 
 It prints "out of file descriptors" once each time it runs out, not once per refused connection. The flag that controls this is cleared when a client closes.
 
 ## Limits on the options
 
 - `--io-timeout S` bounds how long a client may take to send a whole frame once it has started one. S must be a finite number greater than 0 and at most 86400 (one day). Anything else, including `0`, `nan` and `inf`, is rejected at startup with the usage message; there is no setting that never drops a client.
-- `kMaxFrameBytes` bounds every frame in both directions. A membership message the coordinator would send is built first. If it is larger than this bound (at 64 MiB, a membership of millions of processes), the coordinator closes the connections it was meant for and prints a line naming the message type, the number of members and the size. It does not send a frame the clients would reject.
+- `kMaxFrameBytes` bounds every frame in both directions. A membership message the coordinator would send is built first. If it is larger than this bound (64 MiB; a membership message holds about `kMaxFrameBytes / (8 + address bytes)` members, about 16,000 with 4 KiB addresses, see `src/rescale/protocol.h`), the coordinator closes the connections it was meant for and prints a line naming the message type, the number of members and the size. It does not send a frame the clients would reject.

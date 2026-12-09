@@ -1,8 +1,9 @@
 #!/bin/sh
 # Arguments: COORDINATOR TEST_CLIENT
-# Runs the test client twice, each time against a coordinator of its own on
-# an OS-chosen port: the protocol run (4 initial members, --io-timeout 1),
-# then the descriptor run (1 member, open-file limit 32). Each coordinator is
+# Runs the test client three times, each time against a coordinator of its own
+# on an OS-chosen port: the protocol run (4 initial members, --io-timeout 1),
+# the descriptor run (1 member, open-file limit 32), and the descriptor run
+# with --io-timeout 0.0005. Each coordinator is
 # killed afterwards (it serves until killed), and its output must show every
 # refusal the client expects, for the reason expected.
 coord=$1; client=$2
@@ -55,6 +56,14 @@ rm -f "$out"
 run descriptors 32 fds --initial-size 1
 n=$(grep -c "out of file descriptors" "$out")
 [ "$n" -eq 1 ] || { echo "descriptors: out-of-fds line printed $n times, not once"; rc=1; }
+rm -f "$out"
+
+# The descriptor run again with --io-timeout 0.0005: frames sent whole are
+# accepted.
+run short-timeout 32 fds --initial-size 1 --io-timeout 0.0005
+if grep -qF "frame not complete within --io-timeout" "$out"; then
+  echo "short-timeout: a frame was refused with --io-timeout 0.0005"; rc=1
+fi
 rm -f "$out"
 
 # must_not_start DESC COMMAND...: fails the test unless COMMAND exits within
