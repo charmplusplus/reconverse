@@ -374,6 +374,48 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
 void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn, int usched,
                             int initret);
 
+/* A rescale, as this version carries it out, keeps the membership as it is
+   (a no-op rescale); changing it comes next. The layer above sets it up on
+   every process and then reaches the cut:
+
+     CmiRescaleRequest(availVector, CmiNumNodes(), targetNumNodes);
+     CmiSetRescalePending(1);
+     ...
+     ConverseCleanup();   // on every PE, from a handler; does not return
+
+   ConverseCleanup waits until no message sent from one process to another
+   is still on its way (counting sends and arrivals across the job), lets a
+   process that leaves run what is queued on it, meets the other processes
+   at a barrier, and jumps back to ConverseInitRescalable. That calls the
+   resume hook and then ConverseInit again: the survivor pass, which keeps the
+   process's queues, handler table, timer epoch and the other live state, and
+   calls the start function again (CmiRescalePass() then tells it which pass
+   it is). Messages queued at the cut are delivered once the scheduler runs. */
+
+/* availVector: one byte per current process, nonzero for one that stays;
+   NULL means every process stays. targetNumNodes: the number of processes
+   afterwards. Called on every process before CmiSetRescalePending. This
+   version accepts only the no-op: every process stays and targetNumNodes is
+   numOldNodes, which is CmiNumNodes(). */
+void CmiRescaleRequest(const char *availVector, int numOldNodes,
+                       int targetNumNodes);
+/* Marks the next ConverseCleanup as a rescale. Set on every process. */
+void CmiSetRescalePending(int pending);
+int CmiRescalePending(void);
+/* The rescale cut; see above. Called on every PE, from a handler the
+   scheduler runs on the PE's main thread, not from a user-level thread.
+   Returns at once when no rescale is pending, so an exit path can call it
+   unconditionally before ConverseExit. */
+void ConverseCleanup(void);
+/* 0 until the first rescale; k from the survivor pass after the k-th on. */
+int CmiRescalePass(void);
+/* Called on the thread that called ConverseInitRescalable when a rescale has
+   landed, before ConverseInit runs again, with the pass about to start. The
+   layer above resets here the flags its initialization must find as on the
+   first pass. NULL removes it. */
+typedef void (*CmiRescaleResumeFn)(int pass);
+void CmiSetRescaleResumeHook(CmiRescaleResumeFn fn);
+
 static CmiStartFn Cmi_startfn;
 extern int CharmLibInterOperate;
 // Set before ConverseInit (MPI interop): ConverseExit synchronizes and stops

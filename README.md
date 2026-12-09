@@ -749,6 +749,55 @@ run under srun on a cpu-interactive node, client on a laptop through
 `ssh -L`, replies from all four PEs. `++server-auth <file>` protects the
 socket as before.
 
+## No-restart rescale (`RECONVERSE_SHRINK_EXPAND`)
+
+Built with `-DRECONVERSE_SHRINK_EXPAND=ON`, a program can rescale its job
+while it runs: leave the scheduler on every PE at a cut, and run
+initialization again (the survivor pass) without restarting the process.
+This is the Converse half of Charm++'s no-restart shrink/expand. This
+version carries out the no-op rescale only: the membership stays as it is.
+Changing it (processes leaving, processes joining through the
+`charm_coordinator`) comes next and uses the same cut.
+
+The program starts through `ConverseInitRescalable(argc, argv, fn, usched,
+0)` instead of `ConverseInit`, with one PE per process (more is refused at
+startup; several PEs per process is a later phase). To rescale, every
+process calls `CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes())` and
+`CmiSetRescalePending(1)`, and then every PE calls `ConverseCleanup()` from
+a handler on its main thread (not from a user-level thread). The cut:
+
+1. waits until every Converse message sent from one process to another has
+   arrived: it sums the job's sent and arrived counts (`allreduce`, LCI
+   backend) until they agree twice in a row. Arrived messages are queued,
+   not run;
+2. on a process that leaves (none yet; every process with
+   `+rescale_test_pump`, for testing), runs everything queued on the PE
+   through the scheduler's own take functions (`scheduler_take.h`), until
+   every source is empty by ticket count;
+3. meets the other processes at a barrier and jumps (`longjmp`) back into
+   `ConverseInitRescalable`, which calls the hook set with
+   `CmiSetRescaleResumeHook` and then `ConverseInit` again.
+
+The survivor pass keeps the process's state: the backend, the runtime
+options and arguments, the queues and the messages in them, the handler
+table, `Cpv` variables the thread already has, Ccd callbacks, the CCS table
+and server, the message pool, and the timer epoch (`CmiWallTimer` does not
+go backwards). It calls the start function again, with the first pass's
+arguments; `CmiRescalePass()` returns 1 after the first rescale, 2 after the
+second, and so on. Code above Converse must:
+
+- repeat its handler registrations on the survivor pass, in the first
+  pass's order: registration k of the pass gets index k, which a process
+  starting now would also get, and a different function at k, or fewer
+  registrations by the end of the start function, aborts;
+- not register Ccd callbacks again (they are kept);
+- not take the cut while a Converse collective (a `CmiReduce`, the topology
+  gather of `CmiInitCPUTopology`) or a one-sided transfer is in progress.
+
+`+ipc`, `+randomized_msgq`, `+partitions` and the LCW backend are refused at
+the cut. `tests/rescale_noop` runs a counted ring through several no-op
+rescales.
+
 ## Example Steps to Build and Run Reconverse
 
 ### Build and run Reconverse on your own laptop with autofetched LCI backend

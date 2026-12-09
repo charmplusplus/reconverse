@@ -251,6 +251,17 @@ void barrier(void) {
   gCommBackend->barrier();
 }
 
+bool canAllreduce(void) {
+  return gCommBackend == nullptr || gCommBackend->canAllreduce();
+}
+
+void allreduceSumLong(long *inout, int n) {
+  if (gCommBackend == nullptr) {
+    return;
+  }
+  gCommBackend->allreduceSumLong(inout, n);
+}
+
 mr_t registerMemory(void *addr, size_t size) {
   if (gCommBackend == nullptr) {
     return nullptr;

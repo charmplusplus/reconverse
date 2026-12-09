@@ -1081,6 +1081,29 @@ void CommBackendLCI::barrier(void) {
   lci::free_comp(&comp);
 }
 
+static void sumLongOp(const void *left, const void *right, void *dst,
+                      size_t n) {
+  const long *l = static_cast<const long *>(left);
+  const long *r = static_cast<const long *>(right);
+  long *d = static_cast<long *>(dst);
+  for (size_t i = 0; i < n; i++)
+    d[i] = l[i] + r[i];  // right and dst may be the same buffer
+}
+
+// Nonblocking, like barrier(): progress() keeps delivering Converse
+// messages (into their queues) while the reduction completes.
+void CommBackendLCI::allreduceSumLong(long *inout, int n) {
+  std::vector<long> in(inout, inout + n);
+  lci::comp_t comp = lci::alloc_counter();
+  lci::allreduce_x(in.data(), inout, (size_t)n, sizeof(long), sumLongOp)
+      .device(getThreadLocalDevice())
+      .comp(comp)();
+  while (lci::counter_get(comp) == 0) {
+    progress();
+  }
+  lci::free_comp(&comp);
+}
+
 // Registers nothing yet: getDeviceMR registers on a device when a transfer
 // first needs it, and getRMR does for the device it exports.
 mr_t CommBackendLCI::registerMemory(void *addr, size_t size) {

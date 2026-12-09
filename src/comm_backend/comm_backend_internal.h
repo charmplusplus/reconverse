@@ -60,6 +60,13 @@ public:
   virtual bool threadMustPoll() { return false; }
   virtual void flushSends(bool mayGiveUp) {}
   virtual void barrier(void) = 0;
+  virtual bool canAllreduce(void) { return false; }
+  virtual void allreduceSumLong(long *inout, int n) {
+    (void)inout;
+    (void)n;
+    CmiAbort("allreduceSumLong: this communication backend has no "
+             "allreduce, which a rescale needs; use the LCI backend");
+  }
   virtual mr_t registerMemory(void *addr, size_t size) { return MR_NULL; }
   virtual size_t getRMR(mr_t mr, void *addr, size_t size) { return 0; }
   virtual void deregisterMemory(mr_t mr) {}

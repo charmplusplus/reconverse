@@ -446,10 +446,15 @@ static int chooseIpcMode_(const char* requested) {
 }
 
 void CmiIpcInit(char** argv) {
-  // Charm++ calls this too; whoever gets here first sets the run up.
-  if (CpvInitialized(ipcInitDone_) && CpvAccess(ipcInitDone_)) return;
+  // Charm++ calls this too; whoever gets here first sets the run up. Once per
+  // pass: a survivor pass after a rescale registers the handlers below again,
+  // where the first pass did (see CmiRegisterHandler); no pool exists then,
+  // since a rescale refuses +ipc.
+  const int pass = _Cmi_rescalePass;
+  if (CpvInitialized(ipcInitDone_) && CpvAccess(ipcInitDone_) == pass + 1)
+    return;
   CpvInitialize(int, ipcInitDone_);
-  CpvAccess(ipcInitDone_) = 1;
+  CpvAccess(ipcInitDone_) = pass + 1;
   CpvInitialize(long, ipcSent_);
   CpvInitialize(long, ipcRecvd_);
   CpvInitialize(long, ipcPoolFull_);

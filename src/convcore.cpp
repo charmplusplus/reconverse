@@ -255,8 +255,41 @@ void CommLocalHandler(comm_backend::Status status) {
   CmiFree(const_cast<void *>(status.local_buf));
 }
 
+#if CMK_SHRINK_EXPAND
+// Converse messages this process handed to the backend for another process,
+// and Converse messages that arrived from one. The rescale cut waits until
+// the sums over the job agree twice in a row (rescale.cpp). A message counts
+// as arrived when it is queued, not when it runs: survivors keep their queues
+// across the cut. Counted only in a rescalable run.
+static std::atomic<long> Cmi_amSent{0};
+static std::atomic<long> Cmi_amArrived{0};
+#define CMI_COUNT_AM_SENT()                                                    \
+  do {                                                                         \
+    if (_Cmi_rescalable)                                                       \
+      Cmi_amSent.fetch_add(1, std::memory_order_relaxed);                      \
+  } while (0)
+
+void CmiRescaleAmCounts(long *sent, long *arrived) {
+  *sent = Cmi_amSent.load(std::memory_order_relaxed);
+  *arrived = Cmi_amArrived.load(std::memory_order_relaxed);
+}
+
+// Once the cut has found nothing in flight. A process that leaves takes its
+// share of both sums with it, so every epoch starts from zero.
+void CmiRescaleResetAmCounts(void) {
+  Cmi_amSent.store(0, std::memory_order_relaxed);
+  Cmi_amArrived.store(0, std::memory_order_relaxed);
+}
+#else
+#define CMI_COUNT_AM_SENT() ((void)0)
+#endif
+
 void CommRemoteHandler(comm_backend::Status status) {
   CmiMessageHeader *header = (CmiMessageHeader *)status.local_buf;
+#if CMK_SHRINK_EXPAND
+  if (_Cmi_rescalable)
+    Cmi_amArrived.fetch_add(1, std::memory_order_relaxed);
+#endif
   int destPE = header->destPE;
   if (destPE == CmiMessageDestPENode) {
     CmiNodeQueue->push(const_cast<void *>(status.local_buf));
@@ -858,6 +891,9 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
 
   // must precede CmiQueueRegisterInitThread(), and so CmiStartThreads()
   CmiSchedulerInitArgs(argv);
+#if CMK_SHRINK_EXPAND
+  CmiRescaleInitArgs(argv);
+#endif
   if (Cmi_mynode == 0 && CmiSchedulerIsOld())
     printf("Reconverse> Using the original scheduler (+old-scheduler); queue "
            "registration is disabled\n");
@@ -1321,6 +1357,7 @@ void CmiSyncSendAndFreeNoPersistent(int destPE, int messageSize, void *msg) {
                                    msg)) {
     // Not a peer process on this host, or too big for the pool: over the
     // network it goes.
+    CMI_COUNT_AM_SENT();
     comm_backend::issueAm(CmiNodeToGlobal(destNode), msg, messageSize,
                           MRFIELD(msg), CommLocalHandler, g_amHandler,
                           nullptr); // Commlocalhandler will free msg
@@ -1354,6 +1391,7 @@ void CmiInterSyncSendAndFree(int destPE, int partition, int messageSize,
      Running it through node_lToGTranslate again would add the destination
      partition's node prefix a second time. */
   int destNode = CmiNodeOf(globalDestPE);
+  CMI_COUNT_AM_SENT();
   comm_backend::issueAm(destNode, msg, messageSize, MRFIELD(msg),
                         CommLocalHandler, g_amHandler, nullptr);
 }
@@ -1619,6 +1657,7 @@ void CmiSyncNodeSendAndFree(unsigned int destNode, unsigned int size,
     CmiNodeQueue->push(msg);
   } else if (!CmiIpcTrySendAndFree(destNode, cmi::ipc::nodeDatagram, size,
                                    msg)) {
+    CMI_COUNT_AM_SENT();
     comm_backend::issueAm(CmiNodeToGlobal(destNode), msg, size, MRFIELD(msg),
                           CommLocalHandler, g_amHandler, nullptr);
   }
@@ -1645,6 +1684,7 @@ void CmiInterSyncNodeSendAndFree(int destNode, int partition, int messageSize,
   // not my partition, use comm backend
   int globalDestNode = CmiGetNodeGlobal(destNode, partition);
   header->destPE = CmiMessageDestPENode;
+  CMI_COUNT_AM_SENT();
   comm_backend::issueAm(globalDestNode, msg, messageSize, MRFIELD(msg),
                         CommLocalHandler, g_amHandler, nullptr);
 }
