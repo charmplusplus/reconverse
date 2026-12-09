@@ -775,6 +775,14 @@ To rescale:
 2. Every PE calls `ConverseCleanup()` from a handler on its main thread, not
    from a user-level thread. This call is a rescale point.
 
+When the cut is taken, `ConverseCleanup` does not return: it jumps
+(`longjmp`) back to `ConverseInitRescalable`. The handler that calls it must
+therefore free the message it is running, or hand it on (send or enqueue
+it), before the call. C++ objects in the stack frames the jump skips, from
+the handler up to `ConverseInitRescalable`, are not destroyed: their
+destructors do not run, so the handler must not hold, for example, a
+`std::vector` or a lock guard on its stack across the call.
+
 `ConverseCleanup` then does three things:
 
 1. It waits until every Converse message sent from one process to another
