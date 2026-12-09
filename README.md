@@ -783,7 +783,7 @@ the handler up to `ConverseInitRescalable`, are not destroyed: their
 destructors do not run, so the handler must not hold, for example, a
 `std::vector` or a lock guard on its stack across the call.
 
-`ConverseCleanup` then does three things:
+`ConverseCleanup` then does four things:
 
 1. It waits until every Converse message sent from one process to another
    has arrived. Messages that arrive now are queued, not run. If the job is
@@ -798,11 +798,35 @@ destructors do not run, so the handler must not hold, for example, a
    (...); it will be retried at the next rescale point`. A program lets its
    reductions complete (waits for their results) before its rescale point,
    or calls `ConverseCleanup` again at a later point.
-3. It does not return. Every process jumps back into
+3. It checks the layer above's check, if one is set (see below). If it
+   fails, the rescale is postponed in the same way, and the warning names
+   the entry.
+4. It does not return. Every process jumps back into
    `ConverseInitRescalable`, which calls the hook set with
    `CmiSetRescaleResumeHook` and then `ConverseInit` again. PE 0 prints
    `Reconverse> Rescale N: the job was quiet after ...` and
    `Reconverse> Rescale N: continuing with ...`.
+
+### A check of the layer above
+
+A layer above Converse can have the cut postponed for its own state with
+
+```c
+void CmiRescaleSetCutCheck(int n, const int *kinds, const char *const *names,
+                           CmiRescaleCutCheckFn fn);  /* fn: void (long *values) */
+```
+
+Each of the `n` entries is `CMI_RESCALE_CUT_OPEN`, one long that must sum to
+zero over the job (something still open), or `CMI_RESCALE_CUT_PAIR`, two
+longs, "sent" then "done", whose sums over the job must be equal. In each
+flush round of the cut, `fn` fills the longs in the order of the entries, at
+most `CMI_RESCALE_CUT_MAX` (8). They are summed in the same allreduce as
+Converse's own counts. If, once the messages are quiet, an OPEN sum is not
+zero or a PAIR's sums differ, `ConverseCleanup` returns
+`CMI_RESCALE_POSTPONED` on every PE, and PE 0 prints
+`Reconverse> Warning: rescale N postponed: <name>: ...`. `fn` must not send
+or call the scheduler. Every process registers the same entries, before its
+first rescale point; the names are copied. A `NULL` `fn` removes the check.
 
 ### Exit and rescale
 
@@ -859,7 +883,9 @@ such a run PE 0 prints a warning at startup, and `CmiSetRescalePending(1)`
 aborts.
 
 `tests/rescale_noop` runs a counted ring through several no-op rescales,
-with and without a reduction open at the cut, and checks the refusals.
+with and without a reduction open at the cut, with a check of the layer
+above that postpones each rescale twice (`-cutcheck`), and checks the
+refusals.
 
 ## Example Steps to Build and Run Reconverse
 

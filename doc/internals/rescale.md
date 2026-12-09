@@ -38,7 +38,7 @@ Each round does the following:
 
 1. `comm_backend::flushSends(false)` posts what the backend still holds.
 2. `comm_backend::barrier()`.
-3. The process reads its two counts and its reduction state into a vector of `kVoteLen` longs, with `kCutting` set to 1.
+3. The process reads its two counts and its reduction state into the first `kVoteLen` longs of a vector of `kVoteTotal`, with `kCutting` set to 1, and the layer above's check, if one is set, fills the rest (see "The layer above's check").
 4. `comm_backend::allreduceSumLong` sums the vector over the job.
 
 The flush ends when the summed sent and arrived counts are equal and are the same as in the previous round.
@@ -76,11 +76,24 @@ The counters are compared without an extra round. Each process contributes the l
 
 If a slot is open or the counters differ, the cut is postponed. Every process sees the same sums and takes the same decision. `ConverseCleanup` returns `CMI_RESCALE_POSTPONED` on every PE, and the pending flag stays set. PE 0 prints the warning once per request; `g_postponeWarned` is cleared by `CmiRescaleRequest`.
 
-The program then lets its reductions complete and calls `ConverseCleanup` again. `tests/rescale_noop -reduce` does this from a separate handler that the reduction's result handler broadcasts, not from inside the result handler: while the result handler runs, the reduction code still holds its slot.
+The program then lets its reductions complete and calls `ConverseCleanup` again.
+
+### The layer above's check
+
+A layer above Converse can have the cut postpone for its own state, for example Charm++ for an open array reduction or an element migration in flight. It registers the check with `CmiRescaleSetCutCheck(n, kinds, names, fn)`. Each of the n entries is of one of two kinds:
+
+- `CMI_RESCALE_CUT_OPEN`: one long, a count that must sum to zero over the job (for example, the reduction rounds open on this process);
+- `CMI_RESCALE_CUT_PAIR`: two longs, a "sent" and a "done" count whose job-wide sums must be equal (for example, element migrations sent and installed).
+
+In each flush round, after reading its own counts, the cut calls `fn` with the `CMI_RESCALE_CUT_MAX` longs that follow the first `kVoteLen` entries of the vote, all set to zero; `fn` fills them in the order of the entries. They travel in the same `allreduceSumLong` as Converse's entries, so the check costs no extra round, and every process decides on the same sums. The vote always has room for `CMI_RESCALE_CUT_MAX` entries, used or not, so the cut and `CmiRescaleExitVote` sum vectors of the same length whether or not a check is set. A check that needs more than `CMI_RESCALE_CUT_MAX` (8) longs, or an entry of another kind, aborts at registration.
+
+The cut looks at the entries only when the message counts are quiet, after the flush. If the Converse reduction check passes and an OPEN sum is not zero or a PAIR's sums differ, the cut is postponed as for an open reduction, and PE 0's warning gives the first such entry's name and sums (`cutCheckFailure`), for example `test-open: 1 open` or `test-pair: 1 sent, 0 done`. The warning is printed once per request, as for reductions.
+
+`fn` runs inside the cut on the PE's main thread. It must not send or call the scheduler: the cut is between collectives, and no handler may run. Every process must register the same entries; the sums are added entry by entry. `tests/rescale_noop -reduce` does this from a separate handler that the reduction's result handler broadcasts, not from inside the result handler: while the result handler runs, the reduction code still holds its slot.
 
 ## Exit against the cut
 
-`ConverseExit` and the cut both run the same backend collectives across the job. Rank 0 of an exiting process runs `flushSends`, `barrier()` and then, in a rescalable run, `CmiRescaleExitVote`: an allreduce of `kVoteLen` longs, all zero. A cut round runs `flushSends`, `barrier()` and an allreduce of `kVoteLen` longs with `kCutting` set to 1. LCI matches collectives by a per-process sequence number, not by kind. If some processes exit while others cut, their barriers and allreduces pair with each other.
+`ConverseExit` and the cut both run the same backend collectives across the job. Rank 0 of an exiting process runs `flushSends`, `barrier()` and then, in a rescalable run, `CmiRescaleExitVote`: an allreduce of `kVoteTotal` longs, all zero. A cut round runs `flushSends`, `barrier()` and an allreduce of `kVoteTotal` longs with `kCutting` set to 1. LCI matches collectives by a per-process sequence number, not by kind. If some processes exit while others cut, their barriers and allreduces pair with each other.
 
 The `kCutting` entry detects this. In the cut, its sum must be N; in `CmiRescaleExitVote`, it must be 0. Otherwise both sides abort with `k of N processes took the rescale cut while the others exited`.
 
@@ -192,6 +205,6 @@ In a build without `RECONVERSE_SHRINK_EXPAND`, `ConverseInitRescalable` is `Conv
 
 ## Tests
 
-`tests/rescale_noop` runs a counted ring of tokens through several no-op rescales. Its header lists what each PE checks. In the probe check, at least one neighbour probe per rescale must run after the cut when P > 1, because the PE that arms last sends to neighbours that are already in their cuts. The test's other modes cover the postponement (`-reduce`) and the aborts (`-wrongreg`, `-skipreg`, `-exitwhilepending`, `-armInThread`, `-exitrace`); `expect_refusal.cmake` checks the message and the exit status of each.
+`tests/rescale_noop` runs a counted ring of tokens through several no-op rescales. Its header lists what each PE checks. In the probe check, at least one neighbour probe per rescale must run after the cut when P > 1, because the PE that arms last sends to neighbours that are already in their cuts. The test's other modes cover the postponement (`-reduce`; `-cutcheck`, in which the last PE's check reports an OPEN entry on the first attempt of each rescale and an unequal PAIR on the second) and the aborts (`-wrongreg`, `-skipreg`, `-exitwhilepending`, `-armInThread`, `-exitrace`); `expect_refusal.cmake` checks the message and the exit status of each.
 
 CI runs the whole test suite in a build with `RECONVERSE_SHRINK_EXPAND=ON`, not only `rescale_noop`. The option adds handler-table bookkeeping and other checks to the first pass of every program.

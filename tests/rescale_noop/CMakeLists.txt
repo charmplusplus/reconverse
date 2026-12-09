@@ -9,6 +9,12 @@ if(RECONVERSE_SHRINK_EXPAND)
   add_test(NAME rescale_noop-reduce COMMAND rescale_noop 4 2000 2 -reduce +pe 1)
   set_tests_properties(rescale_noop rescale_noop-reduce PROPERTIES TIMEOUT 120
                        PASS_REGULAR_EXPRESSION "rescale_noop: PASS")
+  # the layer above's check postpones each rescale twice; PE 0 names the entry
+  set(_cutcheck_pass "postponed: test-open: 1 open.*rescale_noop: PASS")
+  add_test(NAME rescale_noop-cutcheck
+           COMMAND rescale_noop 4 2000 2 -cutcheck +pe 1)
+  set_tests_properties(rescale_noop-cutcheck PROPERTIES TIMEOUT 120
+                       PASS_REGULAR_EXPRESSION "${_cutcheck_pass}")
 
   # Runs that must stop with a given message: exit status 1, or an abort
   # without a segmentation fault.
@@ -57,6 +63,11 @@ if(RECONVERSE_SHRINK_EXPAND)
                          rescale_noop-reduce-multinode
                          PROPERTIES TIMEOUT 120
                          PASS_REGULAR_EXPRESSION "rescale_noop: PASS")
+    add_test(NAME rescale_noop-cutcheck-multinode
+             COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
+                     $<TARGET_FILE:rescale_noop> 16 3000 2 -cutcheck +pe 3)
+    set_tests_properties(rescale_noop-cutcheck-multinode PROPERTIES TIMEOUT 120
+                         PASS_REGULAR_EXPRESSION "${_cutcheck_pass}")
     add_test(NAME rescale_noop-refuse-multipe-multinode
              COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 3"
                      "-DARGS=+pe 6" -P ${_expect})

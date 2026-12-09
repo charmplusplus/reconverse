@@ -7,6 +7,7 @@
 #if CMK_SHRINK_EXPAND
 
 #include <setjmp.h>
+#include <stdio.h>
 
 #include "comm_backend/comm_backend.h"
 #include "scheduler.h"
@@ -28,6 +29,9 @@ enum {
   kNodeCountSq,
   kVoteLen
 };
+// The layer above's entries follow (CmiRescaleSetCutCheck). The vote always
+// has room for all of them, so the cut and ConverseExit sum the same length.
+const int kVoteTotal = kVoteLen + CMI_RESCALE_CUT_MAX;
 
 namespace {
 
@@ -42,6 +46,15 @@ bool g_postponeWarned = false;
 
 // How long the flush may run, counted from the end of its first round.
 const double kFlushLimitSeconds = 120.0;
+
+// The layer above's check (CmiRescaleSetCutCheck).
+struct CutEntry {
+  int kind;
+  char name[32];
+};
+CutEntry g_cutEntries[CMI_RESCALE_CUT_MAX];
+int g_cutEntryCount = 0;
+CmiRescaleCutCheckFn g_cutCheck = nullptr;
 
 // The low 20 bits of a reduction counter enter the allreduce. See
 // doc/internals/rescale.md, "Reductions and postponement".
@@ -75,6 +88,29 @@ bool allEqual(long sum, long sumSq, long N) {
   return sumSq == N * m * m;
 }
 
+// Writes into why the first entry of the layer above's check that fails, or
+// leaves why empty. c holds the job-wide sums of the entries.
+void cutCheckFailure(const long *c, char *why, size_t len) {
+  int at = 0;
+  for (int i = 0; i < g_cutEntryCount; i++) {
+    const CutEntry &e = g_cutEntries[i];
+    if (e.kind == CMI_RESCALE_CUT_OPEN) {
+      if (c[at] != 0) {
+        snprintf(why, len, "%s: %ld open", e.name, c[at]);
+        return;
+      }
+      at += 1;
+    } else {
+      if (c[at] != c[at + 1]) {
+        snprintf(why, len, "%s: %ld sent, %ld done", e.name, c[at],
+                 c[at + 1]);
+        return;
+      }
+      at += 2;
+    }
+  }
+}
+
 } // namespace
 
 // PE 0, at startup: prints a warning if this run cannot rescale.
@@ -102,6 +138,29 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn) {
 }
 
 void CmiSetRescaleResumeHook(CmiRescaleResumeFn fn) { g_resumeHook = fn; }
+
+void CmiRescaleSetCutCheck(int n, const int *kinds, const char *const *names,
+                           CmiRescaleCutCheckFn fn) {
+  if (fn == nullptr) n = 0;
+  if (n < 0 || n > CMI_RESCALE_CUT_MAX)
+    CmiAbort("CmiRescaleSetCutCheck: %d entries\n", n);
+  int longs = 0;
+  for (int i = 0; i < n; i++) {
+    if (kinds[i] != CMI_RESCALE_CUT_OPEN && kinds[i] != CMI_RESCALE_CUT_PAIR)
+      CmiAbort("CmiRescaleSetCutCheck: entry %d has kind %d\n", i, kinds[i]);
+    longs += kinds[i] == CMI_RESCALE_CUT_PAIR ? 2 : 1;
+  }
+  if (longs > CMI_RESCALE_CUT_MAX)
+    CmiAbort("CmiRescaleSetCutCheck: the entries need %d longs; at most %d\n",
+             longs, CMI_RESCALE_CUT_MAX);
+  for (int i = 0; i < n; i++) {
+    g_cutEntries[i].kind = kinds[i];
+    snprintf(g_cutEntries[i].name, sizeof(g_cutEntries[i].name), "%s",
+             names[i]);
+  }
+  g_cutEntryCount = n;
+  g_cutCheck = fn;
+}
 
 int CmiRescalePass(void) { return _Cmi_rescalePass; }
 
@@ -143,8 +202,8 @@ int CmiRescalePending(void) { return g_pending; }
 // ConverseExit's part of the cut's allreduce: votes 0 for "cutting". See
 // doc/internals/rescale.md, "Exit against the cut".
 void CmiRescaleExitVote(void) {
-  long v[kVoteLen] = {0};
-  comm_backend::allreduceSumLong(v, kVoteLen);
+  long v[kVoteTotal] = {0};
+  comm_backend::allreduceSumLong(v, kVoteTotal);
   if (v[kCutting] != 0)
     CmiAbort("ConverseExit: %ld of %d processes took the rescale cut while the "
              "others exited. One PE must sequence exit and rescale: no arm "
@@ -170,7 +229,7 @@ int ConverseCleanup(void) {
   // job's sent and arrived counts. The flush ends when the two sums are equal
   // and the same as in the previous round. See doc/internals/rescale.md,
   // "The cut".
-  long v[kVoteLen];
+  long v[kVoteTotal];
   long prev[2] = {-1, -1};
   long mySent = 0, myArrived = 0; // this process's counts in the last round
   double start = -1;
@@ -188,7 +247,9 @@ int ConverseCleanup(void) {
     v[kPeCountSq] = v[kPeCount] * v[kPeCount];
     v[kNodeCount] = node & kCounterMask;
     v[kNodeCountSq] = v[kNodeCount] * v[kNodeCount];
-    comm_backend::allreduceSumLong(v, kVoteLen);
+    for (int i = kVoteLen; i < kVoteTotal; i++) v[i] = 0;
+    if (g_cutCheck != nullptr) g_cutCheck(&v[kVoteLen]);
+    comm_backend::allreduceSumLong(v, kVoteTotal);
     if (v[kCutting] != N)
       CmiAbort("ConverseCleanup: %ld of %d processes took the rescale cut "
                "while the others exited. One PE must sequence exit and "
@@ -212,18 +273,24 @@ int ConverseCleanup(void) {
                kFlushLimitSeconds, round, v[kSent], v[kArrived]);
   }
 
-  // Postpone if a reduction slot is open or the counters differ.
+  // Postpone if a reduction slot is open, the counters differ, or the layer
+  // above's check fails.
   const bool countersDiffer = !allEqual(v[kPeCount], v[kPeCountSq], N) ||
                               !allEqual(v[kNodeCount], v[kNodeCountSq], N);
-  if (v[kOpenPe] != 0 || v[kOpenNode] != 0 || countersDiffer) {
+  char why[192] = "";
+  if (v[kOpenPe] != 0 || v[kOpenNode] != 0 || countersDiffer)
+    snprintf(why, sizeof(why),
+             "a reduction is in progress (open slots: %ld PE, %ld node; "
+             "reduction counters %s between processes)",
+             v[kOpenPe], v[kOpenNode], countersDiffer ? "differ" : "agree");
+  else
+    cutCheckFailure(&v[kVoteLen], why, sizeof(why));
+  if (why[0] != '\0') {
     if (myNode == 0 && !g_postponeWarned) {
       g_postponeWarned = true;
-      CmiPrintf("Reconverse> Warning: rescale %d postponed: a reduction is in "
-                "progress (open slots: %ld PE, %ld node; reduction counters "
-                "%s between processes); it will be retried at the next "
-                "rescale point\n",
-                _Cmi_rescalePass + 1, v[kOpenPe], v[kOpenNode],
-                countersDiffer ? "differ" : "agree");
+      CmiPrintf("Reconverse> Warning: rescale %d postponed: %s; it will be "
+                "retried at the next rescale point\n",
+                _Cmi_rescalePass + 1, why);
     }
     return CMI_RESCALE_POSTPONED;
   }
@@ -279,5 +346,13 @@ int ConverseCleanup(void) { return 0; }
 int CmiRescalePass(void) { return 0; }
 
 void CmiSetRescaleResumeHook(CmiRescaleResumeFn fn) { (void)fn; }
+
+void CmiRescaleSetCutCheck(int n, const int *kinds, const char *const *names,
+                           CmiRescaleCutCheckFn fn) {
+  (void)n;
+  (void)kinds;
+  (void)names;
+  (void)fn;
+}
 
 #endif // CMK_SHRINK_EXPAND
