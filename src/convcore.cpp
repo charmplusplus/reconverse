@@ -891,9 +891,6 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
 
   // must precede CmiQueueRegisterInitThread(), and so CmiStartThreads()
   CmiSchedulerInitArgs(argv);
-#if CMK_SHRINK_EXPAND
-  CmiRescaleInitArgs(argv);
-#endif
   if (Cmi_mynode == 0 && CmiSchedulerIsOld())
     printf("Reconverse> Using the original scheduler (+old-scheduler); queue "
            "registration is disabled\n");

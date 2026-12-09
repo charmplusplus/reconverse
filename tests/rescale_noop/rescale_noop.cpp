@@ -9,10 +9,7 @@
 // rescale and calls ConverseCleanup, which leaves the scheduler, waits until
 // no message is in flight between processes, and lands in
 // ConverseInitRescalable, which runs ConverseInit and this start function
-// again. Tokens queued at the cut stay queued and are delivered afterwards;
-// with +rescale_test_pump every process instead runs its queued messages at
-// the cut, and the handlers keep what they get there until the job resumes,
-// as Charm++'s buffering handler does.
+// again. Tokens queued at the cut stay queued and are delivered afterwards.
 //
 // Checks, on every PE: each token arrives at each of its hops exactly once and
 // in order (so nothing is lost or duplicated across the cut); every hop this
@@ -67,7 +64,6 @@ struct PeState {
   double armTime = 0;    // CmiWallTimer in the last arm handler
   double maxCutMs = 0;   // longest arm-to-resume time
   int handlers[5] = {0}; // first-pass indices
-  std::vector<void *> held; // messages run at the cut, delivered after it
   int pe0Numpes = 0;
   bool doneSent = false;
   // PE 0 only
@@ -93,14 +89,6 @@ void checkTime(PeState *s) {
   double t = CmiWallTimer();
   if (t < s->lastTime) fail(s, "CmiWallTimer went backwards", 0, 0);
   s->lastTime = t;
-}
-
-// At the cut (a process running its queued messages there), keep the message
-// for after it, as Charm++'s _bufferHandler does.
-bool holdAtCut(void *msg) {
-  if (!CmiRescalePending()) return false;
-  CpvAccess(st)->held.push_back(msg);
-  return true;
 }
 
 void sendNote(int kind, PeState *s) {
@@ -152,7 +140,6 @@ void maybeCollect(PeState *s) {
 }
 
 void tokenHandler(void *vmsg) {
-  if (holdAtCut(vmsg)) return;
   PeState *s = CpvAccess(st);
   checkTime(s);
   TokenMsg *m = (TokenMsg *)vmsg;
@@ -191,7 +178,6 @@ void armHandler(void *vmsg) {
 }
 
 void noteHandler(void *vmsg) {
-  if (holdAtCut(vmsg)) return;
   PeState *s = CpvAccess(st);
   NoteMsg *m = (NoteMsg *)vmsg;
   switch (m->kind) {
@@ -232,7 +218,6 @@ void noteHandler(void *vmsg) {
 }
 
 void collectHandler(void *vmsg) {
-  if (holdAtCut(vmsg)) return;
   CmiFree(vmsg);
   sendNote(kStats, CpvAccess(st));
 }
@@ -289,15 +274,9 @@ void startFn(int argc, char **argv) {
         fail(s, "handler index moved", h[i], s->handlers[i]);
     if (CmiMyPe() == 0)
       CmiPrintf("rescale_noop: pass %d, PE 0 resumed %.3f ms after its arm "
-                "message; %zu messages held at the cut\n",
-                pass, cutMs, s->held.size());
+                "message\n",
+                pass, cutMs);
   }
-
-  // Messages run at the cut, delivered now in the order they came.
-  std::vector<void *> held;
-  held.swap(s->held);
-  for (void *m : held)
-    CmiSyncSendAndFree(CmiMyPe(), ((CmiMessageHeader *)m)->messageSize, m);
 
   if (pass == 0) {
     const int P = CmiNumPes();

@@ -8,24 +8,22 @@
 //     (setjmp) the cut jumps back to, so that Converse can be rescaled and
 //     tested without Charm++;
 //   - ConverseCleanup, the cut: wait until nothing sent between processes is
-//     still in flight, let a process that leaves run what is queued on it,
-//     meet at a barrier, and jump back. ConverseInitRescalable then calls the
+//     still in flight, meet at a barrier, and jump back. ConverseInitRescalable then calls the
 //     resume hook and ConverseInit again (the survivor pass, convcore.cpp).
 //
 // This version carries out the no-op rescale only: the membership stays as it
 // is and no coordinator is asked. The membership change (coordinator commit,
-// departing processes, backend reconfiguration, newcomers) comes next and
-// goes between the flush and the final barrier below.
+// departing processes and their drain, backend reconfiguration, newcomers)
+// comes next and goes between the flush and the final barrier below.
 
 #include "converse_internal.h"
 
 #if CMK_SHRINK_EXPAND
 
 #include <setjmp.h>
-#include <vector>
 
 #include "comm_backend/comm_backend.h"
-#include "scheduler_take.h"
+#include "scheduler.h"
 
 int CthIsMainThread(CthThread t); // threads.cpp
 
@@ -38,64 +36,10 @@ CmiRescaleResumeFn g_resumeHook = nullptr;
 
 // The pending rescale, set on every process before the cut.
 bool g_pending = false;
-// One byte per process at the time of the request, nonzero for one that
-// stays; empty when every process stays.
-std::vector<char> g_availVector;
-int g_targetNumNodes = 0;
-
-// +rescale_test_pump: every process runs what is queued on it at the cut, as
-// a process that leaves does. A test of the drain while no process can leave.
-bool g_pumpAll = false;
 
 // How long the flush may go on without finding the job quiet.
 const double kFlushLimitSeconds = 120.0;
 
-// The next message this PE's scheduler would take, from any source, in the
-// order the registered scheduler takes them (scheduler_registered.cpp):
-// urgent queue, thread queue, node queue, node priority queue, the PE's
-// priority queue, task queue.
-void *takeNext() {
-  void *msg = CmiTakeUrgentQueue();
-  if (msg == nullptr) msg = CmiTakeThreadQueue();
-  if (msg == nullptr) msg = CmiTakeNodeQueue();
-  if (msg == nullptr) msg = CmiTakeNodePrioQueue();
-  if (msg == nullptr) msg = CmiTakeThreadPrioQueue();
-#if CMK_TASKQUEUE
-  if (msg == nullptr) msg = CmiTakeTaskQueue();
-#endif
-  return msg;
-}
-
-// Runs everything queued on this PE, through the scheduler's own take
-// functions, until nothing is left; returns the number of messages run. A
-// process that leaves calls it in each round of the flush, so that messages
-// for objects that moved away are forwarded while every process is still
-// reachable; left queued, they would exit with the process.
-//
-// "Nothing is left" is decided by ticket count, not by the takes coming back
-// empty: a push into this PE's thread queue that has returned may not be
-// visible yet (queue.h), and size() counts it from the moment its producer
-// took a ticket. So a pass ends only when every take returned nothing and
-// both of this PE's queues report size() 0; until then it polls again. Only
-// the owning PE may call size(), and this runs on it.
-long pumpQueues() {
-  const int rank = CmiMyRank();
-  ConverseQueue<void *> *threadQueue = CmiGetQueue(rank);
-  ConverseQueue<void *> *urgentQueue = CmiGetUrgentQueue(rank);
-  long ran = 0;
-  for (;;) {
-    comm_backend::progress();
-    CmiSchedulerPollIpc();
-    bool took = false;
-    for (void *msg = takeNext(); msg != nullptr; msg = takeNext()) {
-      CmiHandleMessage(msg);
-      ran++;
-      took = true;
-    }
-    if (!took && threadQueue->size() == 0 && urgentQueue->size() == 0)
-      return ran;
-  }
-}
 
 // The cases this version cannot rescale, each refused with its reason rather
 // than left to fail later.
@@ -121,13 +65,6 @@ void checkRescalable(const char *where) {
 }
 
 } // namespace
-
-void CmiRescaleInitArgs(char **argv) {
-  g_pumpAll = CmiGetArgFlagDesc(
-      argv, "+rescale_test_pump",
-      "test: at a rescale cut every process runs what is queued on it, as a "
-      "process that leaves does");
-}
 
 void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn, int usched,
                             int initret) {
@@ -167,11 +104,6 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
              "rescale (every process stays, %d processes afterwards); "
              "changing the membership is not implemented yet\n",
              numOldNodes);
-  if (availVector != nullptr)
-    g_availVector.assign(availVector, availVector + numOldNodes);
-  else
-    g_availVector.clear();
-  g_targetNumNodes = targetNumNodes;
 }
 
 void CmiSetRescalePending(int pending) {
@@ -183,12 +115,6 @@ int CmiRescalePending(void) { return g_pending; }
 
 void ConverseCleanup(void) {
   if (!g_pending) return;
-  // A handler run by the drain below may reach this again (a relayed copy of
-  // the message that started the cut, say); the cut already in progress
-  // covers it.
-  static bool inCut = false;
-  if (inCut) return;
-  inCut = true;
   checkRescalable("ConverseCleanup");
   // Everything after the jump runs on the thread record of the PE's main
   // thread (CthInit keeps it on the survivor pass). A cut taken inside a
@@ -200,33 +126,26 @@ void ConverseCleanup(void) {
              "user-level thread\n");
 
   const int myNode = CmiMyNode();
-  const bool departing =
-      !g_availVector.empty() && g_availVector[myNode] == 0;  // not yet
-  const bool pump = departing || g_pumpAll;
 
   // Flush: wait until every Converse message one process sent another has
   // arrived. Completion of a send means it was handed to the network, not
   // that it arrived, so a barrier after flushSends is not enough; instead
   // the job's sent and arrived counts are summed until they agree, with
-  // nothing run anywhere, in two rounds in a row (the second guards the
-  // window between a process reading its counts and the sum). An arrived
+  // in two rounds in a row (the second guards the window between a process
+  // reading its counts and the sum). No handler runs here. An arrived
   // message is queued; a process that stays keeps it in its queues across
-  // the jump, and its scheduler runs it after the survivor pass. A process
-  // that pumps runs what is queued on it, which may send more, so it is
-  // counted and the rounds go on.
+  // the jump, and its scheduler runs it after the survivor pass.
   {
     long prev[2] = {-1, -1};
     const double start = CmiWallTimer();
     int round = 0;
     for (;; ++round) {
-      long ran = pump ? pumpQueues() : 0;
       comm_backend::flushSends(false);
       comm_backend::barrier();
-      long v[3];
+      long v[2];
       CmiRescaleAmCounts(&v[0], &v[1]);
-      v[2] = ran;
-      comm_backend::allreduceSumLong(v, 3);
-      if (v[0] == v[1] && v[2] == 0 && v[0] == prev[0] && v[1] == prev[1])
+      comm_backend::allreduceSumLong(v, 2);
+      if (v[0] == v[1] && v[0] == prev[0] && v[1] == prev[1])
         break;
       prev[0] = v[0];
       prev[1] = v[1];
@@ -234,8 +153,8 @@ void ConverseCleanup(void) {
       if (CmiWallTimer() - start > kFlushLimitSeconds)
         CmiAbort("ConverseCleanup: the job did not become quiet within %.0f "
                  "s (round %d: %ld messages sent between processes, %ld "
-                 "arrived, %ld run at the cut)\n",
-                 kFlushLimitSeconds, round, v[0], v[1], v[2]);
+                 "arrived)\n",
+                 kFlushLimitSeconds, round, v[0], v[1]);
     }
     if (myNode == 0)
       CmiPrintf("Reconverse> Rescale %d: the job was quiet after %d flush "
@@ -253,7 +172,6 @@ void ConverseCleanup(void) {
   comm_backend::barrier();
 
   g_pending = false;
-  inCut = false;
   _Cmi_rescalePass++;
   longjmp(g_landing, 1);
 }

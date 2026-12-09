@@ -770,11 +770,7 @@ a handler on its main thread (not from a user-level thread). The cut:
    arrived: it sums the job's sent and arrived counts (`allreduce`, LCI
    backend) until they agree twice in a row. Arrived messages are queued,
    not run;
-2. on a process that leaves (none yet; every process with
-   `+rescale_test_pump`, for testing), runs everything queued on the PE
-   through the scheduler's own take functions (`scheduler_take.h`), until
-   every source is empty by ticket count;
-3. meets the other processes at a barrier and jumps (`longjmp`) back into
+2. meets the other processes at a barrier and jumps (`longjmp`) back into
    `ConverseInitRescalable`, which calls the hook set with
    `CmiSetRescaleResumeHook` and then `ConverseInit` again.
 
