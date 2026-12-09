@@ -46,15 +46,39 @@ void collectiveInit(void) {
   // Every PE registers in the same order, so the index is the same on every PE
   // of every process; CmiAssignOnce publishes it once per process.
   CmiAssignOnce(&Cmi_fanoutHandler, CmiRegisterHandler(CmiFanoutHandler));
-  // A survivor pass after a rescale keeps the groups this PE knows. The
-  // reduction state starts again on every pass, so that survivors and a
-  // process that joins agree on the next reduction ids.
+  // A survivor pass after a rescale keeps the groups this PE knows, and its
+  // reduction tables and counters: no reduction is open at a cut (the cut is
+  // postponed otherwise, CmiReductionsCutState), and every process kept the
+  // same counters, so the next ids still agree.
   if (_Cmi_rescalePass == 0 || CmiGroupTable == nullptr) {
     CmiGroupTable = (GroupDef *)calloc(GROUPTAB_SIZE, sizeof(GroupDef));
     CmiGroupCounter = 0;
   }
-  CmiReductionsInit();
+  if (_Cmi_rescalePass == 0 || !CpvInitialized(_reduction_info) ||
+      CpvAccess(_reduction_info) == nullptr)
+    CmiReductionsInit();
 }
+
+#if CMK_SHRINK_EXPAND
+// For the rescale cut (rescale.cpp): the PE and node reduction slots that
+// are open on this process, and its two reduction counters. A reduction may
+// not cross a cut, and a slot is open from the first contribution or child
+// message until the result is sent on. A contribution that arrived but has
+// not run leaves every slot empty; the counters show it, since the process
+// that sent it has moved its counter past the receiver's.
+void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
+                           long *nodeCounter) {
+  long pe = 0, node = 0;
+  for (int i = 0; i < CmiMaxReductions; ++i) {
+    if (CpvAccess(_reduction_info)[i] != NULL) pe++;
+    if (CsvAccess(_node_reduction_info)[i].red != NULL) node++;
+  }
+  *openPe = pe;
+  *openNode = node;
+  *peCounter = (long)CpvAccess(_reduction_counter);
+  *nodeCounter = (long)CsvAccess(_node_reduction_counter).load();
+}
+#endif
 
 /************* Broadcasts ***************/
 

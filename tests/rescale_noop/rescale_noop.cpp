@@ -1,41 +1,89 @@
-// No-op rescale in the middle of a counted ring (shrink/expand step R2a).
+// No-op rescales in the middle of a counted ring (shrink/expand step R2a).
 //
-//   reconverse_rescale_noop [tokens [hops [rescales]]] +pe <processes>
+//   reconverse_rescale_noop [tokens [hops [rescales]]] [mode] +pe <processes>
 //
 // One PE per process. `tokens` tokens circulate, token t starting on PE
 // t % P and making `hops` hops to the next PE each time. While they are in
-// flight PE 0 starts `rescales` no-op rescales, one after the other: it
-// broadcasts an arm message, and every PE's arm handler requests the no-op
-// rescale and calls ConverseCleanup, which leaves the scheduler, waits until
-// no message is in flight between processes, and lands in
+// flight PE 0 starts `rescales` no-op rescales, one after the other. For each,
+// it sends an arm message to the other PEs and runs the arm action itself, in
+// the same handler: request the no-op rescale, set it pending, send probes
+// (below), set a timer, and call ConverseCleanup. That leaves the scheduler,
+// waits until no message is in flight between processes, and lands in
 // ConverseInitRescalable, which runs ConverseInit and this start function
-// again. Tokens queued at the cut stay queued and are delivered afterwards.
+// again. Messages queued at the cut stay queued and are delivered afterwards.
 //
-// Checks, on every PE: each token arrives at each of its hops exactly once and
-// in order (so nothing is lost or duplicated across the cut); every hop this
-// PE should see arrives; CmiWallTimer never goes backwards (in particular not
-// across the cut) and CmiInitTime does not change; the PE number and process
-// count stay; the handler indices on a survivor pass equal the first pass's;
-// a per-PE variable initialized on the first pass keeps its value; and every
-// PE comes through all the rescales. PE 0 prints "rescale_noop: PASS".
+// Checks, on every PE, sent to PE 0 at the end:
+// - each token arrives at each of its hops exactly once and in order, and
+//   every hop this PE should see arrives;
+// - CmiWallTimer never goes backwards (across the cut included), and
+//   CmiInitTime, the PE count, the handler indices of the first pass and the
+//   topology answers (CmiNumPhysicalNodes, CmiPhysicalNodeID of every PE,
+//   CmiPhysicalRank) stay the same;
+// - a per-PE variable (Cpv) set on the first pass keeps its value;
+// - the resume hook ran once per rescale, with the pass about to start;
+// - probes: each message carries the pass it was sent in. Before each cut a
+//   PE sends one probe into each local queue (to itself: the PE's priority
+//   queue, the urgent queue, the Converse node queue, the node priority queue)
+//   and one to each neighbour, plus one that is forwarded 2P times after the
+//   cut. Every local probe must run once per rescale, after the cut, and the
+//   neighbour and forwarded probes once per PE and rescale; with P > 1 at
+//   least one neighbour probe per rescale must cross the cut (the PE that
+//   arms last sends to neighbours already in their cuts);
+// - a timer set just before each cut fires once, after it.
+// PE 0 prints "rescale_noop: PASS".
+//
+// Modes (one at most):
+//   -reduce            every PE contributes to a CmiReduce just before the
+//                      cut. With P > 1 the reduction is open at PE 0, so each
+//                      cut must be postponed once (ConverseCleanup returns
+//                      CMI_RESCALE_POSTPONED); PE 0 then retries when the
+//                      reduction's result arrives, and the cut must succeed.
+// Expected to abort, each with its own message (see CMakeLists.txt):
+//   -wrongreg          the survivor pass registers a different first handler
+//   -skipreg           the survivor pass skips its last registration
+//   -exitwhilepending  PE 0 calls CmiExit with the rescale pending
+//   -armInThread       the cut is called from a user-level thread
+//   -exitrace          (P >= 2) the last PE exits while the others cut
 
 #include "converse.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <vector>
 
 namespace {
 
+enum { kSelf, kUrgent, kNode, kNodePrio, kLeft, kRight, kFwd, kKinds };
+const char *kKindName[kKinds] = {"self",     "urgent", "node", "nodeprio",
+                                 "left",     "right",  "fwd"};
+const int kLocalKinds = kLeft; // kSelf .. kNodePrio
+
 struct TokenMsg {
   CmiMessageHeader header;
+  int sentPass;
   int token;
   int hop;
+};
+
+struct ProbeMsg {
+  CmiMessageHeader header;
+  int sentPass;
+  int kind;
+  int fwd;
 };
 
 struct ArmMsg {
   CmiMessageHeader header;
   int pass; // the pass the rescale ends; the survivor pass is pass + 1
+};
+
+struct RedMsg {
+  CmiMessageHeader header;
+  int pass;
+  int count;
+  int mixed;
 };
 
 struct NoteMsg {
@@ -46,38 +94,67 @@ struct NoteMsg {
   long received;
   long expected;
   int errors;
-  double cutMs; // stats: the longest time from an arm to the resume
+  int postponed;
+  int timerRuns;
+  long crossedTokens;
+  double cutMs;
+  long runs[kKinds];
+  long afterCut[kKinds];
 };
 
 enum { kReady, kDone, kStats };
 enum { kMaxRescales = 16 };
+enum { kHandlers = 8 };
+
+enum Mode { kPlain, kReduce, kWrongReg, kSkipReg, kExitWhilePending,
+            kArmInThread, kExitRace };
+
+// The resume hook's record: process globals, set on the thread that called
+// ConverseInitRescalable.
+int g_hookCalls = 0;
+int g_hookPass = -1;
+void resumeHook(int pass) {
+  g_hookCalls++;
+  g_hookPass = pass;
+}
 
 // Per-PE state. A Cpv, so that the survivor pass's CpvInitialize must keep
 // the cell the first pass filled in.
 struct PeState {
   int tokens = 0, hops = 0, rescales = 0;
+  Mode mode = kPlain;
   std::vector<int> lastHop; // per token, -1 before its first hop here
   long received = 0, expected = 0;
   int errors = 0;
   double lastTime = 0;   // the latest CmiWallTimer reading
   double initTime = 0;   // CmiInitTime on the first pass
-  double armTime = 0;    // CmiWallTimer in the last arm handler
+  double armTime = 0;    // CmiWallTimer at the last arm
   double maxCutMs = 0;   // longest arm-to-resume time
-  int handlers[5] = {0}; // first-pass indices
-  int pe0Numpes = 0;
+  int handlers[kHandlers] = {0}; // first-pass indices
+  int numPes = 0;
+  int physNodes = 0, physRank = 0;
+  std::vector<int> physNodeOf;
   bool doneSent = false;
+  int postponed = 0;
+  int timerRuns = 0;
+  long crossedTokens = 0;
+  long runs[kKinds] = {0};
+  long afterCut[kKinds] = {0};
   // PE 0 only
   int lastArmed = 0;     // rescales armed so far
   int ready[kMaxRescales + 1] = {0};
   int doneCount = 0;
+  int redDone = 0;
   bool collecting = false;
   int stats = 0;
   int statErrors = 0;
   double statCutMs = 0;
+  long sumRuns[kKinds] = {0};
+  long sumAfterCut[kKinds] = {0};
 };
 CpvDeclare(PeState *, st);
 
-int tokenH, armH, noteH, collectH, notePeH;
+int tokenH, armH, noteH, collectH, probeH, redResultH, retryH, stopH;
 
 void fail(PeState *s, const char *what, int a, int b) {
   s->errors++;
@@ -93,6 +170,8 @@ void checkTime(PeState *s) {
 
 void sendNote(int kind, PeState *s) {
   NoteMsg *m = (NoteMsg *)CmiAlloc(sizeof(NoteMsg));
+  memset((char *)m + sizeof(CmiMessageHeader), 0,
+         sizeof(NoteMsg) - sizeof(CmiMessageHeader));
   CmiSetHandler(m, noteH);
   m->kind = kind;
   m->pe = CmiMyPe();
@@ -100,14 +179,130 @@ void sendNote(int kind, PeState *s) {
   m->received = s->received;
   m->expected = s->expected;
   m->errors = s->errors;
+  m->postponed = s->postponed;
+  m->timerRuns = s->timerRuns;
+  m->crossedTokens = s->crossedTokens;
   m->cutMs = s->maxCutMs;
+  for (int k = 0; k < kKinds; k++) {
+    m->runs[k] = s->runs[k];
+    m->afterCut[k] = s->afterCut[k];
+  }
   CmiSyncSendAndFree(0, sizeof(NoteMsg), m);
+}
+
+void sendProbe(int kind, int dest) {
+  ProbeMsg *m = (ProbeMsg *)CmiAlloc(sizeof(ProbeMsg));
+  CmiSetHandler(m, probeH);
+  m->sentPass = CmiRescalePass();
+  m->kind = kind;
+  m->fwd = kind == kFwd ? 2 * CmiNumPes() : 0;
+  switch (kind) {
+  case kSelf: CmiSyncSendAndFree(CmiMyPe(), sizeof(ProbeMsg), m); break;
+  case kUrgent: CmiSyncSendAndFreeUrgent(CmiMyPe(), sizeof(ProbeMsg), m); break;
+  case kNode: CmiSyncNodeSendAndFree(CmiMyNode(), sizeof(ProbeMsg), m); break;
+  case kNodePrio: CsdNodeEnqueueGeneral(m, CQS_QUEUEING_FIFO, 0, NULL); break;
+  default: CmiSyncSendAndFree(dest, sizeof(ProbeMsg), m);
+  }
+}
+
+void probeHandler(void *vmsg) {
+  PeState *s = CpvAccess(st);
+  ProbeMsg *m = (ProbeMsg *)vmsg;
+  if (m->sentPass > CmiRescalePass())
+    fail(s, "probe from a later pass", m->sentPass, CmiRescalePass());
+  if (m->kind == kFwd && m->fwd > 0) {
+    m->fwd--;
+    m->sentPass = CmiRescalePass();
+    CmiSyncSendAndFree((CmiMyPe() + 1) % CmiNumPes(), sizeof(ProbeMsg), m);
+    return;
+  }
+  s->runs[m->kind]++;
+  if (m->sentPass + 1 == CmiRescalePass()) s->afterCut[m->kind]++;
+  CmiFree(m);
+}
+
+void timerFn(void *arg, double) {
+  PeState *s = CpvAccess(st);
+  // set on pass `arg` just before its cut: it fires after that cut (a later
+  // cut may come first, when the next arm follows within the delay)
+  if ((int)(intptr_t)arg >= CmiRescalePass())
+    fail(s, "timer fired before its cut", (int)(intptr_t)arg,
+         CmiRescalePass());
+  s->timerRuns++;
+}
+
+void *mergeRed(int *size, void *local, void **remote, int n) {
+  RedMsg *l = (RedMsg *)local;
+  for (int i = 0; i < n; i++) {
+    RedMsg *r = (RedMsg *)remote[i];
+    if (r->pass != l->pass || r->mixed) l->mixed = 1;
+    l->count += r->count;
+  }
+  return l;
+}
+
+// Calls the cut; with -reduce, counts a postponement.
+void cut(PeState *s) {
+  if (ConverseCleanup() == CMI_RESCALE_POSTPONED) {
+    s->postponed++;
+    return;
+  }
+  fail(s, "ConverseCleanup returned without postponing", 0, 0);
+}
+
+void armAction(void *) {
+  PeState *s = CpvAccess(st);
+  s->armTime = CmiWallTimer();
+  CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes());
+  CmiSetRescalePending(1);
+  if (s->mode == kExitWhilePending) {
+    if (CmiMyPe() == 0) CmiExit(0); // CmiExitHandler must refuse
+    return;
+  }
+  if (s->mode == kReduce) {
+    // open at PE 0 (the root) until the others' contributions run there,
+    // which cannot happen before PE 0 has left the cut
+    RedMsg *r = (RedMsg *)CmiAlloc(sizeof(RedMsg));
+    CmiSetHandler(r, redResultH);
+    r->pass = CmiRescalePass();
+    r->count = 1;
+    r->mixed = 0;
+    CmiReduce(r, sizeof(RedMsg), mergeRed);
+  } else {
+    const int P = CmiNumPes(), me = CmiMyPe();
+    for (int k = kSelf; k < kLocalKinds; k++) sendProbe(k, me);
+    sendProbe(kLeft, (me + P - 1) % P);
+    sendProbe(kRight, (me + 1) % P);
+    sendProbe(kFwd, (me + 1) % P);
+    CcdCallFnAfter(timerFn, (void *)(intptr_t)CmiRescalePass(), 1.0);
+  }
+  cut(s);
+}
+
+void armHandler(void *vmsg) {
+  PeState *s = CpvAccess(st);
+  checkTime(s);
+  ArmMsg *m = (ArmMsg *)vmsg;
+  if (m->pass != CmiRescalePass())
+    fail(s, "arm message for another pass", m->pass, CmiRescalePass());
+  CmiFree(m);
+  if (s->mode == kArmInThread) {
+    CthAwaken(CthCreate((CthVoidFn)armAction, NULL, 0));
+    return;
+  }
+  armAction(NULL);
+}
+
+void stopHandler(void *vmsg) {
+  CmiFree(vmsg);
+  CsdExitScheduler(); // this process exits while the others cut
 }
 
 // PE 0: start rescale k (k = 0, 1, ...) once every PE is through pass k's
 // start function and PE 0 has seen its share of the traffic. Never while a
 // PE is still in its start function: the topology gather there is a
-// Converse collective, and the cut must not cut through one.
+// Converse collective. PE 0 runs its own arm action here, before any other
+// PE can contribute to a reduction it would then complete.
 void maybeArm(PeState *s) {
   const int pass = CmiRescalePass();
   if (CmiMyPe() != 0 || s->lastArmed >= s->rescales || s->lastArmed != pass)
@@ -116,10 +311,45 @@ void maybeArm(PeState *s) {
   const long threshold = s->expected * (pass + 1) / (s->rescales + 2);
   if (s->received < threshold) return;
   s->lastArmed = pass + 1;
-  ArmMsg *m = (ArmMsg *)CmiAlloc(sizeof(ArmMsg));
-  CmiSetHandler(m, armH);
-  m->pass = pass;
-  CmiSyncBroadcastAllAndFree(sizeof(ArmMsg), m);
+  const int P = CmiNumPes();
+  const int armed = s->mode == kExitRace ? P - 1 : P;
+  for (int pe = 1; pe < armed; pe++) {
+    ArmMsg *m = (ArmMsg *)CmiAlloc(sizeof(ArmMsg));
+    CmiSetHandler(m, armH);
+    m->pass = pass;
+    CmiSyncSendAndFree(pe, sizeof(ArmMsg), m);
+  }
+  if (armed < P) {
+    CmiMessageHeader *m = (CmiMessageHeader *)CmiAlloc(sizeof(CmiMessageHeader));
+    CmiSetHandler(m, stopH);
+    CmiSyncSendAndFree(P - 1, sizeof(CmiMessageHeader), m);
+  }
+  if (s->mode == kArmInThread) {
+    CthAwaken(CthCreate((CthVoidFn)armAction, NULL, 0));
+    return;
+  }
+  armAction(NULL);
+}
+
+void redResultHandler(void *vmsg) {
+  PeState *s = CpvAccess(st);
+  RedMsg *m = (RedMsg *)vmsg;
+  if (m->mixed || m->count != CmiNumPes())
+    fail(s, "reduction mixed passes or lost a contribution", m->pass,
+         m->count);
+  s->redDone++;
+  CmiFree(m);
+  // retry the postponed cut, from a fresh handler on every PE (not from
+  // inside the reduction code, which still holds its slot)
+  CmiMessageHeader *r = (CmiMessageHeader *)CmiAlloc(sizeof(CmiMessageHeader));
+  CmiSetHandler(r, retryH);
+  CmiSyncBroadcastAllAndFree(sizeof(CmiMessageHeader), r);
+}
+
+void retryHandler(void *vmsg) {
+  CmiFree(vmsg);
+  if (!CmiRescalePending()) return; // one process: the cut was not postponed
+  cut(CpvAccess(st));
 }
 
 void maybeDone(PeState *s) {
@@ -133,6 +363,7 @@ void maybeDone(PeState *s) {
 void maybeCollect(PeState *s) {
   if (CmiMyPe() != 0 || s->collecting) return;
   if (s->doneCount < CmiNumPes() || CmiRescalePass() < s->rescales) return;
+  if (s->mode == kReduce && s->redDone < s->rescales) return;
   s->collecting = true;
   CmiMessageHeader *m = (CmiMessageHeader *)CmiAlloc(sizeof(CmiMessageHeader));
   CmiSetHandler(m, collectH);
@@ -147,6 +378,9 @@ void tokenHandler(void *vmsg) {
   const int start = m->token % P;
   if ((start + m->hop) % P != CmiMyPe())
     fail(s, "token arrived at the wrong PE", m->token, m->hop);
+  if (m->sentPass > CmiRescalePass())
+    fail(s, "token from a later pass", m->sentPass, CmiRescalePass());
+  if (m->sentPass < CmiRescalePass()) s->crossedTokens++;
   int &last = s->lastHop[m->token];
   const int first = (CmiMyPe() - start + P) % P;
   const int want = last < 0 ? first : last + P;
@@ -155,26 +389,87 @@ void tokenHandler(void *vmsg) {
   s->received++;
   if (m->hop + 1 < s->hops) {
     m->hop++;
+    m->sentPass = CmiRescalePass();
     CmiSyncSendAndFree((CmiMyPe() + 1) % P, sizeof(TokenMsg), m);
   } else {
     CmiFree(m);
   }
-  maybeArm(s);
   maybeDone(s);
+  maybeArm(s); // last: it may take the cut
 }
 
-void armHandler(void *vmsg) {
-  PeState *s = CpvAccess(st);
-  checkTime(s);
-  ArmMsg *m = (ArmMsg *)vmsg;
-  if (m->pass != CmiRescalePass())
-    fail(s, "arm message for another pass", m->pass, CmiRescalePass());
-  CmiFree(m);
-  s->armTime = CmiWallTimer();
-  CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes());
-  CmiSetRescalePending(1);
-  ConverseCleanup();
-  fail(s, "ConverseCleanup returned", 0, 0);
+void finish(PeState *s) {
+  const int P = CmiNumPes(), R = s->rescales;
+  if (s->mode != kReduce) {
+    for (int k = kLeft; k < kKinds; k++)
+      if (s->sumRuns[k] != (long)P * R) {
+        CmiPrintf("rescale_noop: %ld %s probes ran, expected %ld\n",
+                  s->sumRuns[k], kKindName[k], (long)P * R);
+        s->statErrors++;
+      }
+    if (P > 1 && s->sumAfterCut[kLeft] + s->sumAfterCut[kRight] < R) {
+      CmiPrintf("rescale_noop: only %ld neighbour probes crossed a cut, "
+                "expected at least %d\n",
+                s->sumAfterCut[kLeft] + s->sumAfterCut[kRight], R);
+      s->statErrors++;
+    }
+  }
+  if (s->statErrors != 0)
+    CmiAbort("rescale_noop: FAIL, %d errors\n", s->statErrors);
+  CmiPrintf("rescale_noop: PASS (%d processes, %d tokens x %d hops, %d "
+            "rescales%s, longest arm-to-resume %.3f ms)\n",
+            P, s->tokens, s->hops, R,
+            s->mode == kReduce ? ", each postponed by a reduction first" : "",
+            s->statCutMs);
+  CmiExit(0);
+}
+
+void checkStats(PeState *s, NoteMsg *m) {
+  const int R = s->rescales;
+  int bad = m->errors;
+  if (m->received != m->expected) {
+    CmiPrintf("rescale_noop: PE %d saw %ld of its %ld hops\n", m->pe,
+              m->received, m->expected);
+    bad++;
+  }
+  if (m->pass != R) {
+    CmiPrintf("rescale_noop: PE %d is on pass %d, not %d\n", m->pe, m->pass, R);
+    bad++;
+  }
+  if (s->mode == kReduce) {
+    const int want = CmiNumPes() > 1 ? R : 0;
+    if (m->postponed != want) {
+      CmiPrintf("rescale_noop: PE %d had %d postponed cuts, expected %d\n",
+                m->pe, m->postponed, want);
+      bad++;
+    }
+  } else {
+    if (m->postponed != 0) {
+      CmiPrintf("rescale_noop: PE %d had %d postponed cuts\n", m->pe,
+                m->postponed);
+      bad++;
+    }
+    for (int k = kSelf; k < kLocalKinds; k++)
+      if (m->runs[k] != R || m->afterCut[k] != R) {
+        CmiPrintf("rescale_noop: PE %d: %s probes ran %ld times, %ld after "
+                  "the cut; expected %d and %d\n",
+                  m->pe, kKindName[k], m->runs[k], m->afterCut[k], R, R);
+        bad++;
+      }
+    if (m->timerRuns != R) {
+      CmiPrintf("rescale_noop: PE %d: the cut timer fired %d times, not %d\n",
+                m->pe, m->timerRuns, R);
+      bad++;
+    }
+  }
+  for (int k = 0; k < kKinds; k++) {
+    s->sumRuns[k] += m->runs[k];
+    s->sumAfterCut[k] += m->afterCut[k];
+  }
+  if (m->cutMs > s->statCutMs) s->statCutMs = m->cutMs;
+  CmiPrintf("rescale_noop: PE %d: %ld tokens crossed a cut\n", m->pe,
+            m->crossedTokens);
+  s->statErrors += bad;
 }
 
 void noteHandler(void *vmsg) {
@@ -184,42 +479,36 @@ void noteHandler(void *vmsg) {
   case kReady:
     if (m->pass > kMaxRescales) fail(s, "ready for too late a pass", m->pass, 0);
     else s->ready[m->pass]++;
-    maybeArm(s);
-    break;
+    CmiFree(m);
+    maybeArm(s); // last: it may take the cut
+    return;
   case kDone:
     s->doneCount++;
     maybeCollect(s);
     break;
   case kStats:
-    s->stats++;
-    s->statErrors += m->errors;
-    if (m->received != m->expected) {
-      CmiPrintf("rescale_noop: PE %d saw %ld of its %ld hops\n", m->pe,
-                m->received, m->expected);
-      s->statErrors++;
-    }
-    if (m->pass != s->rescales) {
-      CmiPrintf("rescale_noop: PE %d is on pass %d, not %d\n", m->pe, m->pass,
-                s->rescales);
-      s->statErrors++;
-    }
-    if (m->cutMs > s->statCutMs) s->statCutMs = m->cutMs;
-    if (s->stats == CmiNumPes()) {
-      if (s->statErrors != 0)
-        CmiAbort("rescale_noop: FAIL, %d errors\n", s->statErrors);
-      CmiPrintf("rescale_noop: PASS (%d processes, %d tokens x %d hops, %d "
-                "rescales, longest arm-to-resume %.3f ms)\n",
-                CmiNumPes(), s->tokens, s->hops, s->rescales, s->statCutMs);
-      CmiExit(0);
-    }
+    checkStats(s, m);
+    if (++s->stats == CmiNumPes()) finish(s);
     break;
   }
   CmiFree(m);
 }
 
+// The final numbers, once the timer set before the last cut has had its
+// chance to fire (it is due 1 ms after the arm).
+void sendStats(void *, double) {
+  PeState *s = CpvAccess(st);
+  if (s->mode != kReduce && s->timerRuns < CmiRescalePass() &&
+      CmiWallTimer() - s->armTime < 10.0) {
+    CcdCallFnAfter(sendStats, NULL, 5.0);
+    return;
+  }
+  sendNote(kStats, s);
+}
+
 void collectHandler(void *vmsg) {
   CmiFree(vmsg);
-  sendNote(kStats, CpvAccess(st));
+  sendStats(NULL, 0);
 }
 
 void startFn(int argc, char **argv) {
@@ -228,31 +517,55 @@ void startFn(int argc, char **argv) {
   CmiInitCPUAffinity(argv);
   CmiInitCPUTopology(argv);
 
-  int h[5];
-  h[0] = tokenH = CmiRegisterHandler(tokenHandler);
+  Mode mode = kPlain;
+  if (CmiGetArgFlag(argv, "-reduce")) mode = kReduce;
+  if (CmiGetArgFlag(argv, "-wrongreg")) mode = kWrongReg;
+  if (CmiGetArgFlag(argv, "-skipreg")) mode = kSkipReg;
+  if (CmiGetArgFlag(argv, "-exitwhilepending")) mode = kExitWhilePending;
+  if (CmiGetArgFlag(argv, "-armInThread")) mode = kArmInThread;
+  if (CmiGetArgFlag(argv, "-exitrace")) mode = kExitRace;
+  argc = CmiGetArgc(argv);
+
+  int h[kHandlers];
+  // -wrongreg: the survivor pass registers another function first
+  h[0] = tokenH = CmiRegisterHandler(
+      pass > 0 && mode == kWrongReg ? stopHandler : tokenHandler);
   h[1] = armH = CmiRegisterHandler(armHandler);
   h[2] = noteH = CmiRegisterHandler(noteHandler);
   h[3] = collectH = CmiRegisterHandler(collectHandler);
-  h[4] = notePeH = CmiRegisterHandler(noteHandler); // twice: replay keeps both
+  h[4] = probeH = CmiRegisterHandler(probeHandler);
+  h[5] = redResultH = CmiRegisterHandler(redResultHandler);
+  h[6] = retryH = CmiRegisterHandler(retryHandler);
+  // -skipreg: the survivor pass leaves out its last registration
+  if (pass == 0 || mode != kSkipReg)
+    h[7] = stopH = CmiRegisterHandler(stopHandler);
+  else
+    h[7] = stopH;
 
   CpvInitialize(PeState *, st);
   PeState *s;
+  const int P = CmiNumPes();
   if (pass == 0) {
     if (CpvAccess(st) != NULL) CmiAbort("rescale_noop: Cpv not fresh\n");
     s = CpvAccess(st) = new PeState();
+    s->mode = mode;
     s->tokens = argc > 1 ? atoi(argv[1]) : 16;
     s->hops = argc > 2 ? atoi(argv[2]) : 2000;
     s->rescales = argc > 3 ? atoi(argv[3]) : 2;
     if (s->rescales > kMaxRescales) s->rescales = kMaxRescales;
+    if (mode == kExitRace && P < 2)
+      CmiAbort("rescale_noop: -exitrace needs at least 2 processes\n");
     s->lastHop.assign(s->tokens, -1);
-    const int P = CmiNumPes();
     for (int t = 0; t < s->tokens; t++) {
       const int r = (CmiMyPe() - t % P + P) % P;
       if (r < s->hops) s->expected += (s->hops - 1 - r) / P + 1;
     }
     s->initTime = CmiInitTime();
-    s->pe0Numpes = CmiNumPes();
-    for (int i = 0; i < 5; i++) s->handlers[i] = h[i];
+    s->numPes = P;
+    s->physNodes = CmiNumPhysicalNodes();
+    s->physRank = CmiPhysicalRank(CmiMyPe());
+    for (int pe = 0; pe < P; pe++) s->physNodeOf.push_back(CmiPhysicalNodeID(pe));
+    for (int i = 0; i < kHandlers; i++) s->handlers[i] = h[i];
     s->lastTime = CmiWallTimer();
     if (CmiMyPe() == 0)
       CmiPrintf("rescale_noop: %d processes, %d tokens x %d hops, %d "
@@ -265,29 +578,38 @@ void startFn(int argc, char **argv) {
     checkTime(s);
     const double cutMs = (CmiWallTimer() - s->armTime) * 1e3;
     if (cutMs > s->maxCutMs) s->maxCutMs = cutMs;
-    if (CmiInitTime() != s->initTime)
-      fail(s, "CmiInitTime changed", pass, 0);
-    if (CmiNumPes() != s->pe0Numpes)
-      fail(s, "the number of PEs changed", CmiNumPes(), s->pe0Numpes);
-    for (int i = 0; i < 5; i++)
+    if (CmiInitTime() != s->initTime) fail(s, "CmiInitTime changed", pass, 0);
+    if (P != s->numPes) fail(s, "the number of PEs changed", P, s->numPes);
+    for (int i = 0; i < kHandlers; i++)
       if (h[i] != s->handlers[i])
         fail(s, "handler index moved", h[i], s->handlers[i]);
+    if (g_hookCalls != pass || g_hookPass != pass)
+      fail(s, "resume hook calls / pass", g_hookCalls, g_hookPass);
+    if (CmiNumPhysicalNodes() != s->physNodes)
+      fail(s, "CmiNumPhysicalNodes changed", CmiNumPhysicalNodes(),
+           s->physNodes);
+    if (CmiPhysicalRank(CmiMyPe()) != s->physRank)
+      fail(s, "CmiPhysicalRank changed", CmiPhysicalRank(CmiMyPe()),
+           s->physRank);
+    for (int pe = 0; pe < P; pe++)
+      if (CmiPhysicalNodeID(pe) != s->physNodeOf[pe])
+        fail(s, "CmiPhysicalNodeID changed", pe, CmiPhysicalNodeID(pe));
     if (CmiMyPe() == 0)
-      CmiPrintf("rescale_noop: pass %d, PE 0 resumed %.3f ms after its arm "
-                "message\n",
+      CmiPrintf("rescale_noop: pass %d, PE 0 resumed %.3f ms after its arm\n",
                 pass, cutMs);
   }
 
   if (pass == 0) {
-    const int P = CmiNumPes();
     for (int t = CmiMyPe(); t < s->tokens; t += P) {
       TokenMsg *m = (TokenMsg *)CmiAlloc(sizeof(TokenMsg));
       CmiSetHandler(m, tokenH);
+      m->sentPass = 0;
       m->token = t;
       m->hop = 0;
       CmiSyncSendAndFree(CmiMyPe(), sizeof(TokenMsg), m);
     }
   }
+  maybeDone(s);
   sendNote(kReady, s);
   // the last rescale may come after every hop is done
   maybeCollect(s);
@@ -298,6 +620,7 @@ void startFn(int argc, char **argv) {
 int main(int argc, char **argv) {
   // line-buffered, so that a hang or an abort keeps what was printed
   setvbuf(stdout, NULL, _IOLBF, 0);
-  ConverseInitRescalable(argc, argv, startFn, 0, 0);
+  CmiSetRescaleResumeHook(resumeHook);
+  ConverseInitRescalable(argc, argv, startFn);
   return 0;
 }

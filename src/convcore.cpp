@@ -218,7 +218,10 @@ static ConverseQueue<void *> **Cmi_urgentQueues; // per-PE, polled before every 
 static std::vector<void *> **Cmi_handlerRegisteredFn;
 static int *Cmi_handlerReplayNext;
 static int *Cmi_handlerStartupCount;
-static void CmiHandlerNumbered(int n);
+
+// Exit has started on this process (CmiExitHandler or ConverseExit); a
+// rescale must not be armed or cut after it (rescale.cpp).
+bool _Cmi_exitStarted = false;
 #endif
 
 // PE LOCALS
@@ -387,6 +390,9 @@ void converseRunPe(int rank, int everReturn) {
     CmiInitCPUTopology(CmiMyArgv);
     CmiIpcStartup();
   }
+#if CMK_SHRINK_EXPAND
+  CmiRescaleStartupCheck();
+#endif
 
   if (CmiTraceFn)
     CmiTraceFn(CmiMyArgv);
@@ -415,7 +421,7 @@ void converseRunPe(int rank, int everReturn) {
   {
     Cmi_startfn(CmiGetArgc(CmiMyArgv), CmiMyArgv);
 #if CMK_SHRINK_EXPAND
-    if (Cmi_usched == 0)
+    if (_Cmi_rescalable)
       CmiHandlerCheckStartupReplay();
 #endif
     if (Cmi_usched == 0) {
@@ -483,6 +489,15 @@ void CmiSetExitHook(CmiExitHookFn hook) { exitHook.store(hook); }
 //waits for all threads to call, then does cleanup on rank 0
 void ConverseExit(int exitcode)
 {
+#if CMK_SHRINK_EXPAND
+  // A rescale armed on this process must be cut, or its request withdrawn
+  // (CmiSetRescalePending(0)), before the exit; see ConverseCleanup.
+  if (CmiRescalePending())
+    CmiAbort("ConverseExit: reached with a rescale pending. One PE must "
+             "sequence exit and rescale: no exit until the survivor pass has "
+             "run, or withdraw the request first.\n");
+  _Cmi_exitStarted = true;
+#endif
   // increment number of PEs ready for exit
   std::atomic_fetch_add_explicit(&numPEsReadyForExit, 1, std::memory_order_release);
   // we need everyone to spin unlike old converse to be able to exit threads
@@ -506,6 +521,12 @@ void ConverseExit(int exitcode)
     comm_backend::flushSends(true);
     // participate in the global barrier (blocks until other nodes arrive)
     comm_backend::barrier();
+#if CMK_SHRINK_EXPAND
+    // the other half of the rescale cut's first round: abort if some
+    // processes are cutting while this one exits (rescale.cpp)
+    if (_Cmi_rescalable)
+      CmiRescaleExitVote();
+#endif
     // let other local threads know barrier has completed
     barrier_done.store(1, std::memory_order_release);
   } else {
@@ -1146,26 +1167,26 @@ void CmiNumberHandler(int n, CmiHandler h) {
   CmiHandlerInfo newEntry;
   newEntry.hdlr = h;
   newEntry.userPtr = nullptr;
+#if CMK_SHRINK_EXPAND
+  CmiCheckNumberedHandler(n);
+#endif
   if (n >= CmiGetHandlerTable()->size()) {
     CmiGetHandlerTable()->resize(n + 1);
   }
   CmiGetHandlerTable()->at(n) = newEntry;
-#if CMK_SHRINK_EXPAND
-  CmiHandlerNumbered(n);
-#endif
 }
 
 void CmiNumberHandlerEx(int n, CmiHandlerEx h, void *userPtr) {
   CmiHandlerInfo newEntry;
   newEntry.exhdlr = h;
   newEntry.userPtr = userPtr;
+#if CMK_SHRINK_EXPAND
+  CmiCheckNumberedHandler(n);
+#endif
   if (n >= CmiGetHandlerTable()->size()) {
     CmiGetHandlerTable()->resize(n + 1);
   }
   CmiGetHandlerTable()->at(n) = newEntry;
-#if CMK_SHRINK_EXPAND
-  CmiHandlerNumbered(n);
-#endif
 }
 
 void CmiPushPEUrgent(int destRank, void *msg) {
@@ -1478,23 +1499,23 @@ int CmiRegisterHandlerEx(CmiHandlerEx h, void *userPtr) {
 }
 
 #if CMK_SHRINK_EXPAND
-// A slot made by CmiNumberHandler past the end of the table: it gets no
-// registered function, and a survivor pass that numbers the same slot moves
-// its next index past it, as the table grew in the first pass.
-static void CmiHandlerNumbered(int n) {
-  const int rank = CmiMyRank();
-  std::vector<void *> &registeredFn = *Cmi_handlerRegisteredFn[rank];
-  if (registeredFn.size() < CmiGetHandlerTable()->size())
-    registeredFn.resize(CmiGetHandlerTable()->size(), nullptr);
-  int &next = Cmi_handlerReplayNext[rank];
-  if (next >= 0 && n >= next)
-    next = n + 1;
+// In a rescalable run CmiNumberHandler may only repoint an index that
+// CmiRegisterHandler returned: a slot made past the end of the table has no
+// registration a survivor pass could replay.
+void CmiCheckNumberedHandler(int n) {
+  if (_Cmi_rescalable && n >= (int)CmiGetHandlerTable()->size())
+    CmiAbort("CmiNumberHandler(%d): in a rescalable run, CmiNumberHandler "
+             "may only repoint an index that CmiRegisterHandler returned "
+             "(this PE has %d)\n",
+             n, (int)CmiGetHandlerTable()->size());
 }
 
 // Called by converseRunPe when the start function returns, before the
-// scheduler starts. On the first pass it records how many handlers the PE
-// has; on a survivor pass, fewer means a layer skipped registrations, and a
-// process that joins later would number the rest differently.
+// scheduler starts, in a rescalable run. On the first pass it records how
+// many handlers the PE has; on a survivor pass, fewer means a layer skipped
+// registrations, and a process that joins later would number the rest
+// differently. Either way the replay ends here: a later registration is
+// appended, as in a run that never rescaled.
 void CmiHandlerCheckStartupReplay(void) {
   const int rank = CmiMyRank();
   const int now = (int)CmiGetHandlerTable()->size();
@@ -1503,6 +1524,7 @@ void CmiHandlerCheckStartupReplay(void) {
     return;
   }
   const int replayed = Cmi_handlerReplayNext[rank];
+  Cmi_handlerReplayNext[rank] = -1;
   if (replayed < Cmi_handlerStartupCount[rank])
     CmiAbort("CmiRegisterHandler: on survivor pass %d after a rescale, PE %d "
              "registered %d handlers by the end of its start function, and "
@@ -1621,6 +1643,14 @@ static void runAbortFlush();
 
 void CmiExitHandler(void *msg) {
   int status = static_cast<CmiExitMsg *>(msg)->status;
+#if CMK_SHRINK_EXPAND
+  if (status != 1 && CmiRescalePending())
+    CmiAbort("CmiExit: the exit message arrived while a rescale is pending on "
+             "this process. One PE must sequence exit and rescale: no exit "
+             "until the survivor pass has run, or withdraw the request "
+             "first.\n");
+  _Cmi_exitStarted = true;
+#endif
 
   // CmiExit(1): every PE aborts.
   if (status == 1) {

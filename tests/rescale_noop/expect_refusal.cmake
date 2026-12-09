@@ -1,9 +1,27 @@
-# Runs a rescalable program with several PEs per process and checks that it
-# is refused cleanly: the refusal message, exit status 1 (not a signal), and
-# no crash report from any process.
+# Runs a program that is expected to stop with a given message, and checks
+# how it stopped.
 #
-# cmake -DPROG=<program> "-DLAUNCHER=<launcher and its arguments>" \
-#       "-DARGS=<arguments>" -P expect_refusal.cmake
+# cmake -DPROG=<program> ["-DLAUNCHER=<launcher and its arguments>"]
+#       "-DARGS=<arguments>" ["-DEXPECT=<regex>"] ["-DSTATUS=1|nonzero"]
+#       ["-DFORBID=<regex>"] -P expect_refusal.cmake
+#
+# EXPECT: a regex the output must match (default: the one-PE-per-process
+# refusal). STATUS: "1" (default) for a clean refusal, "nonzero" for an
+# abort. FORBID: a regex the output must not match (default: any sign of a
+# crash; for an expected abort, only a segmentation fault).
+if(NOT DEFINED EXPECT)
+  set(EXPECT "needs one PE per process")
+endif()
+if(NOT DEFINED STATUS)
+  set(STATUS "1")
+endif()
+if(NOT DEFINED FORBID)
+  if(STATUS STREQUAL "1")
+    set(FORBID "Fatal signal|Segmentation fault|Stack trace")
+  else()
+    set(FORBID "Segmentation fault|SIGSEGV")
+  endif()
+endif()
 separate_arguments(launcher NATIVE_COMMAND "${LAUNCHER}")
 separate_arguments(args NATIVE_COMMAND "${ARGS}")
 execute_process(COMMAND ${launcher} "${PROG}" ${args}
@@ -12,12 +30,16 @@ execute_process(COMMAND ${launcher} "${PROG}" ${args}
                 RESULT_VARIABLE rc)
 message("${out}")
 message("exit status: ${rc}")
-if(NOT out MATCHES "needs one PE per process")
-  message(FATAL_ERROR "the refusal message is missing")
+if(NOT out MATCHES "${EXPECT}")
+  message(FATAL_ERROR "the expected message is missing: ${EXPECT}")
 endif()
-if(out MATCHES "Fatal signal|Segmentation fault|Stack trace")
-  message(FATAL_ERROR "a process crashed while refusing the run")
+if(out MATCHES "${FORBID}")
+  message(FATAL_ERROR "the output matches ${FORBID}")
 endif()
-if(NOT rc STREQUAL "1")
-  message(FATAL_ERROR "exit status ${rc}, expected 1")
+if(STATUS STREQUAL "1")
+  if(NOT rc STREQUAL "1")
+    message(FATAL_ERROR "exit status ${rc}, expected 1")
+  endif()
+elseif(rc STREQUAL "0")
+  message(FATAL_ERROR "exit status 0, expected a failure")
 endif()

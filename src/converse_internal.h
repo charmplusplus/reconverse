@@ -81,9 +81,17 @@ extern int backend_poll_thread; // every backend_poll_thread threads will call p
 extern bool _Cmi_rescalable;
 // Handler-table replay on a survivor pass (convcore.cpp).
 void CmiHandlerCheckStartupReplay(void);
-// The rescale cut's message counts (convcore.cpp).
+void CmiCheckNumberedHandler(int n);
+// Exit against the cut (convcore.cpp, rescale.cpp).
+extern bool _Cmi_exitStarted;
+void CmiRescaleExitVote(void);
+void CmiRescaleStartupCheck(void);
+// The rescale cut's message counts (convcore.cpp) and reduction state
+// (collectives.cpp).
 void CmiRescaleAmCounts(long *sent, long *arrived);
 void CmiRescaleResetAmCounts(void);
+void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
+                           long *nodeCounter);
 #endif
 
 // Priority of the message QueueTop would return (smaller runs first), or
