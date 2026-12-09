@@ -1,43 +1,37 @@
-// No-op rescales in the middle of a counted ring (shrink/expand step R2a).
+// No-op rescales during a counted ring.
 //
 //   reconverse_rescale_noop [tokens [hops [rescales]]] [mode] +pe <processes>
 //
-// One PE per process. `tokens` tokens circulate, token t starting on PE
-// t % P and making `hops` hops to the next PE each time. While they are in
-// flight PE 0 starts `rescales` no-op rescales, one after the other. For each,
-// it sends an arm message to the other PEs and runs the arm action itself, in
-// the same handler: request the no-op rescale, set it pending, send probes
-// (below), set a timer, and call ConverseCleanup. That leaves the scheduler,
-// waits until no message is in flight between processes, and lands in
-// ConverseInitRescalable, which runs ConverseInit and this start function
-// again. Messages queued at the cut stay queued and are delivered afterwards.
+// One PE per process. `tokens` tokens circulate. Token t starts on PE t % P
+// and makes `hops` hops, each to the next PE. While they circulate, PE 0
+// starts `rescales` no-op rescales, one after another. For each, PE 0 sends an
+// arm message to the other PEs and runs the arm action itself. The arm action
+// requests the rescale, sets it pending, sends probes, sets a timer and calls
+// ConverseCleanup.
 //
-// Checks, on every PE, sent to PE 0 at the end:
-// - each token arrives at each of its hops exactly once and in order, and
-//   every hop this PE should see arrives;
-// - CmiWallTimer never goes backwards (across the cut included), and
-//   CmiInitTime, the PE count, the handler indices of the first pass and the
+// Every PE checks the following and reports to PE 0 at the end:
+// - each token reaches each of its hops once and in order, and the PE sees
+//   every hop it should;
+// - CmiWallTimer never goes backwards;
+// - CmiInitTime, the PE count, the first pass's handler indices and the
 //   topology answers (CmiNumPhysicalNodes, CmiPhysicalNodeID of every PE,
-//   CmiPhysicalRank) stay the same;
-// - a per-PE variable (Cpv) set on the first pass keeps its value;
+//   CmiPhysicalRank) do not change;
+// - a Cpv variable set on the first pass keeps its value;
 // - the resume hook ran once per rescale, with the pass about to start;
-// - probes: each message carries the pass it was sent in. Before each cut a
-//   PE sends one probe into each local queue (to itself: the PE's priority
-//   queue, the urgent queue, the Converse node queue, the node priority queue)
-//   and one to each neighbour, plus one that is forwarded 2P times after the
-//   cut. Every local probe must run once per rescale, after the cut, and the
-//   neighbour and forwarded probes once per PE and rescale; with P > 1 at
-//   least one neighbour probe per rescale must cross the cut (the PE that
-//   arms last sends to neighbours already in their cuts);
+// - probes. Each message carries the pass it was sent in. Before each cut a
+//   PE sends one probe into each local queue (its own queue, the urgent
+//   queue, the node queue, the node priority queue), one to each neighbour,
+//   and one that is forwarded 2P times. Each local probe runs once per
+//   rescale, after the cut. Neighbour and forwarded probes run once per PE and
+//   rescale. With P > 1, at least one neighbour probe per rescale runs after
+//   the cut;
 // - a timer set just before each cut fires once, after it.
 // PE 0 prints "rescale_noop: PASS".
 //
-// Modes (one at most):
+// Modes (at most one):
 //   -reduce            every PE contributes to a CmiReduce just before the
-//                      cut. With P > 1 the reduction is open at PE 0, so each
-//                      cut must be postponed once (ConverseCleanup returns
-//                      CMI_RESCALE_POSTPONED); PE 0 then retries when the
-//                      reduction's result arrives, and the cut must succeed.
+//                      cut. With P > 1 each cut is postponed once, and PE 0
+//                      retries it when the reduction's result arrives.
 // Expected to abort, each with its own message (see CMakeLists.txt):
 //   -wrongreg          the survivor pass registers a different first handler
 //   -skipreg           the survivor pass skips its last registration
@@ -109,8 +103,7 @@ enum { kHandlers = 8 };
 enum Mode { kPlain, kReduce, kWrongReg, kSkipReg, kExitWhilePending,
             kArmInThread, kExitRace };
 
-// The resume hook's record: process globals, set on the thread that called
-// ConverseInitRescalable.
+// The resume hook's calls and the last pass it was given.
 int g_hookCalls = 0;
 int g_hookPass = -1;
 void resumeHook(int pass) {
@@ -118,8 +111,7 @@ void resumeHook(int pass) {
   g_hookPass = pass;
 }
 
-// Per-PE state. A Cpv, so that the survivor pass's CpvInitialize must keep
-// the cell the first pass filled in.
+// Per-PE state, kept in a Cpv variable.
 struct PeState {
   int tokens = 0, hops = 0, rescales = 0;
   Mode mode = kPlain;
@@ -223,8 +215,7 @@ void probeHandler(void *vmsg) {
 
 void timerFn(void *arg, double) {
   PeState *s = CpvAccess(st);
-  // set on pass `arg` just before its cut: it fires after that cut (a later
-  // cut may come first, when the next arm follows within the delay)
+  // set on pass `arg` just before its cut; it must fire after that cut
   if ((int)(intptr_t)arg >= CmiRescalePass())
     fail(s, "timer fired before its cut", (int)(intptr_t)arg,
          CmiRescalePass());
@@ -241,7 +232,7 @@ void *mergeRed(int *size, void *local, void **remote, int n) {
   return l;
 }
 
-// Calls the cut; with -reduce, counts a postponement.
+// Calls the cut and counts a postponement. Any other return is an error.
 void cut(PeState *s) {
   if (ConverseCleanup() == CMI_RESCALE_POSTPONED) {
     s->postponed++;
@@ -260,8 +251,8 @@ void armAction(void *) {
     return;
   }
   if (s->mode == kReduce) {
-    // open at PE 0 (the root) until the others' contributions run there,
-    // which cannot happen before PE 0 has left the cut
+    // open at PE 0, the root, until PE 0 runs the other contributions after
+    // its ConverseCleanup returns
     RedMsg *r = (RedMsg *)CmiAlloc(sizeof(RedMsg));
     CmiSetHandler(r, redResultH);
     r->pass = CmiRescalePass();
@@ -298,11 +289,9 @@ void stopHandler(void *vmsg) {
   CsdExitScheduler(); // this process exits while the others cut
 }
 
-// PE 0: start rescale k (k = 0, 1, ...) once every PE is through pass k's
-// start function and PE 0 has seen its share of the traffic. Never while a
-// PE is still in its start function: the topology gather there is a
-// Converse collective. PE 0 runs its own arm action here, before any other
-// PE can contribute to a reduction it would then complete.
+// PE 0: starts rescale k (k = 0, 1, ...) once every PE has finished pass k's
+// start function and PE 0 has received its share of the hops. PE 0 runs its
+// own arm action in this handler, after sending the arm messages.
 void maybeArm(PeState *s) {
   const int pass = CmiRescalePass();
   if (CmiMyPe() != 0 || s->lastArmed >= s->rescales || s->lastArmed != pass)
@@ -339,8 +328,7 @@ void redResultHandler(void *vmsg) {
          m->count);
   s->redDone++;
   CmiFree(m);
-  // retry the postponed cut, from a fresh handler on every PE (not from
-  // inside the reduction code, which still holds its slot)
+  // retry the postponed cut on every PE, from a separate handler
   CmiMessageHeader *r = (CmiMessageHeader *)CmiAlloc(sizeof(CmiMessageHeader));
   CmiSetHandler(r, retryH);
   CmiSyncBroadcastAllAndFree(sizeof(CmiMessageHeader), r);
@@ -494,8 +482,8 @@ void noteHandler(void *vmsg) {
   CmiFree(m);
 }
 
-// The final numbers, once the timer set before the last cut has had its
-// chance to fire (it is due 1 ms after the arm).
+// Sends this PE's final numbers once the timer of the last cut has fired, or
+// 10 s after the last arm.
 void sendStats(void *, double) {
   PeState *s = CpvAccess(st);
   if (s->mode != kReduce && s->timerRuns < CmiRescalePass() &&
@@ -618,7 +606,6 @@ void startFn(int argc, char **argv) {
 } // namespace
 
 int main(int argc, char **argv) {
-  // line-buffered, so that a hang or an abort keeps what was printed
   setvbuf(stdout, NULL, _IOLBF, 0);
   CmiSetRescaleResumeHook(resumeHook);
   ConverseInitRescalable(argc, argv, startFn);

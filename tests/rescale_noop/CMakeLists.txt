@@ -1,5 +1,5 @@
-# No-op rescales in the middle of a counted ring (shrink/expand, step R2a).
-# One PE per process. See rescale_noop.cpp for the checks and the modes.
+# No-op rescales during a counted ring, one PE per process. rescale_noop.cpp
+# lists the checks and the modes.
 add_reconverse_executable(rescale_noop rescale_noop.cpp)
 if(RECONVERSE_SHRINK_EXPAND)
   set(_expect ${CMAKE_CURRENT_SOURCE_DIR}/expect_refusal.cmake)
@@ -10,8 +10,8 @@ if(RECONVERSE_SHRINK_EXPAND)
   set_tests_properties(rescale_noop rescale_noop-reduce PROPERTIES TIMEOUT 120
                        PASS_REGULAR_EXPRESSION "rescale_noop: PASS")
 
-  # Refusals and contract violations, each with its message: a clean exit
-  # with status 1, or an abort (status nonzero, no segmentation fault).
+  # Runs that must stop with a given message: exit status 1, or an abort
+  # without a segmentation fault.
   add_test(NAME rescale_noop-refuse-multipe
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=+pe 2" -P ${_expect})
   add_test(NAME rescale_noop-refuse-randomized
@@ -66,7 +66,7 @@ if(RECONVERSE_SHRINK_EXPAND)
                      "-DARGS=0 1 1 -exitrace +pe 3"
                      "-DEXPECT=took the rescale cut while the others exited"
                      -DSTATUS=nonzero -P ${_expect})
-    # +ipc is ignored in a one-process run, so it is refused only here
+    # +ipc has no effect in one process, so this test uses two
     add_test(NAME rescale_noop-refuse-ipc-multinode
              COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 2"
                      "-DARGS=0 1 1 +pe 2 +ipc"

@@ -239,9 +239,8 @@ using namespace CpuTopoDetails;
 
 static std::atomic<bool> cpuTopoSyncHandlerDone{};
 
-// The gather keeps its results in file-scope state. A survivor pass after a
-// rescale runs it again, for the job as it now is, so the previous pass's
-// answers go first. Rank 0 of each process, between node barriers.
+// Clears the results of the last gather. Run by rank 0 of each process,
+// between node barriers.
 static void cpuTopoReset()
 {
   topomsg = NULL;
@@ -454,8 +453,7 @@ int LrtsNodeFirst(int node)
   return cpuTopo.bynodes[node][0];
 }
 
-// The gather's handlers; registered wherever the gather would run, also on a
-// survivor pass that keeps the last gather's answers (CmiInitCPUTopology).
+// Registers the gather's handlers.
 static void LrtsCpuTopoRegister()
 {
   CmiAssignOnce(&cpuTopoHandlerIdx, CmiRegisterHandler((CmiHandler)cpuTopoHandler));
@@ -464,9 +462,8 @@ static void LrtsCpuTopoRegister()
 }
 
 #if CMK_SHRINK_EXPAND
-// A survivor pass of a rescale that kept the membership: the answers of the
-// last gather still hold. Consume the gather's flags and register its
-// handlers, as the gather would, and run nothing.
+// A survivor pass after a no-op rescale: consumes the gather's flags and
+// registers its handlers, and keeps the last gather's answers.
 static void LrtsKeepCpuTopo(char** argv)
 {
   CmiGetArgFlagDesc(argv, "+obtain_cpu_topology", "obtain cpu topology info");
@@ -642,13 +639,10 @@ extern "C" void LrtsInitCpuTopo(char** argv)
  * Every PE sets the flag at the end of its own first call, and reads it at
  * the start of its next one, so no PE can skip a gather its peers are still
  * running: LrtsInitCpuTopo has a node barrier every PE must reach. */
-/* On a survivor pass after a rescale (CmiRescalePass() > 0) the first call
- * runs again: the flag holds the pass the last call ran in, plus one. If the
- * rescale changed the membership it gathers again, for the job as it now
- * is; if not (a no-op rescale), the last answers stand and only the gather's
- * flags and handler registrations are repeated. Either way the handlers are
- * registered where the first pass registered them, so the survivor's handler
- * indices match (see CmiRegisterHandler). */
+/* The flag holds the pass of the last first call, plus one. On a survivor
+ * pass the first call runs again: after a no-op rescale it keeps the last
+ * answers, and after a membership change it gathers again. See
+ * doc/internals/rescale.md, "Topology on a no-op rescale". */
 static std::atomic<int> cpuTopoInitDone{0};
 
 void CmiInitCPUTopology(char** argv)

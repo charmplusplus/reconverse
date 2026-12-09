@@ -761,11 +761,9 @@ void CmiInitCPUAffinity(char **argv) {
     if (pemap != NULL) pemap_logical_flag = check_logical_indices(&pemap);
     show_affinity_flag = CmiGetArgFlagDesc(argv,"+showcpuaffinity", "print cpu affinity");
     CmiAssignOnce(&cpuPhyNodeAffinityRecvHandlerIdx, CmiRegisterHandler((CmiHandler)cpuPhyNodeAffinityRecvHandler));
-    // A survivor pass after a rescale runs on the threads the first pass
-    // bound, so the binding stays as it is (since #360 it is chosen within the
-    // CPUs the process started on, which binding has since narrowed). Only
-    // the topology gather is repeated, where the first pass ran it: it
-    // registers handlers, and their indices depend on the order.
+    // A survivor pass keeps the first pass's binding. It calls
+    // CmiInitCPUTopology only if the first pass called it here. See
+    // doc/internals/rescale.md, "Topology on a no-op rescale".
     static bool gatheredTopology = false;
     if (_Cmi_rescalePass > 0) {
       if (gatheredTopology) CmiInitCPUTopology(argv);

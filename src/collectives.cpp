@@ -52,12 +52,8 @@ void collectiveInit(void) {
 }
 
 #if CMK_SHRINK_EXPAND
-// For the rescale cut (rescale.cpp): the PE and node reduction slots that
-// are open on this process, and its two reduction counters. A reduction may
-// not cross a cut, and a slot is open from the first contribution or child
-// message until the result is sent on. A contribution that arrived but has
-// not run leaves every slot empty; the counters show it, since the process
-// that sent it has moved its counter past the receiver's.
+// For the rescale cut: the number of open PE and node reduction slots on this
+// process, and its two reduction counters.
 void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
                            long *nodeCounter) {
   long pe = 0, node = 0;

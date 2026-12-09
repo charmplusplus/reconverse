@@ -161,15 +161,14 @@ void flushSends(bool mayGiveUp);
  */
 void barrier(void);
 /**
- * @brief Whether allreduceSumLong is available, which the rescale cut needs
- * in a job of more than one process (true with no backend: one process).
+ * @brief Whether allreduceSumLong is available. True with no backend (one
+ * process).
  */
 bool canAllreduce(void);
 /**
- * @brief Sum n longs over all nodes, in place; every node gets the sums. A
- * collective, called once by one thread of every node; the caller polls the
- * network meanwhile, as barrier() does. With no backend (one process) the
- * values are left as they are. Used by the rescale cut.
+ * @brief Sum n longs over all nodes, in place; every node gets the sums. One
+ * thread of every node calls it once. It polls the network while it waits,
+ * as barrier() does. With no backend it leaves the values as they are.
  */
 void allreduceSumLong(long *inout, int n);
 /**

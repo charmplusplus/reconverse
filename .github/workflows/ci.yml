@@ -92,11 +92,8 @@ jobs:
             cmake --build build-shmem --target all
             ctest --test-dir build-shmem --extra-verbose --timeout 120 -R 'runtime_modes|ipc'
 
-      # No-restart shrink/expand: the rescale_noop entries (no-op rescales
-      # in one, two and three processes, a reduction open at the cut, exit
-      # racing the cut, and the refusals), and the whole suite with the
-      # option on, since the option adds handler-table bookkeeping and other
-      # checks to every program's first pass.
+      # The whole test suite with RECONVERSE_SHRINK_EXPAND=ON, including the
+      # rescale_noop entries.
       - name: With the LCI communication backend and RECONVERSE_SHRINK_EXPAND=ON
         shell: bash
         run: |

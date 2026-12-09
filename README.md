@@ -55,11 +55,11 @@ Some general options include:
   `Reconverse> allocator: jemalloc` when this is on.
 
 * **`RECONVERSE_SHRINK_EXPAND`** (`OFF` by default; Charm++ passes it as `CMK_SHRINK_EXPAND`)
-  No-restart shrink/expand: defines `CMK_SHRINK_EXPAND` in `converse_config.h`
-  and makes `ConverseInitRescalable` a real entry point (see
-  [No-restart rescale](#no-restart-rescale-reconverse_shrink_expand)). A run
-  started through it has one PE per process; `ConverseInit` refuses more at
-  startup. Runs started through plain `ConverseInit` are unaffected.
+  Lets a program rescale its job without a restart (see
+  [No-restart rescale](#no-restart-rescale-reconverse_shrink_expand)). Defines
+  `CMK_SHRINK_EXPAND` in `converse_config.h`. A program started through
+  `ConverseInitRescalable` must run one PE per process. Programs started
+  through `ConverseInit` behave as before.
 
 * **`CMAKE_BUILD_TYPE`** (not set by default)
   Selects the build type and corresponding compiler flags. For example:
@@ -752,86 +752,105 @@ socket as before.
 ## No-restart rescale (`RECONVERSE_SHRINK_EXPAND`)
 
 Built with `-DRECONVERSE_SHRINK_EXPAND=ON`, a program can rescale its job
-while it runs: leave the scheduler on every PE at a cut, and run
-initialization again (the survivor pass) without restarting the process.
-This is the Converse half of Charm++'s no-restart shrink/expand. This
-version carries out the no-op rescale only: the membership stays as it is.
-Changing it (processes leaving, processes joining through the
-`charm_coordinator`) comes next and uses the same cut.
+while it runs, without restarting its processes. Every PE leaves the
+scheduler at a point called the cut, and every process then runs
+initialization a second time (the survivor pass). This is the Converse part
+of Charm++'s no-restart shrink/expand. This version carries out only the
+no-op rescale, in which every process stays. Rescales that remove or add
+processes (through `charm_coordinator`) will use the same cut. How the cut
+works inside is described in
+[doc/internals/rescale.md](doc/internals/rescale.md).
 
-The program starts through `ConverseInitRescalable(argc, argv, fn)` instead
-of `ConverseInit`, with one PE per process (more is refused at startup;
-several PEs per process is a later phase). To rescale, every process calls
-`CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes())` and
-`CmiSetRescalePending(1)`, and then every PE calls `ConverseCleanup()` from
-a handler on its main thread (not from a user-level thread): a rescale
-point. The cut:
+### Starting and rescaling
 
-1. waits until every Converse message sent from one process to another has
-   arrived: it sums the job's sent and arrived counts (`allreduce`, LCI
-   backend) until they agree twice in a row. Arrived messages are queued,
-   not run. More arrivals than sends, twice the same, abort with the counts
-   (a message crossed an earlier cut, or was sent on a path the counts miss:
-   only PE threads may send in a rescalable run). If the job is not quiet
-   120 s after every process entered the cut, the cut aborts with the counts;
-2. checks that no Converse reduction (`CmiReduce`, `CmiNodeReduce`) is in
-   progress: no open reduction slot on any process, and the same reduction
-   counters on every process (a contribution that arrived but has not run
-   shows as a difference). Otherwise the rescale is **postponed**:
-   `ConverseCleanup` returns `CMI_RESCALE_POSTPONED` on every PE, the request
-   stays pending, and PE 0 prints once per request
+Start the program with `ConverseInitRescalable(argc, argv, fn)` instead of
+`ConverseInit`, with one PE per process. A run with more PEs per process is
+refused at startup with exit status 1.
+
+To rescale:
+
+1. Every process calls `CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes())`
+   and then `CmiSetRescalePending(1)`.
+2. Every PE calls `ConverseCleanup()` from a handler on its main thread, not
+   from a user-level thread. This call is a rescale point.
+
+`ConverseCleanup` then does three things:
+
+1. It waits until every Converse message sent from one process to another
+   has arrived. Messages that arrive now are queued, not run. If the job is
+   not quiet 120 s after every process has entered the cut, the run aborts
+   and prints the message counts. Only PE threads may send messages in a
+   rescalable run.
+2. It checks that no Converse reduction (`CmiReduce`, `CmiNodeReduce`) is in
+   progress on any process. If one is, the rescale is **postponed**:
+   `ConverseCleanup` returns `CMI_RESCALE_POSTPONED` on every PE, and the
+   request stays pending. PE 0 prints, once per request,
    `Reconverse> Warning: rescale N postponed: a reduction is in progress
-   (...); it will be retried at the next rescale point`. A reduction never
-   crosses a cut: the program lets its reductions complete (waits for their
-   results) before its rescale point, or calls `ConverseCleanup` again at a
-   later one;
-3. meets the other processes at a barrier and jumps (`longjmp`) back into
+   (...); it will be retried at the next rescale point`. A program lets its
+   reductions complete (waits for their results) before its rescale point,
+   or calls `ConverseCleanup` again at a later point.
+3. It does not return. Every process jumps back into
    `ConverseInitRescalable`, which calls the hook set with
-   `CmiSetRescaleResumeHook` and then `ConverseInit` again.
+   `CmiSetRescaleResumeHook` and then `ConverseInit` again. PE 0 prints
+   `Reconverse> Rescale N: the job was quiet after ...` and
+   `Reconverse> Rescale N: continuing with ...`.
 
-Exit and rescale are sequenced by one PE: it never arms a rescale after it
-has started the exit, and holds an exit request that reaches it after the
-arm until the survivor pass has run the start function (or withdraws the
-request with `CmiSetRescalePending(0)`). An exit message (`CmiExit`) or
-`ConverseExit` that meets a pending rescale on a process aborts, so does a
-rescale armed or cut after the exit started there, and a job in which some
-processes take the cut while others exit aborts with `k of N processes took
-the rescale cut while the others exited` (`ConverseExit` casts a vote in the
-cut's first collective).
+### Exit and rescale
 
-The survivor pass keeps the process's state and does not run Converse's
-initialization again: the backend, the runtime options, the queues and the
+One PE orders exit and rescale for the whole job. It does not arm a rescale
+after it has started the exit. When an exit request reaches it after it has
+armed a rescale, it holds the exit until the survivor pass has run the start
+function, or first withdraws the rescale with `CmiSetRescalePending(0)`.
+
+The run aborts when:
+
+- an exit message (`CmiExit`) or `ConverseExit` reaches a process on which a
+  rescale is pending;
+- a rescale is armed or cut on a process on which the exit has started;
+- some processes take the cut while others exit. The message is `k of N
+  processes took the rescale cut while the others exited`.
+
+### The survivor pass
+
+The survivor pass does not repeat Converse's initialization. The process
+keeps the communication backend, the runtime options, the queues and the
 messages in them, the handler table, the reduction tables and counters,
 `Cpv` variables (`CpvInitialize` keeps a cell the thread already has), Ccd
-callbacks, the CCS table and server, the message pool, the user-level
-thread state, and the timer epoch (`CmiWallTimer` does not go backwards).
-The hooks the layer above set for initialization (isomalloc, tracing) are not
-called again. A no-op rescale keeps the topology too: `CmiInitCPUTopology`
-then only repeats its handler registrations, and `CmiInitCPUAffinity`
-keeps the binding. The survivor pass calls the start function again, with
-the arguments it had on the first pass; `CmiRescalePass()` returns 1 after
-the first rescale, 2 after the second, and so on. Messages queued at the cut,
-and Ccd callbacks that are due, can run inside the start function wherever
-it polls the scheduler (`CsdSchedulePoll`, the topology gather of a
-membership-changing rescale), before it returns: a layer that cannot take
-them yet points its handlers at a buffer in the resume hook. Code above
-Converse must:
+callbacks, the CCS table and server, the message pool, the user-level thread
+state and the timer epoch (`CmiWallTimer` does not go backwards). After a
+no-op rescale it also keeps the CPU topology and the CPU binding. The
+initialization hooks of the layer above (isomalloc, tracing) are not called
+again.
 
-- repeat its handler registrations on the survivor pass, in the first
-  pass's order, up to the end of the start function: registration k of the
-  pass gets index k, which a process starting now would also get, and a
-  different function at k, or fewer registrations by the end of the start
-  function, aborts. Later registrations are appended as usual.
-  `CmiNumberHandler` may only repoint an index `CmiRegisterHandler` returned;
+The survivor pass calls the start function again, with the arguments of the
+first pass. `CmiRescalePass()` returns 0 on the first pass, 1 after the first
+rescale, 2 after the second, and so on. Messages queued at the cut, and Ccd
+callbacks that are due, can run inside the start function wherever it polls
+the scheduler (for example `CsdSchedulePoll`), before it returns. A layer
+that cannot take them yet points its handlers at a buffer in the resume hook.
+
+Code above Converse must:
+
+- repeat its handler registrations on the survivor pass, in the order of the
+  first pass, up to the end of the start function. Each registration gets
+  the index it got on the first pass. A different function at an index, or
+  fewer registrations by the end of the start function, aborts the run.
+  Later registrations are appended as usual;
+- call `CmiNumberHandler` only on an index that `CmiRegisterHandler`
+  returned;
 - not register Ccd callbacks again (they are kept);
 - not take the cut while the topology gather of `CmiInitCPUTopology` or a
   one-sided transfer is in progress.
 
+### Runs that cannot rescale
+
 `+ipc` (or a shared-memory pool built by Charm++'s `--enable-shmem`),
-`+randomized_msgq`, `+partitions` and the LCW backend cannot rescale:
-PE 0 says so at startup, and `CmiSetRescalePending(1)` aborts.
+`+randomized_msgq`, `+partitions` and the LCW backend cannot rescale. In
+such a run PE 0 prints a warning at startup, and `CmiSetRescalePending(1)`
+aborts.
+
 `tests/rescale_noop` runs a counted ring through several no-op rescales,
-with and without a reduction open at the cut, and the refusals.
+with and without a reduction open at the cut, and checks the refusals.
 
 ## Example Steps to Build and Run Reconverse
 

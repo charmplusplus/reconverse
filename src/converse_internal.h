@@ -77,14 +77,13 @@ extern bool thread_queue_per_producer;
 extern int node_queue_max; // node messages in a row before local work gets a turn (both schedulers)
 extern int backend_poll_thread; // every backend_poll_thread threads will call progress
 #if CMK_SHRINK_EXPAND
-// Set by ConverseInitRescalable: this run may rescale (rescale/rescale.cpp).
+// This run may rescale. Set by ConverseInitRescalable.
 extern bool _Cmi_rescalable;
 // Handler-table replay on a survivor pass (convcore.cpp).
 void CmiHandlerCheckStartupReplay(void);
 void CmiCheckNumberedHandler(int n);
 void CmiRescaleSaveStart(char **argv);
-// The last rescale changed the membership (never yet: R2a carries out the
-// no-op only); a survivor pass then gathers the topology again.
+// The last rescale changed the membership. Always false in this version.
 extern bool _Cmi_rescaleMembershipChanged;
 // Exit against the cut (convcore.cpp, rescale.cpp).
 extern bool _Cmi_exitStarted;

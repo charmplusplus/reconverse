@@ -71,11 +71,9 @@ if(CMK_HAS_XPMEM)
 endif()
 option(CMK_TASKQUEUE "use the task queue for work stealing" OFF)
 
-# No-restart shrink/expand (Charm++'s rescale without a restart). Adds the
-# entry point ConverseInitRescalable, under which a running process can leave
-# its scheduler at a cut and run initialization a second time with its queues,
-# handler table and timer kept. Off by default; with it off the entry point is
-# plain ConverseInit and nothing else changes. Charm++ passes the CMK_ spelling.
+# No-restart shrink/expand: makes ConverseInitRescalable an entry point that
+# can rescale (see README.md). With it off, ConverseInitRescalable is
+# ConverseInit. Charm++ passes it as CMK_SHRINK_EXPAND.
 option(RECONVERSE_SHRINK_EXPAND "no-restart shrink/expand support (CMK_SHRINK_EXPAND)" OFF)
 if(CMK_SHRINK_EXPAND)
   set(RECONVERSE_SHRINK_EXPAND ON)

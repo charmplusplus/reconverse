@@ -1,32 +1,6 @@
-// No-restart shrink/expand: the Converse half.
-//
-// A rescale changes the set of processes of a running job without restarting
-// the ones that stay. This file holds the part that does not depend on how
-// the membership changes:
-//
-//   - ConverseInitRescalable, the entry point, which owns the landing point
-//     (setjmp) the cut jumps back to, so that Converse can be rescaled and
-//     tested without Charm++;
-//   - ConverseCleanup, the cut: wait until nothing sent between processes is
-//     still in flight, check that no reduction is open (or postpone), meet at
-//     a barrier, and jump back. ConverseInitRescalable then calls the resume
-//     hook and ConverseInit again (the survivor pass, convcore.cpp).
-//
-// This version carries out the no-op rescale only: the membership stays as it
-// is and no coordinator is asked. The membership change (coordinator commit,
-// departing processes and their drain, backend reconfiguration, newcomers)
-// comes next and goes between the flush and the final barrier below.
-//
-// Exit and the cut. Both are job-wide sequences of the same backend
-// collectives (barrier, then an allreduce of kVoteLen longs; LCI matches
-// collectives by a per-process sequence number, not by kind). The rule for
-// the layer above is that one PE sequences both: it never arms a rescale
-// after it has started the exit, and holds an exit request that reaches it
-// after the arm until the survivor pass has run the start function. Each
-// side refuses locally when it finds the other started on its own process,
-// and the allreduce carries a "this process is cutting" vote that ConverseExit
-// also casts (as 0), so a job in which some processes cut while others exit
-// aborts with that message instead of pairing mismatched collectives.
+// No-restart shrink/expand: the entry point ConverseInitRescalable and the
+// rescale cut ConverseCleanup, which jumps back to it. This version carries
+// out the no-op rescale only. See doc/internals/rescale.md.
 
 #include "converse_internal.h"
 
@@ -41,7 +15,7 @@ int CthIsMainThread(CthThread t); // threads.cpp
 
 bool _Cmi_rescaleMembershipChanged = false;
 
-// The cut's allreduce, and ConverseExit's matching vote (CmiRescaleExitVote).
+// The entries of the cut's allreduce, and of ConverseExit's vote.
 enum {
   kSent,          // Converse messages sent to another process
   kArrived,       // ... and arrived from one
@@ -57,24 +31,20 @@ enum {
 
 namespace {
 
-// The landing point, in ConverseInitRescalable's frame, which stays on the
-// stack of the thread that runs rank 0 for as long as the job runs.
+// The point in ConverseInitRescalable that the cut jumps back to.
 jmp_buf g_landing;
 CmiRescaleResumeFn g_resumeHook = nullptr;
 
-// The pending rescale, set on every process before the cut. It stays set when
-// a cut is postponed.
+// A rescale is pending on this process. It stays set when the cut is postponed.
 bool g_pending = false;
 // PE 0 has printed the postponement warning for the current request.
 bool g_postponeWarned = false;
 
-// How long the flush may go on, once every process is in the cut, without
-// finding the job quiet.
+// How long the flush may run, counted from the end of its first round.
 const double kFlushLimitSeconds = 120.0;
 
-// Reduction counters enter the allreduce reduced to their low bits, so that
-// N times the sum of squares stays within a long. Counters that differ by a
-// multiple of 2^20 (a million reductions apart) would look equal.
+// The low 20 bits of a reduction counter enter the allreduce. See
+// doc/internals/rescale.md, "Reductions and postponement".
 const long kCounterMask = (1L << 20) - 1;
 
 // Why this run cannot rescale, or nullptr.
@@ -99,8 +69,7 @@ const char *refusal(void) {
 
 } // namespace
 
-// PE 0 of a rescalable run, at startup: say now, not at the first rescale,
-// that this run will be refused one.
+// PE 0, at startup: prints a warning if this run cannot rescale.
 void CmiRescaleStartupCheck(void) {
   if (!_Cmi_rescalable || CmiMyPe() != 0 || _Cmi_rescalePass != 0) return;
   const char *why = refusal();
@@ -115,8 +84,8 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn) {
     CmiAbort("ConverseInitRescalable: interoperation mode returns from "
              "ConverseInit, so it cannot rescale");
   _Cmi_rescalable = true;
-  // ConverseCleanup jumps back here after a rescale; argc, argv and fn are
-  // not changed between the setjmp and the jump.
+  // ConverseCleanup jumps back here after a rescale. argc, argv and fn must
+  // not change between the setjmp and the jump.
   if (setjmp(g_landing) != 0) {
     if (g_resumeHook != nullptr)
       g_resumeHook(_Cmi_rescalePass);
@@ -146,8 +115,8 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
   g_postponeWarned = false;
 }
 
-// The one place the run is checked: ConverseCleanup does nothing unless this
-// set the pending flag.
+// The only place the refusals are checked. ConverseCleanup does nothing
+// unless the pending flag is set.
 void CmiSetRescalePending(int pending) {
   if (pending) {
     const char *why = refusal();
@@ -163,8 +132,8 @@ void CmiSetRescalePending(int pending) {
 
 int CmiRescalePending(void) { return g_pending; }
 
-// ConverseExit's side of the vote (see the top of this file): the same
-// allreduce as a round of the cut, with 0 for "cutting".
+// ConverseExit's part of the cut's allreduce: votes 0 for "cutting". See
+// doc/internals/rescale.md, "Exit against the cut".
 void CmiRescaleExitVote(void) {
   long v[kVoteLen] = {0};
   comm_backend::allreduceSumLong(v, kVoteLen);
@@ -181,9 +150,6 @@ int ConverseCleanup(void) {
   if (_Cmi_exitStarted)
     CmiAbort("ConverseCleanup: exit has started on this process while a "
              "rescale is pending. One PE must sequence exit and rescale.\n");
-  // Everything after the jump runs on the thread record of the PE's main
-  // thread. A cut taken inside a user-level thread would abandon that
-  // thread's stack and leave its record current.
   if (!CthIsMainThread(CthSelf()))
     CmiAbort("ConverseCleanup: a rescale cut must be taken on the PE's main "
              "thread, from a handler the scheduler runs, not inside a "
@@ -192,14 +158,10 @@ int ConverseCleanup(void) {
   const int N = CmiNumNodes();
   const int myNode = CmiMyNode();
 
-  // Flush: wait until every Converse message one process sent another has
-  // arrived. Completion of a send means it was handed to the network, not
-  // that it arrived, so a barrier after flushSends is not enough; instead
-  // the job's sent and arrived counts are summed until they agree, the same
-  // in two rounds in a row (the second guards the window between a process
-  // reading its counts and the sum). No handler runs here. An arrived
-  // message is queued; a process that stays keeps it in its queues across
-  // the jump, and its scheduler runs it after the survivor pass.
+  // Flush rounds. Each round flushes sends, meets at a barrier and sums the
+  // job's sent and arrived counts. The flush ends when the two sums are equal
+  // and the same as in the previous round. See doc/internals/rescale.md,
+  // "The cut".
   long v[kVoteLen];
   long prev[2] = {-1, -1};
   double start = -1;
@@ -222,15 +184,9 @@ int ConverseCleanup(void) {
                "rescale: no arm after the exit started, and no exit until the "
                "survivor pass has run.\n",
                v[kCutting], N);
-    // The clock starts once every process is in the cut (the first
-    // collective has returned), so a peer still finishing a long handler
-    // does not count against the limit.
     if (start < 0) start = CmiWallTimer();
     const bool same = v[kSent] == prev[0] && v[kArrived] == prev[1];
     if (same && v[kSent] == v[kArrived]) break;
-    // A message is counted as sent before it can arrive, so more arrivals
-    // than sends that stay put mean a message from before an earlier cut, or
-    // one sent on a path the counts miss (a thread that is not a PE).
     if (same && v[kArrived] > v[kSent])
       CmiAbort("ConverseCleanup: %ld Converse messages arrived from other "
                "processes and only %ld were sent to them; a message crossed "
@@ -238,8 +194,6 @@ int ConverseCleanup(void) {
                v[kArrived], v[kSent]);
     prev[0] = v[kSent];
     prev[1] = v[kArrived];
-    // Each process tests its own clock; the first to give up ends the job.
-    // A wait inside barrier() or allreduceSumLong() is not covered.
     if (CmiWallTimer() - start > kFlushLimitSeconds)
       CmiAbort("ConverseCleanup: the job did not become quiet within %.0f s "
                "(round %d: %ld messages sent between processes, %ld "
@@ -247,9 +201,8 @@ int ConverseCleanup(void) {
                kFlushLimitSeconds, round, v[kSent], v[kArrived]);
   }
 
-  // A reduction may not cross a cut. Every process sees the same sums, so all
-  // take the same decision. Counters are equal everywhere exactly when N
-  // times the sum of their squares equals the square of their sum.
+  // Postpone if a reduction slot is open or the counters differ. The counters
+  // are all equal when N times the sum of squares equals the square of the sum.
   const bool countersDiffer =
       N * v[kPeCountSq] != v[kPeCount] * v[kPeCount] ||
       N * v[kNodeCountSq] != v[kNodeCount] * v[kNodeCount];
@@ -273,12 +226,9 @@ int ConverseCleanup(void) {
               (CmiWallTimer() - start) * 1e3);
   CmiRescaleResetAmCounts();
 
-  // The membership change goes here (R2b): the coordinator commit, the exit
-  // of departing processes, and the reconfiguration of the backend, which
-  // also sets the process's new place in the job for the survivor pass.
+  // A membership change, not implemented yet, goes here.
 
-  // Every process is through the cut before any starts its survivor pass,
-  // and none sends before every process has reset its counts.
+  // No process sends again until every process has reset its counts.
   comm_backend::barrier();
 
   g_pending = false;

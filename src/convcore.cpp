@@ -180,15 +180,13 @@ bool thread_queue_per_producer; // +thread_queue_per_producer: PE thread queues 
 int node_queue_max; // +node_queue_max: consecutive node-queue messages before the PE's own work gets a turn (both schedulers)
 int backend_poll_thread;
 
-// See converse.h. Written only by the rescale landing (rescale/rescale.cpp),
-// on the thread that called ConverseInitRescalable, while no other PE runs.
+// See converse.h. Written only by ConverseCleanup, just before its jump.
 extern "C" {
 int _Cmi_rescalePass = 0;
 }
 
 #if CMK_SHRINK_EXPAND
-// Set by ConverseInitRescalable before it calls ConverseInit: this run may
-// rescale (rescale.cpp).
+// This run may rescale. Set by ConverseInitRescalable.
 bool _Cmi_rescalable = false;
 #endif
 
@@ -202,35 +200,24 @@ static ConverseQueue<void *> **Cmi_queues; // array of queue pointers
 static ConverseQueue<void *> **Cmi_urgentQueues; // per-PE, polled before every other queue
 
 #if CMK_SHRINK_EXPAND
-// Handler indices across a rescale. A survivor keeps its handler table, since
-// queued messages and every index variable refer to it. Converse's own
-// handlers, registered before the start function, are not registered again;
-// the start function runs again and registers the program's. A process that
-// joins later registers all of them once, from an empty table. Both have to
-// arrive at the same index for every handler, so a survivor pass replays the
-// table from where the first pass's start function began: its k-th
-// registration gets that index plus k, provided the first pass registered
-// the same function there (CmiRegisterHandlerEntry).
-//
-// Per rank: the function each slot was registered with (null for a slot made
-// by CmiNumberHandler alone); CmiNumberHandler repoints a slot without
-// changing this. Then the index the next registration gets during a survivor
-// pass (-1 outside one), and the table size when the first pass's start
-// function returned.
+// Handler replay on a survivor pass, per rank. See doc/internals/rescale.md,
+// "Handler registration replay".
+// The function each slot was registered with; null for a slot made by
+// CmiNumberHandler alone.
 static std::vector<void *> **Cmi_handlerRegisteredFn;
+// The index the next registration gets on a survivor pass; -1 outside one.
 static int *Cmi_handlerReplayNext;
+// The table size when the first pass's start function returned.
 static int *Cmi_handlerStartupCount;
 
-// Per rank, in a rescalable run: the arguments as they were just before the
-// first pass's start function (which consumes them in place), the argv the
-// current pass handed it, and the handler table size at that point, where a
-// survivor pass's replay starts.
+// Per rank, in a rescalable run: a copy of the arguments made just before the
+// first pass's start function, the argv the current pass gave it, and the
+// handler table size at that point.
 static char ***Cmi_startArgv;
 static char ***Cmi_passArgv;
 static int *Cmi_handlerStartBase;
 
-// Exit has started on this process (CmiExitHandler or ConverseExit); a
-// rescale must not be armed or cut after it (rescale.cpp).
+// Exit has started on this process (CmiExitHandler or ConverseExit).
 bool _Cmi_exitStarted = false;
 #endif
 
@@ -270,10 +257,8 @@ void CommLocalHandler(comm_backend::Status status) {
 
 #if CMK_SHRINK_EXPAND
 // Converse messages this process handed to the backend for another process,
-// and Converse messages that arrived from one. The rescale cut waits until
-// the sums over the job agree twice in a row (rescale.cpp). A message counts
-// as arrived when it is queued, not when it runs: survivors keep their queues
-// across the cut. Counted only in a rescalable run.
+// and Converse messages from another process that were queued here. Counted
+// only in a rescalable run; the rescale cut reads them.
 static std::atomic<long> Cmi_amSent{0};
 static std::atomic<long> Cmi_amArrived{0};
 #define CMI_COUNT_AM_SENT()                                                    \
@@ -287,8 +272,7 @@ void CmiRescaleAmCounts(long *sent, long *arrived) {
   *arrived = Cmi_amArrived.load(std::memory_order_relaxed);
 }
 
-// Once the cut has found nothing in flight. A process that leaves takes its
-// share of both sums with it, so every epoch starts from zero.
+// Sets both counts to 0. The cut calls it once the job is quiet.
 void CmiRescaleResetAmCounts(void) {
   Cmi_amSent.store(0, std::memory_order_relaxed);
   Cmi_amArrived.store(0, std::memory_order_relaxed);
@@ -500,8 +484,7 @@ void CmiSetExitHook(CmiExitHookFn hook) { exitHook.store(hook); }
 void ConverseExit(int exitcode)
 {
 #if CMK_SHRINK_EXPAND
-  // A rescale armed on this process must be cut, or its request withdrawn
-  // (CmiSetRescalePending(0)), before the exit; see ConverseCleanup.
+  // See doc/internals/rescale.md, "Exit against the cut".
   if (CmiRescalePending())
     CmiAbort("ConverseExit: reached with a rescale pending. One PE must "
              "sequence exit and rescale: no exit until the survivor pass has "
@@ -532,8 +515,7 @@ void ConverseExit(int exitcode)
     // participate in the global barrier (blocks until other nodes arrive)
     comm_backend::barrier();
 #if CMK_SHRINK_EXPAND
-    // the other half of the rescale cut's first round: abort if some
-    // processes are cutting while this one exits (rescale.cpp)
+    // joins the cut's allreduce with a vote of 0; aborts if a process is cutting
     if (_Cmi_rescalable)
       CmiRescaleExitVote();
 #endif
@@ -874,11 +856,8 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   }
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
 #if CMK_SHRINK_EXPAND
-  // A rescale leaves the scheduler on every PE and lands on the thread that
-  // called ConverseInitRescalable, which runs rank 0. Ranks 1 and up run on
-  // threads of their own and have no way back to that point, so a rescalable
-  // run has one PE per process. Several PEs per process is a later phase of
-  // the shrink/expand work.
+  // A rescalable run has one PE per process. See doc/internals/rescale.md,
+  // "The resume path".
   if (_Cmi_rescalable && Cmi_mynodesize != 1) {
     if (Cmi_mynode == 0)
       fprintf(stderr,
@@ -1003,7 +982,8 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
 }
 
 #if CMK_SHRINK_EXPAND
-// converseRunPe, just before the first pass's start function.
+// Called by converseRunPe just before the first pass's start function: saves a
+// copy of the arguments and the handler table size.
 void CmiRescaleSaveStart(char **argv) {
   const int rank = CmiMyRank();
   if (_Cmi_rescalePass != 0) return;
@@ -1012,32 +992,24 @@ void CmiRescaleSaveStart(char **argv) {
   Cmi_handlerStartBase[rank] = (int)CmiGetHandlerTable()->size();
 }
 
-// A PE's survivor pass. Converse's own per-PE initialization (everything
-// converseRunPe does before the start function) is not run again: its
-// results are all kept (queues and the messages in them, the handler table,
-// Cpv state, Ccd callbacks, the CCS table and server, the message pool, the
-// Cth state of the thread, reduction tables and counters), and a process
-// that joins later runs the same prefix and registers the same handlers in
-// it. The hooks the layer above set (isomalloc, tracing) are not run again
-// either. What a pass changes is redone here; phase M will add the steps
-// that bind a new thread to its rank (initThread, Cpv pointers).
+// A PE's survivor pass: resets the PE's place in the job and its scheduler
+// state, then runs the start function and the scheduler. It does not repeat
+// the per-PE initialization of converseRunPe. See doc/internals/rescale.md,
+// "The resume path".
 static void converseResumePe(int rank) {
-  // the PE's place in the job (a membership change renumbers it)
+  // the PE's place in the job
   Cmi_state.pe = Cmi_nodestart + rank;
   Cmi_state.rank = rank;
   Cmi_state.node = Cmi_mynode;
   Cmi_myrank = rank;
   CmiSetIdle(false);
   CmiSetIdleTime(0.0);
-  // The cut left whatever scheduler loop was running; a stop requested of it
-  // does not carry over. (An exit that had started refuses the cut, so none
-  // is lost here.)
+  // clear a stop requested of the scheduler loop the cut left
   Cmi_state.stopFlag = 0;
   CpvAccess(interopExitFlag) = 0;
-  // the start function's handlers replay from where the first pass's began
+  // registrations replay from the first pass's start index
   Cmi_handlerReplayNext[rank] = Cmi_handlerStartBase[rank];
-  // the first pass's arguments, in a fresh copy (the previous pass's copy
-  // was left behind by the jump)
+  // free the previous pass's copy of the arguments and make a new one
   CmiFreeArgs(Cmi_passArgv[rank]);
   char **argv = CmiCopyArgs(Cmi_startArgv[rank]);
   Cmi_passArgv[rank] = argv;
@@ -1049,18 +1021,13 @@ static void converseResumePe(int rank) {
   ConverseExit();
 }
 
-// The survivor pass through ConverseInit, after a rescale (rescale.cpp).
-// Everything ConverseInit set up for the process stays as the first pass left
-// it: the communication backend, the runtime options it parsed, the queue
-// arrays, handler tables and locks, and the timer epoch, since CmiWallTimer
-// must not go backwards. What changes is the process's place in the job; a
-// rescale that changes membership sets it before the jump. No backend barrier
-// here: the cut ended with one, and a process that joins at a rescale has run
-// none the others could pair with.
+// ConverseInit on a survivor pass: sets the process's place in the job and
+// runs rank 0's survivor pass. Everything else ConverseInit set up is kept.
+// See doc/internals/rescale.md, "The resume path".
 static void ConverseInitSurvivor(CmiStartFn fn) {
   Cmi_npes = Cmi_mynodesize * Cmi_numnodes;
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
-  // One partition: the cut refuses a run with several.
+  // one partition: a run with several cannot rescale
   _Cmi_numnodes_global = Cmi_numnodes;
   _Cmi_mynode_global = Cmi_mynode;
   _Cmi_numpes_global = Cmi_npes;
@@ -1071,8 +1038,7 @@ static void ConverseInitSurvivor(CmiStartFn fn) {
               _Cmi_rescalePass, Cmi_numnodes,
               Cmi_numnodes == 1 ? "process" : "processes", Cmi_npes,
               Cmi_npes == 1 ? "PE" : "PEs");
-  // One PE per process (checked on the first pass), so there are no other
-  // threads to resume; rank 0 is this thread.
+  // one PE per process: rank 0 is this thread
   converseResumePe(0);
 }
 #endif
@@ -1482,8 +1448,8 @@ void CmiExit(int status) // note: status isn't being used meaningfully
 
 // HANDLER TOOLS
 
-// Adds a handler to this PE's table and returns its index; fn is the
-// function, for the survivor-pass check.
+// Adds entry to this PE's handler table and returns its index. fn is the
+// handler function.
 static int CmiRegisterHandlerEntry(const CmiHandlerInfo &entry, void *fn) {
   std::vector<CmiHandlerInfo> *handlerVector = CmiGetHandlerTable();
 #if CMK_SHRINK_EXPAND
@@ -1491,10 +1457,8 @@ static int CmiRegisterHandlerEntry(const CmiHandlerInfo &entry, void *fn) {
   std::vector<void *> &registeredFn = *Cmi_handlerRegisteredFn[rank];
   int &next = Cmi_handlerReplayNext[rank];
   if (next >= 0) {
-    // Survivor pass: the k-th registration gets index k, as it would in a
-    // process starting now. The slot keeps the index only if the first pass
-    // registered the same function there; otherwise the two processes would
-    // dispatch that index to different functions.
+    // Survivor pass: the registration takes the next index of the replay. It
+    // aborts if the first pass registered a different function there.
     const int idx = next++;
     if (idx < (int)handlerVector->size()) {
       void *was = idx < (int)registeredFn.size() ? registeredFn[idx] : nullptr;
@@ -1508,7 +1472,7 @@ static int CmiRegisterHandlerEntry(const CmiHandlerInfo &entry, void *fn) {
       (*handlerVector)[idx] = entry;
       return idx;
     }
-    // past the first pass's table: an ordinary registration, at index idx
+    // past the end of the first pass's table: appended
   }
   handlerVector->push_back(entry);
   registeredFn.resize(handlerVector->size(), nullptr);
@@ -1535,9 +1499,8 @@ int CmiRegisterHandlerEx(CmiHandlerEx h, void *userPtr) {
 }
 
 #if CMK_SHRINK_EXPAND
-// In a rescalable run CmiNumberHandler may only repoint an index that
-// CmiRegisterHandler returned: a slot made past the end of the table has no
-// registration a survivor pass could replay.
+// In a rescalable run, aborts unless n is an index that CmiRegisterHandler
+// returned.
 void CmiCheckNumberedHandler(int n) {
   if (_Cmi_rescalable && n >= (int)CmiGetHandlerTable()->size())
     CmiAbort("CmiNumberHandler(%d): in a rescalable run, CmiNumberHandler "
@@ -1546,12 +1509,9 @@ void CmiCheckNumberedHandler(int n) {
              n, (int)CmiGetHandlerTable()->size());
 }
 
-// Called by converseRunPe when the start function returns, before the
-// scheduler starts, in a rescalable run. On the first pass it records how
-// many handlers the PE has; on a survivor pass, fewer means a layer skipped
-// registrations, and a process that joins later would number the rest
-// differently. Either way the replay ends here: a later registration is
-// appended, as in a run that never rescaled.
+// Called when the start function returns, in a rescalable run. The first pass
+// records the handler count. A survivor pass ends the replay, and aborts if
+// it registered fewer handlers than the first pass.
 void CmiHandlerCheckStartupReplay(void) {
   const int rank = CmiMyRank();
   const int now = (int)CmiGetHandlerTable()->size();

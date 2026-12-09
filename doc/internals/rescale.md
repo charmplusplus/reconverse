@@ -1,0 +1,193 @@
+# Shrink/expand: the rescale cut and the second pass through ConverseInit
+
+This chapter describes the Converse part of no-restart shrink/expand, built with `RECONVERSE_SHRINK_EXPAND` (`CMK_SHRINK_EXPAND` in `converse_config.h`). It is partial: this version carries out only the no-op rescale, in which every process stays. How a program uses it (the calls, the messages it prints, the rules for exit and reductions) is in the top-level `README.md`, section "No-restart rescale".
+
+A rescale has two parts. The **cut** (`ConverseCleanup`, `src/rescale/rescale.cpp`) stops every PE at a point where no message is in flight between processes and no reduction is open. It then jumps back (`longjmp`) into `ConverseInitRescalable`, which calls `ConverseInit` a second time. That second call is the **survivor pass** (`ConverseInitSurvivor` and `converseResumePe`, `src/convcore.cpp`). It keeps the process's state and runs the program's start function again.
+
+The pieces are in these files:
+
+| File | What it holds for rescale |
+|---|---|
+| `src/rescale/rescale.cpp` | `ConverseInitRescalable`, the cut, the refusals, the exit vote |
+| `src/convcore.cpp` | the message counts, the survivor pass, the handler replay, the exit checks |
+| `src/collectives.cpp` | `CmiReductionsCutState`, the reduction state the cut reads |
+| `src/comm_backend/` | `canAllreduce` and `allreduceSumLong`; LCI implements them |
+| `src/conv-topology.cpp`, `src/cpuaffinity.cpp` | topology and binding on a survivor pass |
+| `include/converse.h` | the API, `_Cmi_rescalePass` and `CpvInitialize` |
+
+## The cut
+
+`ConverseCleanup` returns 0 at once unless `CmiSetRescalePending(1)` was called on this process. Otherwise it runs flush rounds, checks the reductions, and jumps.
+
+### Message counts
+
+Each process counts two numbers, in `src/convcore.cpp`:
+
+- `Cmi_amSent`: Converse messages it handed to the backend for another process. The count is taken at the four places that call `comm_backend::issueAm`: `CmiSyncSendAndFreeNoPersistent`, `CmiInterSyncSendAndFree`, `CmiSyncNodeSendAndFree` and `CmiInterSyncNodeSendAndFree`.
+- `Cmi_amArrived`: Converse messages from another process, counted in `CommRemoteHandler` when the message is queued.
+
+Both are counted only in a rescalable run (`_Cmi_rescalable`).
+
+A completed send means that the backend handed the message to the network, not that it arrived. A barrier after `flushSends` therefore does not show that nothing is in flight. The counts do: when the job's sums of sent and arrived messages are equal, every message sent between processes has arrived.
+
+A message counts as arrived when it is queued, not when it runs. The survivor pass keeps the queues, so a message queued during the cut runs after the cut.
+
+### Flush rounds
+
+Each round does the following:
+
+1. `comm_backend::flushSends(false)` posts what the backend still holds.
+2. `comm_backend::barrier()`.
+3. The process reads its two counts and its reduction state into a vector of `kVoteLen` longs, with `kCutting` set to 1.
+4. `comm_backend::allreduceSumLong` sums the vector over the job.
+
+The flush ends when the summed sent and arrived counts are equal and are the same as in the previous round. A single round is not enough: each process reads its counts at a different moment, and a message can arrive between one process's reading and another's. Two rounds with the same sums show that the counts did not change.
+
+No handler runs during the flush. LCI's `allreduceSumLong` waits by calling `progress()`, as its `barrier()` does, so messages keep arriving and are queued.
+
+A message is counted as sent before it can arrive. If more messages arrived than were sent, and the sums are the same in two rounds, the cut aborts with the counts. This means a message from before an earlier cut (the counts restart at zero after each cut), or a message sent on a path the counts miss, for example from a thread that is not a PE.
+
+### The time limit
+
+If the job is not quiet `kFlushLimitSeconds` (120 s) after the first round, the cut aborts with the round number and the counts. The clock starts when the first round's allreduce returns, that is, when every process is in the cut, so a process still finishing a long handler does not use up the limit. Each process checks its own clock, and the first one past the limit ends the job. A wait inside `barrier()` or `allreduceSumLong()` is not covered by the limit.
+
+### After the flush
+
+Once the job is quiet, `CmiRescaleResetAmCounts` sets both counts to zero. Each cut starts a new count from zero, because a process that leaves in a membership change takes its share of both sums with it.
+
+A final `comm_backend::barrier()` follows. No process starts its survivor pass, and so no process sends, until every process has reset its counts. The cut then clears the pending flag, increments `_Cmi_rescalePass` and jumps to the landing point (see "The resume path").
+
+A membership change, when it is added, goes between the reset and the final barrier: the coordinator's commit, the exit of the processes that leave, and the reconfiguration of the backend, which also sets each process's new place in the job.
+
+## Reductions and postponement
+
+A Converse reduction (`CmiReduce`, `CmiNodeReduce`) may not be open at the cut. The cut checks this in the same allreduce as the counts, using `CmiReductionsCutState` (`src/collectives.cpp`). Each process reports:
+
+- the number of open PE reduction slots and open node reduction slots. A slot is open from the first contribution or child message until the result is sent on;
+- its PE reduction counter and its node reduction counter.
+
+A contribution that has arrived but has not run is in a queue, and every slot is still empty. The counters show it: the process that sent it has moved its counter past the receiver's.
+
+The counters are compared without an extra round. Each process contributes the low 20 bits of each counter (`kCounterMask`) and its square. For N values, N times the sum of squares equals the square of the sum exactly when all the values are equal. The mask keeps N times the sum of squares within a long. Counters that differ by a multiple of 2^20 (a million reductions) look equal.
+
+If a slot is open or the counters differ, the cut is postponed. Every process sees the same sums and takes the same decision. `ConverseCleanup` returns `CMI_RESCALE_POSTPONED` on every PE, and the pending flag stays set. PE 0 prints the warning once per request; `g_postponeWarned` is cleared by `CmiRescaleRequest`.
+
+The program then lets its reductions complete and calls `ConverseCleanup` again. `tests/rescale_noop -reduce` does this from a separate handler that the reduction's result handler broadcasts, not from inside the result handler: while the result handler runs, the reduction code still holds its slot.
+
+## Exit against the cut
+
+`ConverseExit` and the cut both run the same backend collectives across the job. Rank 0 of an exiting process runs `flushSends`, `barrier()` and then, in a rescalable run, `CmiRescaleExitVote`: an allreduce of `kVoteLen` longs, all zero. A cut round runs `flushSends`, `barrier()` and an allreduce of `kVoteLen` longs with `kCutting` set to 1. LCI matches collectives by a per-process sequence number, not by kind. If some processes exit while others cut, their barriers and allreduces pair with each other.
+
+The `kCutting` entry detects this. In the cut, its sum must be N; in `CmiRescaleExitVote`, it must be 0. Otherwise both sides abort with `k of N processes took the rescale cut while the others exited`.
+
+Each process also checks locally. `_Cmi_exitStarted` is set when `CmiExitHandler` or `ConverseExit` runs. Then:
+
+- `CmiSetRescalePending(1)` aborts if the exit has started;
+- `ConverseCleanup` aborts if the exit has started while a rescale is pending;
+- `ConverseExit` aborts if a rescale is pending;
+- `CmiExitHandler` aborts if a rescale is pending, except for `CmiExit(1)`, which aborts every PE anyway.
+
+The rule for the layer above follows from this: one PE orders exit and rescale. It does not arm a rescale after it has started the exit, and it holds an exit request that reaches it after the arm until the survivor pass has run the start function, or it withdraws the request first with `CmiSetRescalePending(0)`.
+
+`converseResumePe` clears `Cmi_state.stopFlag` and the interop exit flag. A stop requested of the scheduler loop that the cut left does not carry over to the survivor pass. No exit is lost by this, because an exit that has started makes the cut abort.
+
+## Handler registration replay
+
+A survivor keeps its handler table, because queued messages and every variable that holds a handler index refer to it. Converse's own handlers, registered before the start function, are not registered again. The start function runs again and registers the program's handlers.
+
+A process that joins in a later membership change will register all of its handlers once, starting from an empty table. Survivors and newcomers must give every handler the same index. A survivor pass therefore replays the registrations of its start function:
+
+- `CmiRescaleSaveStart` records `Cmi_handlerStartBase`, the table size just before the first pass's start function.
+- On a survivor pass, `converseResumePe` sets `Cmi_handlerReplayNext` to that base. Registration k of the start function gets index base + k. `CmiRegisterHandlerEntry` checks that the first pass registered the same function at that index (`Cmi_handlerRegisteredFn`), and aborts otherwise: two processes would dispatch that index to different functions.
+- A registration past the end of the first pass's table is appended as usual.
+- When the start function returns, `CmiHandlerCheckStartupReplay` ends the replay (`Cmi_handlerReplayNext` becomes -1). On the first pass it records the table size in `Cmi_handlerStartupCount`. On a survivor pass it aborts if fewer handlers were registered than on the first pass: a layer skipped registrations, and a newcomer would number the later ones differently.
+
+Registrations after the start function returns are appended, as in a run that never rescaled.
+
+`Cmi_handlerRegisteredFn` holds, per slot, the function it was registered with. `CmiNumberHandler` repoints a slot without changing this entry. In a rescalable run `CmiNumberHandler` may only repoint an index that `CmiRegisterHandler` returned (`CmiCheckNumberedHandler`). A slot it created past the end of the table would have no registration a survivor pass could replay.
+
+Handlers registered inside `CmiInitCPUTopology` and `CmiInitCPUAffinity` follow the same rule; see "Topology on a no-op rescale".
+
+## The resume path
+
+### The landing point
+
+`ConverseInitRescalable` (`src/rescale/rescale.cpp`) sets `_Cmi_rescalable`, calls `setjmp(g_landing)` and then calls `ConverseInit(argc, argv, fn, 0, 0)`. Reconverse owns the landing point, not Charm++, so a Converse program can rescale and be tested without Charm++.
+
+The landing point is in `ConverseInitRescalable`'s stack frame, on the thread that runs rank 0. This frame stays on that thread's stack for as long as the job runs, because `ConverseInit` with `initret` 0 does not return. Interoperation mode (`CharmLibInterOperate`) returns from `ConverseInit`, so `ConverseInitRescalable` refuses it. `argc`, `argv` and `fn` are not changed between the `setjmp` and the `longjmp`, so their values are defined after the jump.
+
+After the jump, `ConverseInitRescalable` calls the resume hook (`CmiSetRescaleResumeHook`) with the pass about to start, and calls `ConverseInit` again. The resume hook is where a layer above resets the flags its initialization must find as on the first pass.
+
+### One PE per process
+
+The cut leaves the scheduler on every PE and lands on the thread that called `ConverseInitRescalable`, which runs rank 0. Ranks 1 and up run on threads of their own, and those threads have no way back to the landing point. A rescalable run therefore has one PE per process. `ConverseInit` checks this after it has the node size. If a node has more than one PE, process 0 prints the error, every process calls `comm_backend::exit()` and the exit hook, and exits with status 1. Several PEs per process is a later phase.
+
+This refusal calls `comm_backend::exit()` before any PE has run `init_mempool`. `CommBackendLCI::exit` therefore returns early when the per-rank table of pools (`Cpv_addr_mempool`) does not exist yet. The same path serves the other startup refusals, such as a `+pe` that is not a multiple of the number of processes (`tests/args`, `args-refuse-pe-multinode`).
+
+### The survivor pass through ConverseInit
+
+`ConverseInit` calls `ConverseInitSurvivor` when `_Cmi_rescalePass` is greater than 0. `_Cmi_rescalePass` is written only by the cut, just before its jump, while no other PE of the process runs.
+
+`ConverseInitSurvivor` keeps everything `ConverseInit` set up on the first pass: the communication backend, the runtime options it parsed, the queue arrays, the handler tables and locks, and the timer epoch, so `CmiWallTimer` does not go backwards. It sets the process's place in the job (`Cmi_npes`, `Cmi_nodestart` and the global numbers, for one partition) and the start function, prints `Reconverse> Rescale N: continuing with ...` on process 0, and calls `converseResumePe(0)`. A membership change will set the process's new place in the job before the jump.
+
+`ConverseInitSurvivor` runs no backend barrier. The cut ended with one, and a process that joins at a rescale has run no barrier the others could pair with.
+
+### The survivor pass of a PE
+
+`converseResumePe` does not repeat what `converseRunPe` does before the start function. Its results are kept: the queues and the messages in them, the handler table, `Cpv` state, Ccd callbacks, the CCS table and server, the message pool, the Cth state of the thread, and the reduction tables and counters. A process that joins later runs the same steps and registers the same handlers in them. The hooks the layer above set for initialization (`CmiIsomallocInitFn`, `CmiTraceFn`) are not called again.
+
+What `converseResumePe` does:
+
+1. It sets the PE's place in the job (`Cmi_state.pe`, `rank`, `node`, `Cmi_myrank`). A membership change renumbers it.
+2. It clears the idle state, `Cmi_state.stopFlag` and the interop exit flag.
+3. It starts the handler replay at `Cmi_handlerStartBase`.
+4. It frees the previous pass's copy of the arguments and makes a new copy of the first pass's arguments. The start function consumes its arguments in place, so `CmiRescaleSaveStart` copied them just before the first pass's start function. The previous pass's copy would otherwise be lost at the jump.
+5. It meets the other ranks at a node barrier, runs the start function, ends the replay, and runs the scheduler and `ConverseExit`.
+
+Messages queued at the cut, and Ccd callbacks that are due, can run inside the start function wherever it polls the scheduler.
+
+A later phase will add the steps that bind a new thread to its rank (`initThread`, the `Cpv` pointers), for runs with several PEs per process.
+
+### Cpv variables
+
+`CpvInitialize` (`include/converse.h`) allocates a new cell on every call during the first pass. On a survivor pass, a variable this thread has already initialized keeps its cell, so whatever it points at (a queue, a table) survives the second pass through initialization. The macro tests `_Cmi_rescalePass` directly, which is why it is a variable with C linkage in every build; in a build without the option it is always 0.
+
+## Topology on a no-op rescale
+
+`CmiInitCPUTopology` (`src/conv-topology.cpp`) gathers the host of every process, which is a Converse collective. A program must not take the cut while the gather is in progress.
+
+`cpuTopoInitDone` holds the pass of the last first call, plus one. On the first pass, later calls see their own pass and return at once. On a survivor pass the first call runs again:
+
+- After a no-op rescale (`_Cmi_rescaleMembershipChanged` false, which it always is in this version), the answers of the last gather still hold. `LrtsKeepCpuTopo` consumes the gather's flags (`+obtain_cpu_topology`, `+skip_cpu_topology`, `+show_cpu_topology`) so they do not reach the program, registers the gather's handlers, meets at a node barrier and raises `CcdTOPOLOGY_AVAIL`. It sends no message.
+- After a membership change, rank 0 of each process clears the last gather's results with `cpuTopoReset`, between node barriers, and the gather runs again for the job as it now is. The gather's results are in file-scope state. For the reset, `bylogicalnode` moved from a function-local static to file scope, the broadcast message the gather keeps is held in `keptTopoMsg` (`nodeIDs` and `startBindingGroups` point into it), and `topomsg` is cleared after the broadcast frees it.
+
+Either way the gather's handlers are registered in the same place as on the first pass, so the handler replay finds them at the same indices.
+
+`CmiInitCPUAffinity` (`src/cpuaffinity.cpp`) keeps the binding on a survivor pass. The survivor pass runs on the threads the first pass bound. The binding is chosen within the CPUs the process started on, and the first pass's binding has since narrowed that set, so binding again would choose from the wrong set. It calls `CmiInitCPUTopology` only if the first pass called it there (no `+pemap`, recorded in `gatheredTopology`), because that call registers handlers and the indices depend on the order of registrations. With `+showcpuaffinity`, PE 0 prints that the affinity was kept.
+
+## Refusals
+
+`refusal()` in `src/rescale/rescale.cpp` lists the runs that cannot rescale:
+
+- a program not started through `ConverseInitRescalable`;
+- `+ipc`: messages through the shared-memory pool do not pass through the counted send and receive paths. `+ipc` has no effect in a run of one process, so `tests/rescale_noop` refuses it only in two processes;
+- a shared-memory pool from Charm++'s `--enable-shmem` (`coreIpcManager_`), for the same reason;
+- `+randomized_msgq`: its scheduler moves messages out of the queues into a per-PE pool (`src/scheduler_randomized.cpp`). The survivor pass keeps the queues, and the cut does not move messages from that pool back into them;
+- `+partitions`: the survivor pass sets the global numbering for one partition;
+- a job of more than one process on a backend without allreduce (LCW). The base class's `allreduceSumLong` aborts.
+
+`CmiSetRescalePending(1)` is the only place the refusals are checked; it aborts with the reason. `ConverseCleanup` does nothing unless the pending flag is set. PE 0 also prints the reason as a warning at startup (`CmiRescaleStartupCheck`), so the user learns it when the run starts, not at its first rescale.
+
+Other refusals:
+
+- `CmiRescaleRequest` accepts only the no-op: every process stays and the target size is the current size.
+- `ConverseCleanup` aborts when called from a user-level thread. Everything after the jump runs on the thread record of the PE's main thread. A cut taken inside a user-level thread would abandon that thread's stack and leave its record current.
+- A rescalable run with more than one PE per process is refused at startup (see "One PE per process").
+
+In a build without `RECONVERSE_SHRINK_EXPAND`, `ConverseInitRescalable` is `ConverseInit`, `ConverseCleanup` returns 0, `CmiRescalePass` returns 0, and `CmiRescaleRequest` and `CmiSetRescalePending(1)` abort with a message that the option is off.
+
+## Tests
+
+`tests/rescale_noop` runs a counted ring of tokens through several no-op rescales. Its header lists what each PE checks. In the probe check, at least one neighbour probe per rescale must run after the cut when P > 1, because the PE that arms last sends to neighbours that are already in their cuts. The test's other modes cover the postponement (`-reduce`) and the aborts (`-wrongreg`, `-skipreg`, `-exitwhilepending`, `-armInThread`, `-exitrace`); `expect_refusal.cmake` checks the message and the exit status of each.
+
+CI runs the whole test suite in a build with `RECONVERSE_SHRINK_EXPAND=ON`, not only `rescale_noop`. The option adds handler-table bookkeeping and other checks to the first pass of every program.
