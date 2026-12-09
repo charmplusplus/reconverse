@@ -569,6 +569,10 @@ void CommBackendLCI::exit() {
   // thread's pool), so no pool may go away while the devices are up. Rank 0
   // does it for all ranks; the others have run exitThread and no longer poll
   // (parked in ConverseExit, or, in return-on-exit mode, exited and joined).
+  // ConverseInit also calls this when it refuses the run (a bad +pe/+ppn, or
+  // several PEs in a rescalable run), before any PE has run init_mempool:
+  // the per-rank table of pools does not exist yet, and there is no pool.
+  if (CMK_TAG(Cpv_addr_, mempool) == nullptr) return;
   for (int r = 0; r < CmiMyNodeSize(); r++) {
     mempool_type *&pool = CpvAccessOther(mempool, r);
     if (pool != NULL) {
