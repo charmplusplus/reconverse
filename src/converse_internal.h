@@ -280,5 +280,9 @@ void CmiRegionPeInit(void);
 // queues their messages (persistent-family design 5.3).
 extern std::atomic<char *> CmiRegionFiredHeads;
 int CmiRegionTakeFired(void);
+// Device regions (conv-region-device.cpp): issues the PE's open batch of
+// device copies and polls the device operations' completions; true if any
+// ran. False at once where no device operations are installed.
+bool CmiRegionDevicePoll(void);
 
 #endif

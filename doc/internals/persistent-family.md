@@ -3,9 +3,12 @@
 This chapter describes the Converse layer of the persistent family: regions,
 counters, targets and attachments (`include/conv-region.h`), as implemented in
 `src/conv-region.cpp` (counters, regions, targets, the data paths),
-`src/conv-region-attach.cpp` (attachments and the attach protocol) and
+`src/conv-region-attach.cpp` (attachments and the attach protocol),
 `src/conv-region-shm.cpp` (the memory a process shares with the other
-processes on its host), with the shared definitions in
+processes on its host), `src/conv-region-device.cpp` (device regions: the
+device operations, the batches of device copies, the mock operations) and
+`src/conv-region-device-native.cpp` (the CUDA and HIP operations), with the
+shared definitions in
 `src/conv-region-internal.h`. The design, including the parts not built yet,
 is charm's `doc/persistent-family-design.md`; section numbers below refer to
 it.
@@ -17,7 +20,9 @@ through the owner's shared counter area, and copies into the owner's regions
 directly where it can map them: regions from `CmiRegionAlloc`, which come
 from the owner's region arena, and, in `+ipcmode xpmem`, user memory through
 xpmem attachments. Everything else between processes goes through the
-network. Strided pieces, variable-size pieces, device memory and streams are
+network. Device memory and streams work within the owner's process
+(phase 6, milestone G1; see "Device memory" below). Strided pieces,
+variable-size pieces, and device puts and gets to another process are
 refused where they would be given. For a runtime that migrates the owners
 and origins of regions and counters (Charm++, design 10.3) there are
 owner-side contributions, landed counts, the migration of a counter's state
@@ -34,6 +39,7 @@ targets have room for the device handle that device regions will need.
 | host peer, `+ipc` shm mode, user region | the network, as below | at the owner, where the network is polled | `CmiPushPE` there |
 | host peer without `+ipc`, or another host | the network | same | same |
 | `CmiSignal` from a host peer, `+ipc` | none | the origin's thread, through the counter area | push onto the fired list |
+| device put or get, owner's process | an asynchronous copy on the stream, batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
 
 A host peer uses the shared memory only when every piece it needs is there:
 a put or get through shared memory needs the piece (arena or xpmem) and the
@@ -443,6 +449,79 @@ PE (5.4). The same PE and another PE of the process run the same code.
 `CmiSignal` is the same without a copy or a region. `CmiGet` checks the
 registration and the region as above, copies the piece into the destination
 and decrements `local`; it does not touch the target's counter.
+
+## Device memory
+
+A region of kind `CMI_MEM_DEVICE` holds device memory, and a put or get is a
+device put or get when its target's region is device memory or its stream
+is not NULL. Within the owner's process only: to another process both
+return `CMI_REGION_EUNSUPPORTED` (same-host IPC and the network paths are
+later milestones), and device regions are not registered with the network.
+
+**Device operations.** Reconverse does not call CUDA or HIP for regions. It
+calls a table of function pointers, `CmiDeviceOps`, installed once per
+process with `CmiRegionSetDeviceOps` before the first device region; Charm++
+will install one built on HAPI. A different table is refused once one has
+been used. Two tables come with reconverse:
+
+- `CmiDeviceOpsNative` (`conv-region-device-native.cpp`), in a build with
+  `RECONVERSE_ENABLE_CUDA` or `RECONVERSE_ENABLE_HIP`: `cudaMemcpyAsync` or
+  `hipMemcpyAsync` with the default direction, `cudaMemcpyBatchAsync` where
+  CUDA 12.8 or later has it (not on stream 0), and a completion that is an
+  event recorded on the stream, kept in the PE's list and queried at its
+  poll. It fills no IPC, allocation-base or flush operation yet.
+- `CmiDeviceOpsMock` (`conv-region-device.cpp`), for tests without a GPU:
+  device memory is host memory from `malloc`, recorded with its device (two
+  devices) so that `pointerDevice` answers for any address inside an
+  allocation. Each PE keeps one queue of copies and completions in issue
+  order, whatever their stream; its poll runs what was queued before its
+  previous poll, so a copy lands, and its completion runs, one scheduler
+  iteration after it was issued. A program that reads a region before the
+  counter fires, or reuses a source before its local counter fires, sees the
+  old bytes.
+
+**Checks.** `CmiRegionCreate` asks `pointerDevice` about the first and the
+last byte: device memory must be on `devId`, managed memory is refused
+(`CMI_DEVICE_MANAGED`; design P12), host memory given as
+`CMI_MEM_DEVICE` and device memory given as `CMI_MEM_HOST` are refused.
+`CmiRegionAlloc` takes device memory from `allocDevice` and the destroy gives
+it back with `freeDevice`. A put larger than its piece returns
+`CMI_REGION_ECAPACITY` before anything is issued, as for host memory.
+
+**Issue.** `CmiPut` and `CmiGet` (`deviceTransfer`) make the checks of a
+transfer within the process (the registration's state, the region's and the
+counter's generations, the round check), count the contribution on the
+attachment for its detach notice, report created(1) to QD for the copy on
+top of what a put within the process reports, and raise the attachment's
+in-flight count and the registration's `outstanding` count, as a transfer to
+another process does. The copy then goes into the PE's batch.
+
+**The batch.** `PeState::deviceBatch` holds a PE's copies on one stream,
+`deviceStream`. A copy on another stream issues the open batch first; the
+256th copy issues it at once; the scheduler issues it at every iteration
+(`CmiRegionDevicePoll`, called from `CmiSchedulerPollIpc`, which every loop
+calls once per iteration), and `CmiRegionDeviceFlush` issues it on request
+(Charm++ will call it when an entry method returns, design A.4.6). Issuing
+is one `copyBatchAsync` for two or more copies, or one `copyAsync` per copy
+where the table has none or it fails, then one `onComplete` on the stream.
+The copy runs on the producer's stream (design P2): later work on that
+stream waits for it.
+
+**Completion** (`batchDone`, on the issuing PE, from its scheduler): each
+counter that received k of the batch's puts is decremented once by k, with
+the count check of a target's counter; then each local counter by its k;
+then each copy lowers its attachment's in-flight count and ends on its
+registration (`operationDone`, which sends a detach notice waiting for it);
+then QD processes the batch's copies. The completion runs once the copies
+have completed on the device, so the data is in place before the decrement
+that the owner's firing acquires.
+
+What this gives the rest of the layer: a destroy waits for device puts with
+a counter as for any contribution (its counter's landed count rises at the
+completion); a detach notice, and with it a destroy on a message from a
+detach's done callback, waits for every device copy of the registration; and
+`CmiAttachmentInFlight` counts a device copy until its completion, so a
+runtime does not migrate the object that issued it before then.
 
 ## The region arena
 
@@ -928,7 +1007,10 @@ Reconverse has no QD of its own; Charm++ installs a function with
 `CmiRegionSetQdHook`. It is called on the PE thread where the event happens:
 created(1) when a put or signal into a counter with an action is issued (and
 once more for a `local` counter with an action), processed(N) when a round's
-action starts, and the unconsumed contributions at a destroy.
+action starts, and the unconsumed contributions at a destroy. A device put
+or get also counts created(1) when issued and processed(1) at its batch's
+completion, so that QD sees it from issue to completion whatever its
+counters.
 `CmiCounterContribute` of weight k into a counter with an action counts
 created(k), processed with its round; into a counter with no action it is
 not counted, as a contribution within a process is not. A counter's migration

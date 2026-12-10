@@ -89,8 +89,8 @@ void checkTarget(const CmiTarget &t, const char *call) {
   if (t.ownerNode < 0 || t.ownerNode >= CmiNumNodes())
     CmiAbort("%s: a target of process %d, which is not in this job\n", call,
              t.ownerNode);
-  if (t.memKind != CMI_MEM_HOST)
-    CmiAbort("%s: device memory is not implemented yet\n", call);
+  if (t.memKind != CMI_MEM_HOST && t.memKind != CMI_MEM_DEVICE)
+    CmiAbort("%s: a target of unknown memory kind %d\n", call, t.memKind);
 }
 
 // One registration's entry, with its counts for a notice.

@@ -177,6 +177,18 @@ struct DoneMsg {
   void *arg;
 };
 
+// A device put or get in a PE's batch (conv-region-device.cpp): its copy,
+// and what its completion decrements and ends.
+struct DeviceCopy {
+  void *dst;
+  const void *src;
+  size_t bytes;
+  CounterLine *line;  // the target's counter, for a put that has one
+  CmiCounter local;   // or null
+  CmiAttachmentRec *handle;
+  CmiAttachRec *rec;
+};
+
 // Per-PE state, touched only by its PE.
 struct PeState {
   int rank;
@@ -195,6 +207,9 @@ struct PeState {
   std::vector<CmiRegionRec *> regions;
   std::vector<uint32_t> regionGen; // outlives the records
   std::deque<uint32_t> freeRegions;
+  // the open batch of device copies, all on deviceStream
+  std::vector<DeviceCopy> deviceBatch;
+  void *deviceStream = nullptr;
 #if CMI_REGION_CHECKS
   // +region_test_take_delay: when this PE first found its fired list not
   // empty and left it untaken; below 0 when it is not holding one
@@ -216,6 +231,17 @@ int detachRequestHandlerIdx();
 void postDone(CmiDoneFn fn, void *arg);
 void postDoneOn(int rank, CmiDoneFn fn, void *arg);
 void qdCount(int created, int processed);
+// A contribution of weight k within the owner's process (contribute in
+// conv-region.cpp); checked: count-checked as a target's counter.
+void contributeHere(CounterLine *L, int32_t k, const char *call, bool checked);
+
+// conv-region-device.cpp. The installed device operations, or null.
+const CmiDeviceOps *deviceOps();
+// Aborts unless device operations are installed, and marks them in use.
+const CmiDeviceOps *needDeviceOps(const char *call);
+// Adds a copy to this PE's batch on stream, issuing the batch first if it
+// is on another stream, and after it if it holds 256 copies.
+void deviceEnqueue(const DeviceCopy &c, void *stream);
 #if CMI_REGION_CHECKS
 // +region_test_completion_delay: spin in operationDone, for tests
 void testCompletionDelay();

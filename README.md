@@ -475,6 +475,19 @@ none). The header documents each call; the implementation is described in
 [doc/internals/persistent-family.md](doc/internals/persistent-family.md), and
 the design in charm's `doc/persistent-family-design.md`.
 
+Device memory works within the owner's process. A region of kind
+`CMI_MEM_DEVICE` (from `CmiRegionCreate` on device memory, or
+`CmiRegionAlloc`) needs a table of device operations installed with
+`CmiRegionSetDeviceOps`: Charm++ installs one built on HAPI, a Converse
+program in a CUDA or HIP build can install `CmiDeviceOpsNative()`, and tests
+without a GPU use `CmiDeviceOpsMock()`, in which device memory is host memory
+and a copy completes one scheduler iteration after it is issued. A `CmiPut`
+or `CmiGet` into or from a device region, or with a stream, copies on that
+stream (NULL: the default stream) and decrements its counters once the copy
+has completed; a PE's copies are batched per stream and issued when the
+stream changes, at 256 copies, at every scheduler iteration, and on
+`CmiRegionDeviceFlush()`. Managed memory is refused for device regions.
+
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`
 (its region arena), named by its pid and its process number, and removes

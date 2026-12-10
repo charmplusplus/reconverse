@@ -71,12 +71,16 @@ void CmiSchedulerSetIdle() {
 // rather than through the network backend, so every loop has to drain it --
 // including CsdSchedulePoll, or a program that waits inside it would never
 // see a message a peer put in the pool.
+//
+// The device copies of regions are polled here too, for the same reason:
+// every loop calls this once per iteration.
 bool CmiSchedulerPollIpc() {
+  bool device = CmiRegionDevicePoll();
   CmiIpcManager *manager = CsvAccess(coreIpcManager_);
-  if (manager == nullptr) return false;
+  if (manager == nullptr) return device;
   // every block waiting for this PE: one at a time per pass left messages
   // queued for hundreds of microseconds under heavy traffic
-  bool got = CmiDeliverIpcInbox(manager) > 0;
+  bool got = CmiDeliverIpcInbox(manager) > 0 || device;
   // this PE's counters that a host peer completed through shared memory
   // (conv-region-shm.cpp): one load when there are none
   char *heads = CmiRegionFiredHeads.load(std::memory_order_acquire);
