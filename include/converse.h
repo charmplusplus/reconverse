@@ -403,10 +403,10 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
    allreduce). */
 void CmiSetRescalePending(int pending);
 int CmiRescalePending(void);
-/* The rescale cut. Call on every PE, from a handler on the PE's main thread,
-   not from a user-level thread. Returns 0 when no rescale is pending and
-   CMI_RESCALE_POSTPONED when the cut is postponed. Does not return when the
-   cut is taken. */
+/* The rescale point. Call on every PE, from a handler on the PE's main
+   thread, not from a user-level thread. Returns 0 when no rescale is pending
+   and CMI_RESCALE_POSTPONED when the rescale point is postponed. Does not
+   return when the rescale is carried out. */
 #define CMI_RESCALE_POSTPONED 1
 int ConverseCleanup(void);
 /* 0 before the first rescale; k on and after the survivor pass of the k-th. */
@@ -416,21 +416,23 @@ int CmiRescalePass(void);
    it. */
 typedef void (*CmiRescaleResumeFn)(int pass);
 void CmiSetRescaleResumeHook(CmiRescaleResumeFn fn);
-/* A check of the layer above, decided in the cut's allreduce. In each flush
-   round the cut calls fn on every process. fn fills one long per OPEN entry
-   and two (sent, then done) per PAIR entry, in the order of kinds, and must
-   not send or call the scheduler. When the job's message counts are quiet, an
-   OPEN entry whose job-wide sum is not zero, or a PAIR whose two sums differ,
-   postpones the cut on every PE; PE 0's warning gives the entry's name.
-   Call on every process with the same entries, before the first rescale
-   point. The entries need at most CMI_RESCALE_CUT_MAX longs; names are copied
-   (up to 31 characters). A NULL fn removes the check. */
-#define CMI_RESCALE_CUT_OPEN 0
-#define CMI_RESCALE_CUT_PAIR 1
-#define CMI_RESCALE_CUT_MAX 8
-typedef void (*CmiRescaleCutCheckFn)(long *values);
-void CmiRescaleSetCutCheck(int n, const int *kinds, const char *const *names,
-                           CmiRescaleCutCheckFn fn);
+/* A check of the layer above, decided in the rescale point's allreduce. In
+   each flush round the rescale point calls fn on every process. fn fills one
+   long per OPEN entry and two (sent, then done) per PAIR entry, in the order
+   of kinds, and must not send or call the scheduler. When the job's message
+   counts are quiet, an OPEN entry whose job-wide sum is not zero, or a PAIR
+   whose two sums differ, postpones the rescale point on every PE; PE 0's
+   warning gives the entry's name. Call on every process with the same
+   entries, before the first rescale point. The entries need at most
+   CMI_RESCALE_POINT_MAX longs; names are copied (up to 31 characters). A
+   NULL fn removes the check. */
+#define CMI_RESCALE_POINT_OPEN 0
+#define CMI_RESCALE_POINT_PAIR 1
+#define CMI_RESCALE_POINT_MAX 8
+typedef void (*CmiRescalePointCheckFn)(long *values);
+void CmiRescaleSetPointCheck(int n, const int *kinds,
+                             const char *const *names,
+                             CmiRescalePointCheckFn fn);
 
 static CmiStartFn Cmi_startfn;
 extern int CharmLibInterOperate;

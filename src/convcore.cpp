@@ -218,7 +218,7 @@ static char ***Cmi_passArgv;
 static int *Cmi_handlerStartBase;
 
 // Set when this PE's start function returns, cleared at the start of a
-// survivor pass. ConverseCleanup refuses a cut while it is clear.
+// survivor pass. ConverseCleanup refuses the rescale point while it is clear.
 thread_local bool _Cmi_startFnReturned = false;
 
 // Exit has started on this process (CmiExitHandler or ConverseExit). Every PE
@@ -263,7 +263,7 @@ void CommLocalHandler(comm_backend::Status status) {
 #if CMK_SHRINK_EXPAND
 // Converse messages this process handed to the backend for another process,
 // and Converse messages from another process that were queued here. Counted
-// only in a rescalable run; the rescale cut reads them.
+// only in a rescalable run; the rescale point reads them.
 static std::atomic<long> Cmi_amSent{0};
 static std::atomic<long> Cmi_amArrived{0};
 #define CMI_COUNT_AM_SENT()                                                    \
@@ -284,8 +284,8 @@ void CmiRescaleAmCounts(long *sent, long *arrived) {
   *arrived = Cmi_amArrived.load(std::memory_order_relaxed);
 }
 
-// Subtracts the counts this process read in the cut's final round. What
-// remains was counted after that read.
+// Subtracts the counts this process read in the rescale point's final round.
+// What remains was counted after that read.
 void CmiRescaleSubtractAmCounts(long sent, long arrived) {
   Cmi_amSent.fetch_sub(sent, std::memory_order_relaxed);
   Cmi_amArrived.fetch_sub(arrived, std::memory_order_relaxed);
@@ -521,7 +521,7 @@ void CmiSetExitHook(CmiExitHookFn hook) { exitHook.store(hook); }
 void ConverseExit(int exitcode)
 {
 #if CMK_SHRINK_EXPAND
-  // See doc/internals/rescale.md, "Exit against the cut".
+  // See doc/internals/rescale.md, "Exit against the rescale point".
   if (CmiRescalePending())
     CmiAbort("ConverseExit: reached with a rescale pending. One PE must "
              "sequence exit and rescale: no exit until the survivor pass has "
@@ -552,7 +552,8 @@ void ConverseExit(int exitcode)
     // participate in the global barrier (blocks until other nodes arrive)
     comm_backend::barrier();
 #if CMK_SHRINK_EXPAND
-    // joins the cut's allreduce with a vote of 0; aborts if a process is cutting
+    // joins the rescale point's allreduce with a vote of 0; aborts if a
+    // process is at the rescale point
     if (_Cmi_rescalable)
       CmiRescaleExitVote();
 #endif
@@ -1041,7 +1042,7 @@ static void converseResumePe(int rank) {
   Cmi_myrank = rank;
   CmiSetIdle(false);
   CmiSetIdleTime(0.0);
-  // clear a stop requested of the scheduler loop the cut left
+  // clear a stop requested of the scheduler loop the rescale point left
   Cmi_state.stopFlag = 0;
   CpvAccess(interopExitFlag) = 0;
   // registrations replay from the first pass's start index
