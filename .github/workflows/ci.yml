@@ -92,6 +92,24 @@ jobs:
             cmake --build build-shmem --target all
             ctest --test-dir build-shmem --extra-verbose --timeout 120 -R 'runtime_modes|ipc'
 
+      # The whole test suite with RECONVERSE_SHRINK_EXPAND=ON, including the
+      # rescale_noop entries.
+      - name: With the LCI communication backend and RECONVERSE_SHRINK_EXPAND=ON
+        shell: bash
+        run: |
+            cmake \
+                -Bbuild-rescale \
+                -GNinja \
+                -DCMAKE_BUILD_TYPE=Debug \
+                -DRECONVERSE_AUTOFETCH_LCI2=ON \
+                -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
+                -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
+                -DCMK_TASKQUEUE=ON \
+                -DRECONVERSE_SHRINK_EXPAND=ON \
+                .
+            cmake --build build-rescale --target all
+            ctest --test-dir build-rescale --extra-verbose --timeout 120
+
       - name: With the LCW communication backend
         shell: bash
         run: |

@@ -112,6 +112,8 @@ public:
   bool threadMustPoll() override;
   void flushSends(bool mayGiveUp) override;
   void barrier(void) override;
+  bool canAllreduce(void) override { return true; }
+  void allreduceSumLong(long *inout, int n) override;
   mr_t registerMemory(void *addr, size_t size) override;
   // registerMemory, then registered on every device at once
   mr_t registerMemoryAllDevices(void *addr, size_t size);

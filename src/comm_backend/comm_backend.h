@@ -161,6 +161,17 @@ void flushSends(bool mayGiveUp);
  */
 void barrier(void);
 /**
+ * @brief Whether allreduceSumLong is available. True with no backend (one
+ * process).
+ */
+bool canAllreduce(void);
+/**
+ * @brief Sum n longs over all nodes, in place; every node gets the sums. One
+ * thread of every node calls it once. It polls the network while it waits,
+ * as barrier() does. With no backend it leaves the values as they are.
+ */
+void allreduceSumLong(long *inout, int n);
+/**
  * @brief Register a memory region
  */
 mr_t registerMemory(void *addr, size_t size);

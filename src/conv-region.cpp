@@ -756,6 +756,9 @@ struct SignalMsg {
 };
 
 void signalAmHandler(comm_backend::Status status) {
+#if CMK_SHRINK_EXPAND
+  CmiRescaleCountAmArrived();
+#endif
   auto *m = static_cast<SignalMsg *>(const_cast<void *>(status.local_buf));
   contributeArrived(arrivedLine(m->rank, m->index, &m->gen, "CmiSignal"),
                     "CmiSignal");
@@ -1889,6 +1892,9 @@ CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a) {
     m->gen = tg.counterGen;
     reinterpret_cast<CmiMessageHeader *>(m)->messageSize = sizeof(SignalMsg);
     if (g_signalAm >= 0) {
+#if CMK_SHRINK_EXPAND
+      CmiRescaleCountAmSent();
+#endif
       comm_backend::issueAm(CmiNodeToGlobal(tg.ownerNode), m,
                             sizeof(SignalMsg), MRFIELD(m), CommLocalHandler,
                             g_signalAm, nullptr);

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <vector>
 
 #define DEBUGP(x) /** CmiPrintf x; */
@@ -212,6 +213,15 @@ static int cpuTopoRecvHandlerIdx;
 static CpuTopology cpuTopo;
 static int done = 0;
 static int _noip = 0;
+// LrtsPeOnNode's answer when the gather did not run: logical node -> its PEs.
+// Filled on first use, under bylogicalnodeLock: the PEs of a process may ask
+// at the same time.
+static std::vector<std::vector<int>> bylogicalnode;
+static std::mutex bylogicalnodeLock;
+// The broadcast message the last gather kept (nodeIDs and startBindingGroups
+// point into it).
+static nodeTopoMsg* keptTopoMsg = NULL;
+
 
 }  // namespace CpuTopoDetails
 
@@ -232,6 +242,27 @@ using namespace CpuTopoDetails;
 // }
 
 static std::atomic<bool> cpuTopoSyncHandlerDone{};
+
+// Clears the results of the last gather. Run by rank 0 of each process,
+// between node barriers.
+static void cpuTopoReset()
+{
+  topomsg = NULL;
+  if (keptTopoMsg != NULL) CmiFree(keptTopoMsg);
+  keptTopoMsg = NULL;
+  cpuTopo.nodeIDs = NULL;
+  startBindingGroups = NULL;
+  delete[] cpuTopo.bynodes;
+  cpuTopo.bynodes = NULL;
+  cpuTopo.numPes = 0;
+  cpuTopo.numNodes = 0;
+  CpuTopology::supported = 0;
+  hostTable.clear();
+  bindingTable.clear();
+  bylogicalnode.clear();
+  done = 0;
+  cpuTopoSyncHandlerDone = false;
+}
 
 static void cpuTopoSyncWait(std::atomic<bool>& done)
 {
@@ -307,6 +338,7 @@ static void cpuTopoRecvHandler(void* msg)
 
   if (cpuTopo.nodeIDs == NULL)
   {
+    keptTopoMsg = m;
     cpuTopo.nodeIDs = m->nodes;
     startBindingGroups = m->nodes + CmiNumPes();
     cpuTopo.sort();
@@ -382,7 +414,7 @@ void LrtsPeOnNode(int node, int** pelist, int* num)
 {
   if (!cpuTopo.supported)
   {
-    static std::vector<std::vector<int>> bylogicalnode;
+    std::lock_guard<std::mutex> guard(bylogicalnodeLock);
     if (bylogicalnode.empty())
     {
       bylogicalnode.resize(CmiNumNodes());
@@ -426,6 +458,29 @@ int LrtsNodeFirst(int node)
   return cpuTopo.bynodes[node][0];
 }
 
+// Registers the gather's handlers.
+static void LrtsCpuTopoRegister()
+{
+  CmiAssignOnce(&cpuTopoHandlerIdx, CmiRegisterHandler((CmiHandler)cpuTopoHandler));
+  CmiAssignOnce(&cpuTopoRecvHandlerIdx,
+                CmiRegisterHandler((CmiHandler)cpuTopoRecvHandler));
+}
+
+#if CMK_SHRINK_EXPAND
+// A survivor pass after a no-op rescale: consumes the gather's flags and
+// registers its handlers, and keeps the last gather's answers.
+static void LrtsKeepCpuTopo(char** argv)
+{
+  CmiGetArgFlagDesc(argv, "+obtain_cpu_topology", "obtain cpu topology info");
+  CmiGetArgFlagDesc(argv, "+skip_cpu_topology",
+                    "skip the processof getting cpu topology info");
+  CmiGetArgFlagDesc(argv, "+show_cpu_topology", "Show cpu topology info");
+  LrtsCpuTopoRegister();
+  CmiNodeAllBarrier();
+  CcdRaiseCondition(CcdTOPOLOGY_AVAIL);
+}
+#endif
+
 void LrtsInitCpuTopo(char** argv)
 {
   static skt_ip_t myip;
@@ -445,9 +500,7 @@ void LrtsInitCpuTopo(char** argv)
   if (CmiGetArgFlagDesc(argv, "+show_cpu_topology", "Show cpu topology info"))
     show_flag = 1;
 
-  CmiAssignOnce(&cpuTopoHandlerIdx, CmiRegisterHandler((CmiHandler)cpuTopoHandler));
-  CmiAssignOnce(&cpuTopoRecvHandlerIdx,
-                CmiRegisterHandler((CmiHandler)cpuTopoRecvHandler));
+  LrtsCpuTopoRegister();
 
   if (!obtain_flag)
   {
@@ -545,6 +598,7 @@ void LrtsInitCpuTopo(char** argv)
       {
         CmiSyncNodeBroadcastAllAndFree(
             sizeof(nodeTopoMsg) + (CmiNumPes() + CmiNumNodes()) * sizeof(int), (char*)topomsg);
+        topomsg = NULL;  // freed by the broadcast
 
         CsdSchedulePoll();
       }
@@ -590,17 +644,37 @@ extern "C" void LrtsInitCpuTopo(char** argv)
  * Every PE sets the flag at the end of its own first call, and reads it at
  * the start of its next one, so no PE can skip a gather its peers are still
  * running: LrtsInitCpuTopo has a node barrier every PE must reach. */
+/* The flag holds the pass of the last first call, plus one. On a survivor
+ * pass the first call runs again: after a no-op rescale it keeps the last
+ * answers, and after a membership change it gathers again. See
+ * doc/internals/rescale.md, "Topology on a no-op rescale". */
 static std::atomic<int> cpuTopoInitDone{0};
 
 void CmiInitCPUTopology(char** argv)
 {
-  if (cpuTopoInitDone.load(std::memory_order_acquire))
+  const int pass = _Cmi_rescalePass;
+  const int seen = cpuTopoInitDone.load(std::memory_order_acquire);
+  if (seen == pass + 1)
   {
     CcdRaiseCondition(CcdTOPOLOGY_AVAIL);
     return;
   }
+#if CMK_SHRINK_EXPAND
+  if (seen != 0 && !_Cmi_rescaleMembershipChanged)
+  {
+    LrtsKeepCpuTopo(argv);
+    cpuTopoInitDone.store(pass + 1, std::memory_order_release);
+    return;
+  }
+#endif
+  if (seen != 0)
+  {
+    CmiNodeAllBarrier();
+    if (CmiMyRank() == 0) cpuTopoReset();
+    CmiNodeAllBarrier();
+  }
   LrtsInitCpuTopo(argv);
-  cpuTopoInitDone.store(1, std::memory_order_release);
+  cpuTopoInitDone.store(pass + 1, std::memory_order_release);
 }
 
 int CmiCpuTopologyEnabled() { return LrtsCpuTopoEnabled(); }

@@ -150,6 +150,17 @@ extern CmiNodeLock CmiMemLock_lock;
                         static int CMK_TAG(Cpv_inited_,v) = 0;  \
                         static t ** CMK_TAG(Cpv_addr_,v)
 
+/* The number of rescales this process has come through: 0 before the first,
+   k on and after the survivor pass of the k-th. Always 0 in a build without
+   RECONVERSE_SHRINK_EXPAND. Programs read it through CmiRescalePass();
+   CpvInitialize reads the variable. On a survivor pass, CpvInitialize keeps
+   the cell of a variable this thread has already initialized. */
+#ifdef __cplusplus
+extern "C" int _Cmi_rescalePass;
+#else
+extern int _Cmi_rescalePass;
+#endif
+
 #define CpvInitialize(t,v)\
     do {                                                               \
       CmiMemLock();                                                    \
@@ -161,8 +172,10 @@ extern CmiNodeLock CmiMemLock_lock;
       }                                                                \
       else                                                             \
         CmiMemUnlock();                                                \
-      t* cpvobj = CpvInit_Alloc_scalar(t);                             \
-      CMK_TAG(Cpv_,v) = cpvobj;                                        \
+      if (_Cmi_rescalePass == 0 || CMK_TAG(Cpv_,v) == NULL) {          \
+        t* cpvobj = CpvInit_Alloc_scalar(t);                           \
+        CMK_TAG(Cpv_,v) = cpvobj;                                      \
+      }                                                                \
       CMK_TAG(Cpv_addr_,v)[CmiMyRank()] = CMK_TAG(Cpv_,v);             \
     } while(0)
 
@@ -342,6 +355,82 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched = 0,
 void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
                   int initret);
 #endif
+
+/* ---------------------------------------------------------------------------
+ * No-restart shrink/expand (built with RECONVERSE_SHRINK_EXPAND, which
+ * defines CMK_SHRINK_EXPAND in converse_config.h). Usage is in README.md.
+ *
+ * ConverseInitRescalable is ConverseInit with usched and initret 0, for a
+ * program that may rescale. It does not return while the job runs. The run
+ * must have one PE per process. In a build without the option it is
+ * ConverseInit.
+ * ------------------------------------------------------------------------- */
+void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
+
+/* This version carries out only the no-op rescale: every process stays.
+   Every process calls
+
+     CmiRescaleRequest(availVector, CmiNumNodes(), targetNumNodes);
+     CmiSetRescalePending(1);
+
+   and then every PE calls, from a handler:
+
+     if (ConverseCleanup() == CMI_RESCALE_POSTPONED)
+       ...  // the request stays pending; call ConverseCleanup again later
+
+   ConverseCleanup waits until no message between processes is in flight. If
+   a Converse reduction (CmiReduce, CmiNodeReduce) is open, every PE returns
+   CMI_RESCALE_POSTPONED. Otherwise it does not return: ConverseInitRescalable
+   calls the resume hook and then ConverseInit again (the survivor pass). The
+   survivor pass keeps the process's state and calls the start function again.
+
+   One PE orders exit and rescale. It does not arm a rescale after the exit
+   has started. An exit request that reaches it while a rescale is pending
+   waits until the survivor pass has run the start function, or until the
+   request is withdrawn with CmiSetRescalePending(0). An exit that meets a
+   pending rescale aborts. */
+
+/* availVector: one byte per current process, nonzero for one that stays;
+   NULL means every process stays. targetNumNodes: the number of processes
+   afterwards. Call on every process before CmiSetRescalePending. Only the
+   no-op is accepted: every process stays and targetNumNodes is numOldNodes,
+   which is CmiNumNodes(). */
+void CmiRescaleRequest(const char *availVector, int numOldNodes,
+                       int targetNumNodes);
+/* 1 marks the next ConverseCleanup as a rescale; 0 withdraws the request.
+   Call on every process. Aborts if this run cannot rescale (+ipc, a
+   shared-memory pool, +randomized_msgq, +partitions, a backend without
+   allreduce). */
+void CmiSetRescalePending(int pending);
+int CmiRescalePending(void);
+/* The rescale cut. Call on every PE, from a handler on the PE's main thread,
+   not from a user-level thread. Returns 0 when no rescale is pending and
+   CMI_RESCALE_POSTPONED when the cut is postponed. Does not return when the
+   cut is taken. */
+#define CMI_RESCALE_POSTPONED 1
+int ConverseCleanup(void);
+/* 0 before the first rescale; k on and after the survivor pass of the k-th. */
+int CmiRescalePass(void);
+/* Called after a rescale, before ConverseInit runs again, on the thread that
+   called ConverseInitRescalable, with the pass about to start. NULL removes
+   it. */
+typedef void (*CmiRescaleResumeFn)(int pass);
+void CmiSetRescaleResumeHook(CmiRescaleResumeFn fn);
+/* A check of the layer above, decided in the cut's allreduce. In each flush
+   round the cut calls fn on every process. fn fills one long per OPEN entry
+   and two (sent, then done) per PAIR entry, in the order of kinds, and must
+   not send or call the scheduler. When the job's message counts are quiet, an
+   OPEN entry whose job-wide sum is not zero, or a PAIR whose two sums differ,
+   postpones the cut on every PE; PE 0's warning gives the entry's name.
+   Call on every process with the same entries, before the first rescale
+   point. The entries need at most CMI_RESCALE_CUT_MAX longs; names are copied
+   (up to 31 characters). A NULL fn removes the check. */
+#define CMI_RESCALE_CUT_OPEN 0
+#define CMI_RESCALE_CUT_PAIR 1
+#define CMI_RESCALE_CUT_MAX 8
+typedef void (*CmiRescaleCutCheckFn)(long *values);
+void CmiRescaleSetCutCheck(int n, const int *kinds, const char *const *names,
+                           CmiRescaleCutCheckFn fn);
 
 static CmiStartFn Cmi_startfn;
 extern int CharmLibInterOperate;

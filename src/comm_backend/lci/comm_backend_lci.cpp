@@ -621,6 +621,9 @@ void CommBackendLCI::exit() {
   // thread's pool), so no pool may go away while the devices are up. Rank 0
   // does it for all ranks; the others have run exitThread and no longer poll
   // (parked in ConverseExit, or, in return-on-exit mode, exited and joined).
+  // ConverseInit also calls this when it refuses the run, before the per-rank
+  // table of pools exists.
+  if (CMK_TAG(Cpv_addr_, mempool) == nullptr) return;
   for (int r = 0; r < CmiMyNodeSize(); r++) {
     mempool_type *&pool = CpvAccessOther(mempool, r);
     if (pool != NULL) {
@@ -1176,6 +1179,29 @@ void CommBackendLCI::barrier(void) {
   // nonblocking barrier
   lci::comp_t comp = lci::alloc_counter();
   lci::barrier_x().device(getThreadLocalDevice()).comp(comp)();
+  while (lci::counter_get(comp) == 0) {
+    progress();
+  }
+  lci::free_comp(&comp);
+}
+
+static void sumLongOp(const void *left, const void *right, void *dst,
+                      size_t n) {
+  const long *l = static_cast<const long *>(left);
+  const long *r = static_cast<const long *>(right);
+  long *d = static_cast<long *>(dst);
+  for (size_t i = 0; i < n; i++)
+    d[i] = l[i] + r[i];  // right and dst may be the same buffer
+}
+
+// Calls progress() until the allreduce completes, as barrier() does. Converse
+// messages that arrive meanwhile are queued.
+void CommBackendLCI::allreduceSumLong(long *inout, int n) {
+  std::vector<long> in(inout, inout + n);
+  lci::comp_t comp = lci::alloc_counter();
+  lci::allreduce_x(in.data(), inout, (size_t)n, sizeof(long), sumLongOp)
+      .device(getThreadLocalDevice())
+      .comp(comp)();
   while (lci::counter_get(comp) == 0) {
     progress();
   }

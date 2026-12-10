@@ -51,6 +51,31 @@ void collectiveInit(void) {
   CmiReductionsInit();
 }
 
+#if CMK_SHRINK_EXPAND
+// For the rescale cut: the number of open PE and node reduction slots on this
+// process, and the number of ids each of its three counters has handed out:
+// PE reductions (CmiReduce), node reductions, and list reductions
+// (CmiGetGlobalReduction). The PE and list counters step by the multiplier.
+void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
+                           long *nodeCounter, long *requestCounter) {
+  long pe = 0, node = 0;
+  for (int i = 0; i < CmiMaxReductions; ++i) {
+    if (CpvAccess(_reduction_info)[i] != NULL) pe++;
+    if (CsvAccess(_node_reduction_info)[i].red != NULL) node++;
+  }
+  *openPe = pe;
+  *openNode = node;
+  *peCounter = (long)((CmiReductionID)(CpvAccess(_reduction_counter) -
+                                       CmiReductionID_globalOffset) /
+                      CmiReductionID_multiplier);
+  *nodeCounter = (long)CsvAccess(_node_reduction_counter).load();
+  *requestCounter =
+      (long)((CmiReductionID)(CpvAccess(_reduction_request_counter) -
+                              CmiReductionID_requestOffset) /
+             CmiReductionID_multiplier);
+}
+#endif
+
 /************* Broadcasts ***************/
 
 #if SPANTREE

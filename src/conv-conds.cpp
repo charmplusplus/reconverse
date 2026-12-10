@@ -170,6 +170,11 @@ struct ccd_periodic_callbacks {
 thread_local static struct ccd_periodic_callbacks pcb;
 thread_local int _ccd_numchecks;
 
+// Ccd callbacks running on this PE, nested ones included. ConverseCleanup
+// refuses a rescale cut while it is not zero.
+thread_local static int ccd_callback_depth;
+int CcdCallbackDepth(void) { return ccd_callback_depth; }
+
 /**
  * Structure used to manage periodic callbacks in a heap
  */
@@ -297,8 +302,10 @@ void CcdCallFnAfter(CcdVoidFn fnp, void *arg, double deltaT) {
  * that condition to be triggered
  */
 void CcdRaiseCondition(int condnum) {
+  ccd_callback_depth++;
   call_cblist_remove(conds.condcb[condnum], condnum);
   call_cblist_keep(conds.condcb_keep[condnum]);
+  ccd_callback_depth--;
 }
 
 /*
@@ -334,7 +341,9 @@ void CcdCallBacks(void) {
   _ccd_numchecks = o->nSkip = nSkip;
   o->lastCheck = curWallTime;
 
+  ccd_callback_depth++;
   ccd_heap_update(curWallTime);
+  ccd_callback_depth--;
 
   for (i = 0; i < CCD_PERIODIC_MAX; i++)
     if (o->nextCall[i] <= curWallTime) {

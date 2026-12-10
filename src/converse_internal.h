@@ -3,6 +3,7 @@
 #ifndef CONVCORE_H
 #define CONVCORE_H
 
+#include <atomic>
 #include <cstring>
 #include <vector>
 #include "converse.h"
@@ -76,6 +77,32 @@ extern int thread_queue_max;
 extern bool thread_queue_per_producer;
 extern int node_queue_max; // node messages in a row before local work gets a turn (both schedulers)
 extern int backend_poll_thread; // every backend_poll_thread threads will call progress
+#if CMK_SHRINK_EXPAND
+// This run may rescale. Set by ConverseInitRescalable.
+extern bool _Cmi_rescalable;
+// Handler-table replay on a survivor pass (convcore.cpp).
+void CmiHandlerCheckStartupReplay(void);
+void CmiCheckNumberedHandler(int n);
+void CmiRescaleSaveStart(char **argv);
+// This PE's start function has returned on the current pass (convcore.cpp).
+extern thread_local bool _Cmi_startFnReturned;
+// The last rescale changed the membership. Always false in this version.
+extern bool _Cmi_rescaleMembershipChanged;
+// Exit against the cut (convcore.cpp, rescale.cpp).
+extern std::atomic<bool> _Cmi_exitStarted;
+void CmiRescaleExitVote(void);
+void CmiRescaleStartupCheck(void);
+// The Ccd callbacks running on this PE, nested ones included (conv-conds.cpp).
+int CcdCallbackDepth(void);
+// The rescale cut's message counts (convcore.cpp) and reduction state
+// (collectives.cpp).
+void CmiRescaleAmCounts(long *sent, long *arrived);
+void CmiRescaleCountAmSent(void);
+void CmiRescaleCountAmArrived(void);
+void CmiRescaleSubtractAmCounts(long sent, long arrived);
+void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
+                           long *nodeCounter, long *requestCounter);
+#endif
 
 // Priority of the message QueueTop would return (smaller runs first), or
 // LLONG_MAX when the queue is empty. queueing.cpp.

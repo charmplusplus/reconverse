@@ -180,6 +180,16 @@ bool thread_queue_per_producer; // +thread_queue_per_producer: PE thread queues 
 int node_queue_max; // +node_queue_max: consecutive node-queue messages before the PE's own work gets a turn (both schedulers)
 int backend_poll_thread;
 
+// See converse.h. Written only by ConverseCleanup, just before its jump.
+extern "C" {
+int _Cmi_rescalePass = 0;
+}
+
+#if CMK_SHRINK_EXPAND
+// This run may rescale. Set by ConverseInitRescalable.
+bool _Cmi_rescalable = false;
+#endif
+
 void (*CmiTraceFn)(char **argv) = nullptr;
 void (*CmiIsomallocInitFn)(char **argv) = nullptr;
 
@@ -188,6 +198,33 @@ void CldModuleInit(char **);
 // PE LOCALS that need global access sometimes
 static ConverseQueue<void *> **Cmi_queues; // array of queue pointers
 static ConverseQueue<void *> **Cmi_urgentQueues; // per-PE, polled before every other queue
+
+#if CMK_SHRINK_EXPAND
+// Handler replay on a survivor pass, per rank. See doc/internals/rescale.md,
+// "Handler registration replay".
+// The function each slot was registered with; null for a slot made by
+// CmiNumberHandler alone.
+static std::vector<void *> **Cmi_handlerRegisteredFn;
+// The index the next registration gets on a survivor pass; -1 outside one.
+static int *Cmi_handlerReplayNext;
+// The table size when the first pass's start function returned.
+static int *Cmi_handlerStartupCount;
+
+// Per rank, in a rescalable run: a copy of the arguments made just before the
+// first pass's start function, the argv the current pass gave it, and the
+// handler table size at that point.
+static char ***Cmi_startArgv;
+static char ***Cmi_passArgv;
+static int *Cmi_handlerStartBase;
+
+// Set when this PE's start function returns, cleared at the start of a
+// survivor pass. ConverseCleanup refuses a cut while it is clear.
+thread_local bool _Cmi_startFnReturned = false;
+
+// Exit has started on this process (CmiExitHandler or ConverseExit). Every PE
+// of the process may write it.
+std::atomic<bool> _Cmi_exitStarted{false};
+#endif
 
 // PE LOCALS
 // -1 until CmiInitState runs, so a thread that is not a PE never matches its
@@ -223,8 +260,46 @@ void CommLocalHandler(comm_backend::Status status) {
   CmiFree(const_cast<void *>(status.local_buf));
 }
 
+#if CMK_SHRINK_EXPAND
+// Converse messages this process handed to the backend for another process,
+// and Converse messages from another process that were queued here. Counted
+// only in a rescalable run; the rescale cut reads them.
+static std::atomic<long> Cmi_amSent{0};
+static std::atomic<long> Cmi_amArrived{0};
+#define CMI_COUNT_AM_SENT()                                                    \
+  do {                                                                         \
+    if (_Cmi_rescalable)                                                       \
+      Cmi_amSent.fetch_add(1, std::memory_order_relaxed);                      \
+  } while (0)
+
+// The same counts for an active message of another handler (CmiSignal).
+void CmiRescaleCountAmSent(void) { CMI_COUNT_AM_SENT(); }
+void CmiRescaleCountAmArrived(void) {
+  if (_Cmi_rescalable)
+    Cmi_amArrived.fetch_add(1, std::memory_order_relaxed);
+}
+
+void CmiRescaleAmCounts(long *sent, long *arrived) {
+  *sent = Cmi_amSent.load(std::memory_order_relaxed);
+  *arrived = Cmi_amArrived.load(std::memory_order_relaxed);
+}
+
+// Subtracts the counts this process read in the cut's final round. What
+// remains was counted after that read.
+void CmiRescaleSubtractAmCounts(long sent, long arrived) {
+  Cmi_amSent.fetch_sub(sent, std::memory_order_relaxed);
+  Cmi_amArrived.fetch_sub(arrived, std::memory_order_relaxed);
+}
+#else
+#define CMI_COUNT_AM_SENT() ((void)0)
+#endif
+
 void CommRemoteHandler(comm_backend::Status status) {
   CmiMessageHeader *header = (CmiMessageHeader *)status.local_buf;
+#if CMK_SHRINK_EXPAND
+  if (_Cmi_rescalable)
+    Cmi_amArrived.fetch_add(1, std::memory_order_relaxed);
+#endif
   int destPE = header->destPE;
   if (destPE == CmiMessageDestPENode) {
     CmiNodeQueue->push(const_cast<void *>(status.local_buf));
@@ -318,6 +393,9 @@ void converseRunPe(int rank, int everReturn) {
     CmiInitCPUTopology(CmiMyArgv);
     CmiIpcStartup();
   }
+#if CMK_SHRINK_EXPAND
+  CmiRescaleStartupCheck();
+#endif
 
   if (CmiTraceFn)
     CmiTraceFn(CmiMyArgv);
@@ -344,7 +422,19 @@ void converseRunPe(int rank, int everReturn) {
 
   if(!everReturn)
   {
+#if CMK_SHRINK_EXPAND
+    if (_Cmi_rescalable)
+      CmiRescaleSaveStart(CmiMyArgv);
+#endif
     Cmi_startfn(CmiGetArgc(CmiMyArgv), CmiMyArgv);
+#if CMK_SHRINK_EXPAND
+    if (_Cmi_rescalable) {
+      _Cmi_startFnReturned = true;
+      CmiHandlerCheckStartupReplay();
+      // again: the start function may have built a shared-memory pool
+      CmiRescaleStartupCheck();
+    }
+#endif
     if (Cmi_usched == 0) {
       CsdScheduler();
     }
@@ -390,6 +480,9 @@ static void CmiNodeTeardown(const char *caller) {
     for (int r = 0; r < CmiMyNodeSize(); r++) {
       delete Cmi_queues[r];
       delete CmiHandlerTable[r];
+#if CMK_SHRINK_EXPAND
+      delete Cmi_handlerRegisteredFn[r];
+#endif
     }
   }
   delete[] Cmi_queues;
@@ -398,6 +491,23 @@ static void CmiNodeTeardown(const char *caller) {
   Cmi_queues = nullptr;
   CmiNodeQueue = nullptr;
   CmiHandlerTable = nullptr;
+#if CMK_SHRINK_EXPAND
+  // The current pass's argv was freed before ConverseExit; the first pass's
+  // copy is freed here.
+  for (int r = 0; r < CmiMyNodeSize(); r++) CmiFreeArgs(Cmi_startArgv[r]);
+  delete[] Cmi_handlerRegisteredFn;
+  delete[] Cmi_handlerReplayNext;
+  delete[] Cmi_handlerStartupCount;
+  delete[] Cmi_startArgv;
+  delete[] Cmi_passArgv;
+  delete[] Cmi_handlerStartBase;
+  Cmi_handlerRegisteredFn = nullptr;
+  Cmi_handlerReplayNext = nullptr;
+  Cmi_handlerStartupCount = nullptr;
+  Cmi_startArgv = nullptr;
+  Cmi_passArgv = nullptr;
+  Cmi_handlerStartBase = nullptr;
+#endif
 }
 
 /* CmiSetExitHook (converse.h). Process-wide, so that it holds before
@@ -410,6 +520,14 @@ void CmiSetExitHook(CmiExitHookFn hook) { exitHook.store(hook); }
 //waits for all threads to call, then does cleanup on rank 0
 void ConverseExit(int exitcode)
 {
+#if CMK_SHRINK_EXPAND
+  // See doc/internals/rescale.md, "Exit against the cut".
+  if (CmiRescalePending())
+    CmiAbort("ConverseExit: reached with a rescale pending. One PE must "
+             "sequence exit and rescale: no exit until the survivor pass has "
+             "run, or withdraw the request first.\n");
+  _Cmi_exitStarted.store(true, std::memory_order_relaxed);
+#endif
   // increment number of PEs ready for exit
   std::atomic_fetch_add_explicit(&numPEsReadyForExit, 1, std::memory_order_release);
   // we need everyone to spin unlike old converse to be able to exit threads
@@ -433,6 +551,11 @@ void ConverseExit(int exitcode)
     comm_backend::flushSends(true);
     // participate in the global barrier (blocks until other nodes arrive)
     comm_backend::barrier();
+#if CMK_SHRINK_EXPAND
+    // joins the cut's allreduce with a vote of 0; aborts if a process is cutting
+    if (_Cmi_rescalable)
+      CmiRescaleExitVote();
+#endif
     // let other local threads know barrier has completed
     barrier_done.store(1, std::memory_order_release);
   } else {
@@ -601,8 +724,18 @@ static void CmiJoinPeThreads() {
 // argument form: ./prog +pe <N>
 // TODO: this function need error checking
 // TODO: the input parsing, cmi_arg parsing is not done/robust
+#if CMK_SHRINK_EXPAND
+static void ConverseInitSurvivor(CmiStartFn fn);
+#endif
+
 void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
                   int initret) {
+#if CMK_SHRINK_EXPAND
+  if (_Cmi_rescalePass > 0) {
+    ConverseInitSurvivor(fn);
+    return;
+  }
+#endif
   // Opt-in glibc malloc tuning. The flag is parsed on every platform so it
   // never reaches the application's argv; it has an effect only with glibc.
   bool glibcTunedMalloc = CmiGetArgFlagDesc(
@@ -759,6 +892,24 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
 #endif
   }
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
+#if CMK_SHRINK_EXPAND
+  // A rescalable run has one PE per process. See doc/internals/rescale.md,
+  // "The resume path".
+  if (_Cmi_rescalable && Cmi_mynodesize != 1) {
+    if (Cmi_mynode == 0)
+      fprintf(stderr,
+              "Error: a rescalable run (ConverseInitRescalable, shrink/expand) "
+              "needs one PE per process, and this one has %d PEs per process. "
+              "Start it with +ppn 1, or +pe equal to the number of processes. "
+              "Several PEs per process is a later phase of shrink/expand.\n",
+              Cmi_mynodesize);
+    comm_backend::exit();
+    CmiExitHookFn hook = exitHook.load();
+    if (hook != nullptr)
+      hook(1);
+    exit(1);
+  }
+#endif
   // register am handlers
   g_amHandler = comm_backend::registerAmHandler(CommRemoteHandler);
   // regions and counters: the counter table and the attachment table
@@ -834,6 +985,18 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   Cmi_urgentQueues = new ConverseQueue<void *> *[Cmi_mynodesize];
   CmiHandlerTable = new std::vector<CmiHandlerInfo> *[Cmi_mynodesize];
   CmiNodeQueue = new ConverseNodeQueue<void *>();
+#if CMK_SHRINK_EXPAND
+  Cmi_handlerRegisteredFn = new std::vector<void *> *[Cmi_mynodesize]();
+  Cmi_handlerReplayNext = new int[Cmi_mynodesize];
+  Cmi_handlerStartupCount = new int[Cmi_mynodesize];
+  Cmi_startArgv = new char **[Cmi_mynodesize]();
+  Cmi_passArgv = new char **[Cmi_mynodesize]();
+  Cmi_handlerStartBase = new int[Cmi_mynodesize]();
+  for (int r = 0; r < Cmi_mynodesize; r++) {
+    Cmi_handlerReplayNext[r] = -1;
+    Cmi_handlerStartupCount[r] = 0;
+  }
+#endif
 
   //register queues
   //Node-level registration: an alternative to the per-PE registration done by
@@ -854,6 +1017,73 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   //run rank 0 on main thread
   converseRunPe(0, Cmi_initret);
 }
+
+#if CMK_SHRINK_EXPAND
+// Called by converseRunPe just before the first pass's start function: saves a
+// copy of the arguments and the handler table size.
+void CmiRescaleSaveStart(char **argv) {
+  const int rank = CmiMyRank();
+  if (_Cmi_rescalePass != 0) return;
+  Cmi_startArgv[rank] = CmiCopyArgs(argv);
+  Cmi_passArgv[rank] = argv;
+  Cmi_handlerStartBase[rank] = (int)CmiGetHandlerTable()->size();
+}
+
+// A PE's survivor pass: resets the PE's place in the job and its scheduler
+// state, then runs the start function and the scheduler. It does not repeat
+// the per-PE initialization of converseRunPe. See doc/internals/rescale.md,
+// "The resume path".
+static void converseResumePe(int rank) {
+  // the PE's place in the job
+  Cmi_state.pe = Cmi_nodestart + rank;
+  Cmi_state.rank = rank;
+  Cmi_state.node = Cmi_mynode;
+  Cmi_myrank = rank;
+  CmiSetIdle(false);
+  CmiSetIdleTime(0.0);
+  // clear a stop requested of the scheduler loop the cut left
+  Cmi_state.stopFlag = 0;
+  CpvAccess(interopExitFlag) = 0;
+  // registrations replay from the first pass's start index
+  Cmi_handlerReplayNext[rank] = Cmi_handlerStartBase[rank];
+  // free the previous pass's copy of the arguments and make a new one
+  CmiFreeArgs(Cmi_passArgv[rank]);
+  char **argv = CmiCopyArgs(Cmi_startArgv[rank]);
+  Cmi_passArgv[rank] = argv;
+  _Cmi_startFnReturned = false;
+  CmiNodeBarrier();
+
+  Cmi_startfn(CmiGetArgc(argv), argv);
+  _Cmi_startFnReturned = true;
+  CmiHandlerCheckStartupReplay();
+  CsdScheduler();
+  // as converseRunPe does before ConverseExit
+  CmiFreeArgs(argv);
+  Cmi_passArgv[rank] = nullptr;
+  ConverseExit();
+}
+
+// ConverseInit on a survivor pass: sets the process's place in the job and
+// runs rank 0's survivor pass. Everything else ConverseInit set up is kept.
+// See doc/internals/rescale.md, "The resume path".
+static void ConverseInitSurvivor(CmiStartFn fn) {
+  Cmi_npes = Cmi_mynodesize * Cmi_numnodes;
+  Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
+  // one partition: a run with several cannot rescale
+  _Cmi_numnodes_global = Cmi_numnodes;
+  _Cmi_mynode_global = Cmi_mynode;
+  _Cmi_numpes_global = Cmi_npes;
+  Cmi_nodestartGlobal = _Cmi_mynode_global * Cmi_mynodesize;
+  Cmi_startfn = fn;
+  if (Cmi_mynode == 0)
+    CmiPrintf("Reconverse> Rescale %d: continuing with %d %s, %d %s\n",
+              _Cmi_rescalePass, Cmi_numnodes,
+              Cmi_numnodes == 1 ? "process" : "processes", Cmi_npes,
+              Cmi_npes == 1 ? "PE" : "PEs");
+  // one PE per process: rank 0 is this thread
+  converseResumePe(0);
+}
+#endif
 
 // CMI STATE
 CmiState *CmiGetState(void) { return &Cmi_state; };
@@ -883,6 +1113,9 @@ void CmiInitState(int rank) {
   Cmi_queues[Cmi_myrank] = queue;
   Cmi_urgentQueues[Cmi_myrank] = urgentQueue;
   CmiHandlerTable[Cmi_myrank] = handlerTable;
+#if CMK_SHRINK_EXPAND
+  Cmi_handlerRegisteredFn[Cmi_myrank] = new std::vector<void *>();
+#endif
 
   // random
   CrnInit();
@@ -978,6 +1211,9 @@ void CmiNumberHandler(int n, CmiHandler h) {
   CmiHandlerInfo newEntry;
   newEntry.hdlr = h;
   newEntry.userPtr = nullptr;
+#if CMK_SHRINK_EXPAND
+  CmiCheckNumberedHandler(n);
+#endif
   if (n >= CmiGetHandlerTable()->size()) {
     CmiGetHandlerTable()->resize(n + 1);
   }
@@ -988,6 +1224,9 @@ void CmiNumberHandlerEx(int n, CmiHandlerEx h, void *userPtr) {
   CmiHandlerInfo newEntry;
   newEntry.exhdlr = h;
   newEntry.userPtr = userPtr;
+#if CMK_SHRINK_EXPAND
+  CmiCheckNumberedHandler(n);
+#endif
   if (n >= CmiGetHandlerTable()->size()) {
     CmiGetHandlerTable()->resize(n + 1);
   }
@@ -1180,6 +1419,7 @@ void CmiSyncSendAndFreeNoPersistent(int destPE, int messageSize, void *msg) {
                                    msg)) {
     // Not a peer process on this host, or too big for the pool: over the
     // network it goes.
+    CMI_COUNT_AM_SENT();
     comm_backend::issueAm(CmiNodeToGlobal(destNode), msg, messageSize,
                           MRFIELD(msg), CommLocalHandler, g_amHandler,
                           nullptr); // Commlocalhandler will free msg
@@ -1213,6 +1453,7 @@ void CmiInterSyncSendAndFree(int destPE, int partition, int messageSize,
      Running it through node_lToGTranslate again would add the destination
      partition's node prefix a second time. */
   int destNode = CmiNodeOf(globalDestPE);
+  CMI_COUNT_AM_SENT();
   comm_backend::issueAm(destNode, msg, messageSize, MRFIELD(msg),
                         CommLocalHandler, g_amHandler, nullptr);
 }
@@ -1248,24 +1489,93 @@ void CmiExit(int status) // note: status isn't being used meaningfully
 }
 
 // HANDLER TOOLS
-int CmiRegisterHandler(CmiHandler h) {
-  // add handler to vector
-  std::vector<CmiHandlerInfo> *handlerVector = CmiGetHandlerTable();
 
-  handlerVector->push_back({h, nullptr});
+// Adds entry to this PE's handler table and returns its index. fn is the
+// handler function.
+static int CmiRegisterHandlerEntry(const CmiHandlerInfo &entry, void *fn) {
+  std::vector<CmiHandlerInfo> *handlerVector = CmiGetHandlerTable();
+#if CMK_SHRINK_EXPAND
+  const int rank = CmiMyRank();
+  std::vector<void *> &registeredFn = *Cmi_handlerRegisteredFn[rank];
+  int &next = Cmi_handlerReplayNext[rank];
+  if (next >= 0) {
+    // Survivor pass: the registration takes the next index of the replay. It
+    // aborts if the first pass registered a different function there.
+    const int idx = next++;
+    if (idx < Cmi_handlerStartupCount[rank]) {
+      void *was = idx < (int)registeredFn.size() ? registeredFn[idx] : nullptr;
+      if (was != fn)
+        CmiAbort("CmiRegisterHandler: on survivor pass %d after a rescale, "
+                 "registration %d of the start function (handler index %d) "
+                 "is of a different function (%p) than on the first pass "
+                 "(%p). Every layer must repeat its handler registrations in "
+                 "the order of the first pass, so that the indices match "
+                 "those of a process that starts now.\n",
+                 _Cmi_rescalePass, idx - Cmi_handlerStartBase[rank] + 1, idx,
+                 fn, was);
+      (*handlerVector)[idx] = entry;
+      return idx;
+    }
+    // past the first pass's start-function registrations: appended
+  }
+  handlerVector->push_back(entry);
+  registeredFn.resize(handlerVector->size(), nullptr);
+  registeredFn.back() = fn;
+#else
+  (void)fn;
+  handlerVector->push_back(entry);
+#endif
   return handlerVector->size() - 1;
+}
+
+int CmiRegisterHandler(CmiHandler h) {
+  CmiHandlerInfo newEntry;
+  newEntry.hdlr = h;
+  newEntry.userPtr = nullptr;
+  return CmiRegisterHandlerEntry(newEntry, (void *)h);
 }
 
 int CmiRegisterHandlerEx(CmiHandlerEx h, void *userPtr) {
-  // add handler to vector
-  std::vector<CmiHandlerInfo> *handlerVector = CmiGetHandlerTable();
-
   CmiHandlerInfo newEntry;
   newEntry.exhdlr = h;
   newEntry.userPtr = userPtr;
-  handlerVector->push_back(newEntry);
-  return handlerVector->size() - 1;
+  return CmiRegisterHandlerEntry(newEntry, (void *)h);
 }
+
+#if CMK_SHRINK_EXPAND
+// In a rescalable run, aborts unless n is an index that CmiRegisterHandler
+// returned.
+void CmiCheckNumberedHandler(int n) {
+  if (_Cmi_rescalable && n >= (int)CmiGetHandlerTable()->size())
+    CmiAbort("CmiNumberHandler(%d): in a rescalable run, CmiNumberHandler "
+             "may only repoint an index that CmiRegisterHandler returned "
+             "(this PE has %d)\n",
+             n, (int)CmiGetHandlerTable()->size());
+}
+
+// Called when the start function returns, in a rescalable run. The first pass
+// records the handler count. A survivor pass ends the replay, and aborts if
+// it registered fewer handlers than the first pass.
+void CmiHandlerCheckStartupReplay(void) {
+  const int rank = CmiMyRank();
+  const int now = (int)CmiGetHandlerTable()->size();
+  if (_Cmi_rescalePass == 0 || Cmi_handlerReplayNext[rank] < 0) {
+    Cmi_handlerStartupCount[rank] = now;
+    return;
+  }
+  const int replayed = Cmi_handlerReplayNext[rank];
+  Cmi_handlerReplayNext[rank] = -1;
+  // the counts printed are of the start function's registrations
+  const int base = Cmi_handlerStartBase[rank];
+  if (replayed < Cmi_handlerStartupCount[rank])
+    CmiAbort("CmiRegisterHandler: on survivor pass %d after a rescale, PE %d "
+             "registered %d handlers by the end of its start function, and "
+             "%d on the first pass. Every layer must repeat its handler "
+             "registrations on a survivor pass.\n",
+             _Cmi_rescalePass, CmiMyPe(), replayed - base,
+             Cmi_handlerStartupCount[rank] - base);
+}
+#endif
 
 //decrement to enqueue
 
@@ -1375,6 +1685,14 @@ static void runAbortFlush();
 
 void CmiExitHandler(void *msg) {
   int status = static_cast<CmiExitMsg *>(msg)->status;
+#if CMK_SHRINK_EXPAND
+  if (status != 1 && CmiRescalePending())
+    CmiAbort("CmiExit: the exit message arrived while a rescale is pending on "
+             "this process. One PE must sequence exit and rescale: no exit "
+             "until the survivor pass has run, or withdraw the request "
+             "first.\n");
+  _Cmi_exitStarted.store(true, std::memory_order_relaxed);
+#endif
 
   // CmiExit(1): every PE aborts.
   if (status == 1) {
@@ -1408,6 +1726,7 @@ void CmiSyncNodeSendAndFree(unsigned int destNode, unsigned int size,
     CmiNodeQueue->push(msg);
   } else if (!CmiIpcTrySendAndFree(destNode, cmi::ipc::nodeDatagram, size,
                                    msg)) {
+    CMI_COUNT_AM_SENT();
     comm_backend::issueAm(CmiNodeToGlobal(destNode), msg, size, MRFIELD(msg),
                           CommLocalHandler, g_amHandler, nullptr);
   }
@@ -1434,6 +1753,7 @@ void CmiInterSyncNodeSendAndFree(int destNode, int partition, int messageSize,
   // not my partition, use comm backend
   int globalDestNode = CmiGetNodeGlobal(destNode, partition);
   header->destPE = CmiMessageDestPENode;
+  CMI_COUNT_AM_SENT();
   comm_backend::issueAm(globalDestNode, msg, messageSize, MRFIELD(msg),
                         CommLocalHandler, g_amHandler, nullptr);
 }

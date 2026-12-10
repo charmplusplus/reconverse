@@ -29,6 +29,7 @@
 #include "hwloc.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <queue>
 #include <utility>
@@ -761,6 +762,20 @@ void CmiInitCPUAffinity(char **argv) {
     if (pemap != NULL) pemap_logical_flag = check_logical_indices(&pemap);
     show_affinity_flag = CmiGetArgFlagDesc(argv,"+showcpuaffinity", "print cpu affinity");
     CmiAssignOnce(&cpuPhyNodeAffinityRecvHandlerIdx, CmiRegisterHandler((CmiHandler)cpuPhyNodeAffinityRecvHandler));
+    // A survivor pass keeps the first pass's binding. It calls
+    // CmiInitCPUTopology only if the first pass called it here. See
+    // doc/internals/rescale.md, "Topology on a no-op rescale".
+    // Every PE of the process may write it.
+    static std::atomic<bool> gatheredTopology{false};
+    if (_Cmi_rescalePass > 0) {
+      if (gatheredTopology.load(std::memory_order_relaxed))
+        CmiInitCPUTopology(argv);
+      if (show_affinity_flag && CmiMyPe() == 0)
+        CmiPrintf("Reconverse> Rescale %d: cpu affinity kept from the first "
+                  "pass\n", _Cmi_rescalePass);
+      CmiNodeAllBarrier();
+      return;
+    }
     // setting default affinity (always needed, not the same as setting cpu affinity)
     int done = 0;
     CmiNodeAllBarrier();
@@ -794,7 +809,10 @@ void CmiInitCPUAffinity(char **argv) {
            pemap_logical_flag ? "logical indices" : "OS indices", pemap);
     }
     // If no pemap provided (+setcpuaffinity) make sure topology is ready
-    if (pemap == NULL) CmiInitCPUTopology(argv);
+    if (pemap == NULL) {
+      CmiInitCPUTopology(argv);
+      gatheredTopology.store(true, std::memory_order_relaxed);
+    }
     // if a pemap is provided
     if (pemap != NULL){
       int mycore = search_pemap(pemap, CmiMyPeGlobal());
