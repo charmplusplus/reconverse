@@ -267,6 +267,13 @@ static std::atomic<long> Cmi_amArrived{0};
       Cmi_amSent.fetch_add(1, std::memory_order_relaxed);                      \
   } while (0)
 
+// The same counts for an active message of another handler (CmiSignal).
+void CmiRescaleCountAmSent(void) { CMI_COUNT_AM_SENT(); }
+void CmiRescaleCountAmArrived(void) {
+  if (_Cmi_rescalable)
+    Cmi_amArrived.fetch_add(1, std::memory_order_relaxed);
+}
+
 void CmiRescaleAmCounts(long *sent, long *arrived) {
   *sent = Cmi_amSent.load(std::memory_order_relaxed);
   *arrived = Cmi_amArrived.load(std::memory_order_relaxed);

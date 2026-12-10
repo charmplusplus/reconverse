@@ -23,14 +23,14 @@ The pieces are in these files:
 
 Each process counts two numbers, in `src/convcore.cpp`:
 
-- `Cmi_amSent`: Converse messages it handed to the backend for another process. The count is taken at the four places that call `comm_backend::issueAm`: `CmiSyncSendAndFreeNoPersistent`, `CmiInterSyncSendAndFree`, `CmiSyncNodeSendAndFree` and `CmiInterSyncNodeSendAndFree`.
-- `Cmi_amArrived`: Converse messages from another process, counted in `CommRemoteHandler` when the message is queued.
+- `Cmi_amSent`: active messages it handed to the backend for another process. The count is taken at the five places that call `comm_backend::issueAm`: `CmiSyncSendAndFreeNoPersistent`, `CmiInterSyncSendAndFree`, `CmiSyncNodeSendAndFree` and `CmiInterSyncNodeSendAndFree` in `src/convcore.cpp`, and `CmiSignal` in `src/conv-region.cpp`, which sends through its own handler (`g_signalAm`), through `CmiRescaleCountAmSent`.
+- `Cmi_amArrived`: active messages from another process, counted in `CommRemoteHandler` when the message is queued, and in `signalAmHandler` (through `CmiRescaleCountAmArrived`) before it applies the signal.
 
 Both are counted only in a rescalable run (`_Cmi_rescalable`).
 
 A completed send means that the backend handed the message to the network, not that it arrived. A barrier after `flushSends` therefore does not show that nothing is in flight. The counts do: when the job's sums of sent and arrived messages are equal, every message sent between processes has arrived.
 
-A message counts as arrived when it is queued, not when it runs. The survivor pass keeps the queues, so a message queued during the cut runs after the cut.
+A message counts as arrived when it is queued, not when it runs (a signal is applied when it arrives). The survivor pass keeps the queues, so a message queued during the cut runs after the cut.
 
 ### Flush rounds
 
