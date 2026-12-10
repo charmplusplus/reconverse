@@ -18,44 +18,49 @@
 //   CmiPhysicalRank) do not change;
 // - a Cpv variable set on the first pass keeps its value;
 // - the resume hook ran once per rescale, with the pass about to start;
-// - probes. Each message carries the pass it was sent in. Before each cut a
-//   PE sends one probe into each local queue (its own queue, the urgent
-//   queue, the node queue, the node priority queue), one to each neighbour,
-//   and one that is forwarded 2P times. Each local probe runs once per
-//   rescale, after its cut, and may run after a later cut: the scheduler
-//   serves the thread queue, where tokens and the next arm message land,
-//   before the priority and node queues. Neighbour and forwarded probes run
+// - probes. Each message carries the pass it was sent in. Before each rescale
+//   point a PE sends one probe into each local queue (its own queue, the
+//   urgent queue, the node queue, the node priority queue), one to each
+//   neighbour, and one that is forwarded 2P times. Each local probe runs once
+//   per rescale, after its rescale point, and may run after a later one: the
+//   scheduler serves the thread queue, where tokens and the next arm message
+//   land, before the priority and node queues. Neighbour and forwarded probes run
 //   once per PE and rescale. With P > 1, at least one neighbour probe per
-//   rescale runs after the cut;
-// - a timer set just before each cut fires once, after it.
+//   rescale runs after the rescale point;
+// - a timer set just before each rescale point fires once, after it.
 // PE 0 prints "rescale_noop: PASS". Rank 0 of each process prints
 // "rescale_noop: exit hook, status S, pass N" from the exit hook, which
 // ConverseExit calls after its exit vote and the node teardown.
 //
 // Modes (at most one):
 //   -reduce            every PE contributes to a CmiReduce just before the
-//                      cut. With P > 1 each cut is postponed once, and PE 0
-//                      retries it when the reduction's result arrives.
-//   -cutcheck          a check registered with CmiRescaleSetCutCheck. On the
-//                      last PE it reports an OPEN entry on the first attempt
-//                      of each rescale and an unequal PAIR on the second, so
-//                      every rescale is postponed twice and then taken. Each
-//                      PE retries from a message to itself.
+//                      rescale point. With P > 1 each rescale point is
+//                      postponed once, and PE 0 retries it when the
+//                      reduction's result arrives.
+//   -pointcheck        a check registered with CmiRescaleSetPointCheck. On
+//                      the last PE it reports an OPEN entry on the first
+//                      attempt of each rescale and an unequal PAIR on the
+//                      second, so every rescale is postponed twice and then
+//                      carried out. Each PE retries from a message to
+//                      itself.
 // Expected to abort, each with its own message (see CMakeLists.txt):
 //   -wrongreg          the survivor pass registers a different first handler
 //   -skipreg           the survivor pass skips its last registration
 //   -exitwhilepending  PE 0 calls CmiExit with the rescale pending
-//   -armInThread       the cut is called from a user-level thread
-//   -armInCcd          the cut is called from a one-shot Ccd callback
+//   -armInThread       the rescale point is called from a user-level thread
+//   -armInCcd          the rescale point is called from a one-shot Ccd
+//                      callback
 //                      (CcdPROCESSOR_BEGIN_IDLE)
 //   -latereg           the first pass registers a handler after its start
 //                      function (in the arm action), and each survivor pass
 //                      registers one more handler in its start function than
 //                      the first pass did; that one must be appended, after
 //                      the late one, without an abort
-//   -cutInStart        the cut is called from a handler that CsdSchedulePoll
-//                      runs inside the first pass's start function
-//   -exitrace          (P >= 2) the last PE exits while the others cut
+//   -pointInStart      the rescale point is called from a handler that
+//                      CsdSchedulePoll runs inside the first pass's start
+//                      function
+//   -exitrace          (P >= 2) the last PE exits while the others are at
+//                      the rescale point
 
 #include "converse.h"
 
@@ -109,17 +114,17 @@ struct NoteMsg {
   int postponed;
   int timerRuns;
   long crossedTokens;
-  double cutMs;
+  double pointMs;
   long runs[kKinds];
-  long afterCut[kKinds];
+  long afterPoint[kKinds];
 };
 
 enum { kReady, kDone, kStats };
 enum { kMaxRescales = 16 };
 enum { kHandlers = 8 };
 
-enum Mode { kPlain, kReduce, kCutCheck, kWrongReg, kSkipReg,
-            kExitWhilePending, kArmInThread, kArmInCcd, kCutInStart,
+enum Mode { kPlain, kReduce, kPointCheck, kWrongReg, kSkipReg,
+            kExitWhilePending, kArmInThread, kArmInCcd, kPointInStart,
             kLateReg, kExitRace };
 
 // The resume hook's calls and the last pass it was given.
@@ -140,19 +145,19 @@ struct PeState {
   double lastTime = 0;   // the latest CmiWallTimer reading
   double initTime = 0;   // CmiInitTime on the first pass
   double armTime = 0;    // CmiWallTimer at the last arm
-  double maxCutMs = 0;   // longest arm-to-resume time
+  double maxPointMs = 0; // longest arm-to-resume time
   int handlers[kHandlers] = {0}; // first-pass indices
   int numPes = 0;
   int physNodes = 0, physRank = 0;
   std::vector<int> physNodeOf;
   bool doneSent = false;
   int postponed = 0;
-  int attempt = 0; // cut attempts in the current rescale
+  int attempt = 0; // ConverseCleanup calls in the current rescale
   int timerRuns = 0;
   int lateH = -1; // -latereg: the index the first pass's late handler got
   long crossedTokens = 0;
   long runs[kKinds] = {0};
-  long afterCut[kKinds] = {0};
+  long afterPoint[kKinds] = {0};
   // PE 0 only
   int lastArmed = 0;     // rescales armed so far
   int ready[kMaxRescales + 1] = {0};
@@ -161,9 +166,9 @@ struct PeState {
   bool collecting = false;
   int stats = 0;
   int statErrors = 0;
-  double statCutMs = 0;
+  double statPointMs = 0;
   long sumRuns[kKinds] = {0};
-  long sumAfterCut[kKinds] = {0};
+  long sumAfterPoint[kKinds] = {0};
 };
 CpvDeclare(PeState *, st);
 
@@ -195,10 +200,10 @@ void sendNote(int kind, PeState *s) {
   m->postponed = s->postponed;
   m->timerRuns = s->timerRuns;
   m->crossedTokens = s->crossedTokens;
-  m->cutMs = s->maxCutMs;
+  m->pointMs = s->maxPointMs;
   for (int k = 0; k < kKinds; k++) {
     m->runs[k] = s->runs[k];
-    m->afterCut[k] = s->afterCut[k];
+    m->afterPoint[k] = s->afterPoint[k];
   }
   CmiSyncSendAndFree(0, sizeof(NoteMsg), m);
 }
@@ -230,15 +235,15 @@ void probeHandler(void *vmsg) {
     return;
   }
   s->runs[m->kind]++;
-  if (m->sentPass < CmiRescalePass()) s->afterCut[m->kind]++;
+  if (m->sentPass < CmiRescalePass()) s->afterPoint[m->kind]++;
   CmiFree(m);
 }
 
 void timerFn(void *arg, double) {
   PeState *s = CpvAccess(st);
-  // set on pass `arg` just before its cut; it must fire after that cut
+  // set on pass `arg` just before its rescale point; it must fire after it
   if ((int)(intptr_t)arg >= CmiRescalePass())
-    fail(s, "timer fired before its cut", (int)(intptr_t)arg,
+    fail(s, "timer fired before its rescale point", (int)(intptr_t)arg,
          CmiRescalePass());
   s->timerRuns++;
 }
@@ -253,9 +258,9 @@ void *mergeRed(int *size, void *local, void **remote, int n) {
   return l;
 }
 
-// -cutcheck: the last PE reports an open entry on attempt 1 and an unequal
+// -pointcheck: the last PE reports an open entry on attempt 1 and an unequal
 // pair on attempt 2.
-void cutCheck(long *v) {
+void pointCheck(long *v) {
   PeState *s = CpvAccess(st);
   const bool last = CmiMyPe() == CmiNumPes() - 1;
   v[0] = last && s->attempt == 1; // test-open
@@ -263,12 +268,13 @@ void cutCheck(long *v) {
   v[2] = 0;                       // test-pair, done
 }
 
-// Calls the cut and counts a postponement. Any other return is an error.
-void cut(PeState *s) {
+// Calls the rescale point and counts a postponement. Any other return is an
+// error.
+void rescalePoint(PeState *s) {
   s->attempt++;
   if (ConverseCleanup() == CMI_RESCALE_POSTPONED) {
     s->postponed++;
-    if (s->mode == kCutCheck) {
+    if (s->mode == kPointCheck) {
       CmiMessageHeader *r =
           (CmiMessageHeader *)CmiAlloc(sizeof(CmiMessageHeader));
       CmiSetHandler(r, retryH);
@@ -310,8 +316,8 @@ void armAction(void *) {
     r->count = 1;
     r->mixed = 0;
     CmiReduce(r, sizeof(RedMsg), mergeRed);
-  } else if (s->mode != kCutCheck) {
-    // (-cutcheck sends no probes: a local probe could run between attempts)
+  } else if (s->mode != kPointCheck) {
+    // (-pointcheck sends no probes: a local probe could run between attempts)
     const int P = CmiNumPes(), me = CmiMyPe();
     for (int k = kSelf; k < kLocalKinds; k++) sendProbe(k, me);
     sendProbe(kLeft, (me + P - 1) % P);
@@ -319,7 +325,7 @@ void armAction(void *) {
     sendProbe(kFwd, (me + 1) % P);
     CcdCallFnAfter(timerFn, (void *)(intptr_t)CmiRescalePass(), 1.0);
   }
-  cut(s);
+  rescalePoint(s);
 }
 
 void armHandler(void *vmsg) {
@@ -342,7 +348,7 @@ void armHandler(void *vmsg) {
 
 void stopHandler(void *vmsg) {
   CmiFree(vmsg);
-  CsdExitScheduler(); // this process exits while the others cut
+  CsdExitScheduler(); // this process exits while the others are at the point
 }
 
 // PE 0: starts rescale k (k = 0, 1, ...) once every PE has finished pass k's
@@ -388,7 +394,7 @@ void redResultHandler(void *vmsg) {
          m->count);
   s->redDone++;
   CmiFree(m);
-  // retry the postponed cut on every PE, from a separate handler
+  // retry the postponed rescale point on every PE, from a separate handler
   CmiMessageHeader *r = (CmiMessageHeader *)CmiAlloc(sizeof(CmiMessageHeader));
   CmiSetHandler(r, retryH);
   CmiSyncBroadcastAllAndFree(sizeof(CmiMessageHeader), r);
@@ -396,8 +402,8 @@ void redResultHandler(void *vmsg) {
 
 void retryHandler(void *vmsg) {
   CmiFree(vmsg);
-  if (!CmiRescalePending()) return; // one process: the cut was not postponed
-  cut(CpvAccess(st));
+  if (!CmiRescalePending()) return; // one process: it was not postponed
+  rescalePoint(CpvAccess(st));
 }
 
 void maybeDone(PeState *s) {
@@ -443,22 +449,22 @@ void tokenHandler(void *vmsg) {
     CmiFree(m);
   }
   maybeDone(s);
-  maybeArm(s); // last: it may take the cut
+  maybeArm(s); // last: it may reach the rescale point
 }
 
 void finish(PeState *s) {
   const int P = CmiNumPes(), R = s->rescales;
-  if (s->mode != kReduce && s->mode != kCutCheck) {
+  if (s->mode != kReduce && s->mode != kPointCheck) {
     for (int k = kLeft; k < kKinds; k++)
       if (s->sumRuns[k] != (long)P * R) {
         CmiPrintf("rescale_noop: %ld %s probes ran, expected %ld\n",
                   s->sumRuns[k], kKindName[k], (long)P * R);
         s->statErrors++;
       }
-    if (P > 1 && s->sumAfterCut[kLeft] + s->sumAfterCut[kRight] < R) {
-      CmiPrintf("rescale_noop: only %ld neighbour probes crossed a cut, "
-                "expected at least %d\n",
-                s->sumAfterCut[kLeft] + s->sumAfterCut[kRight], R);
+    if (P > 1 && s->sumAfterPoint[kLeft] + s->sumAfterPoint[kRight] < R) {
+      CmiPrintf("rescale_noop: only %ld neighbour probes crossed a rescale "
+                "point, expected at least %d\n",
+                s->sumAfterPoint[kLeft] + s->sumAfterPoint[kRight], R);
       s->statErrors++;
     }
   }
@@ -467,10 +473,10 @@ void finish(PeState *s) {
   CmiPrintf("rescale_noop: PASS (%d processes, %d tokens x %d hops, %d "
             "rescales%s, longest arm-to-resume %.3f ms)\n",
             P, s->tokens, s->hops, R,
-            s->mode == kReduce     ? ", each postponed by a reduction first"
-            : s->mode == kCutCheck ? ", each postponed twice by the cut check"
-                                   : "",
-            s->statCutMs);
+            s->mode == kReduce       ? ", each postponed by a reduction first"
+            : s->mode == kPointCheck ? ", each postponed twice by the check"
+                                     : "",
+            s->statPointMs);
   CmiExit(0);
 }
 
@@ -486,39 +492,41 @@ void checkStats(PeState *s, NoteMsg *m) {
     CmiPrintf("rescale_noop: PE %d is on pass %d, not %d\n", m->pe, m->pass, R);
     bad++;
   }
-  if (s->mode == kReduce || s->mode == kCutCheck) {
-    const int want = s->mode == kCutCheck ? 2 * R : CmiNumPes() > 1 ? R : 0;
+  if (s->mode == kReduce || s->mode == kPointCheck) {
+    const int want = s->mode == kPointCheck ? 2 * R : CmiNumPes() > 1 ? R : 0;
     if (m->postponed != want) {
-      CmiPrintf("rescale_noop: PE %d had %d postponed cuts, expected %d\n",
+      CmiPrintf("rescale_noop: PE %d had %d postponed rescale points, "
+                "expected %d\n",
                 m->pe, m->postponed, want);
       bad++;
     }
   } else {
     if (m->postponed != 0) {
-      CmiPrintf("rescale_noop: PE %d had %d postponed cuts\n", m->pe,
-                m->postponed);
+      CmiPrintf("rescale_noop: PE %d had %d postponed rescale points\n",
+                m->pe, m->postponed);
       bad++;
     }
     for (int k = kSelf; k < kLocalKinds; k++)
-      if (m->runs[k] != R || m->afterCut[k] != R) {
+      if (m->runs[k] != R || m->afterPoint[k] != R) {
         CmiPrintf("rescale_noop: PE %d: %s probes ran %ld times, %ld after "
-                  "the cut; expected %d and %d\n",
-                  m->pe, kKindName[k], m->runs[k], m->afterCut[k], R, R);
+                  "the rescale point; expected %d and %d\n",
+                  m->pe, kKindName[k], m->runs[k], m->afterPoint[k], R, R);
         bad++;
       }
     if (m->timerRuns != R) {
-      CmiPrintf("rescale_noop: PE %d: the cut timer fired %d times, not %d\n",
+      CmiPrintf("rescale_noop: PE %d: the rescale-point timer fired %d times, "
+                "not %d\n",
                 m->pe, m->timerRuns, R);
       bad++;
     }
   }
   for (int k = 0; k < kKinds; k++) {
     s->sumRuns[k] += m->runs[k];
-    s->sumAfterCut[k] += m->afterCut[k];
+    s->sumAfterPoint[k] += m->afterPoint[k];
   }
-  if (m->cutMs > s->statCutMs) s->statCutMs = m->cutMs;
-  CmiPrintf("rescale_noop: PE %d: %ld tokens crossed a cut\n", m->pe,
-            m->crossedTokens);
+  if (m->pointMs > s->statPointMs) s->statPointMs = m->pointMs;
+  CmiPrintf("rescale_noop: PE %d: %ld tokens crossed a rescale point\n",
+            m->pe, m->crossedTokens);
   s->statErrors += bad;
 }
 
@@ -530,7 +538,7 @@ void noteHandler(void *vmsg) {
     if (m->pass > kMaxRescales) fail(s, "ready for too late a pass", m->pass, 0);
     else s->ready[m->pass]++;
     CmiFree(m);
-    maybeArm(s); // last: it may take the cut
+    maybeArm(s); // last: it may reach the rescale point
     return;
   case kDone:
     s->doneCount++;
@@ -544,14 +552,14 @@ void noteHandler(void *vmsg) {
   CmiFree(m);
 }
 
-// Sends this PE's final numbers once the timer of the last cut has fired and
-// every local probe has run, or 10 s after the last arm.
+// Sends this PE's final numbers once the timer of the last rescale point has
+// fired and every local probe has run, or 10 s after the last arm.
 void sendStats(void *, double) {
   PeState *s = CpvAccess(st);
   bool waiting = s->timerRuns < CmiRescalePass();
   for (int k = kSelf; k < kLocalKinds; k++)
     if (s->runs[k] < CmiRescalePass()) waiting = true;
-  if (s->mode != kReduce && s->mode != kCutCheck && waiting &&
+  if (s->mode != kReduce && s->mode != kPointCheck && waiting &&
       CmiWallTimer() - s->armTime < 10.0) {
     CcdCallFnAfter(sendStats, NULL, 5.0);
     return;
@@ -572,13 +580,13 @@ void startFn(int argc, char **argv) {
 
   Mode mode = kPlain;
   if (CmiGetArgFlag(argv, "-reduce")) mode = kReduce;
-  if (CmiGetArgFlag(argv, "-cutcheck")) mode = kCutCheck;
+  if (CmiGetArgFlag(argv, "-pointcheck")) mode = kPointCheck;
   if (CmiGetArgFlag(argv, "-wrongreg")) mode = kWrongReg;
   if (CmiGetArgFlag(argv, "-skipreg")) mode = kSkipReg;
   if (CmiGetArgFlag(argv, "-exitwhilepending")) mode = kExitWhilePending;
   if (CmiGetArgFlag(argv, "-armInThread")) mode = kArmInThread;
   if (CmiGetArgFlag(argv, "-armInCcd")) mode = kArmInCcd;
-  if (CmiGetArgFlag(argv, "-cutInStart")) mode = kCutInStart;
+  if (CmiGetArgFlag(argv, "-pointInStart")) mode = kPointInStart;
   if (CmiGetArgFlag(argv, "-latereg")) mode = kLateReg;
   if (CmiGetArgFlag(argv, "-exitrace")) mode = kExitRace;
   argc = CmiGetArgc(argv);
@@ -602,10 +610,10 @@ void startFn(int argc, char **argv) {
   const int extraH =
       pass > 0 && mode == kLateReg ? CmiRegisterHandler(extraHandler) : -1;
 
-  if (mode == kCutCheck) {
-    static const int kinds[] = {CMI_RESCALE_CUT_OPEN, CMI_RESCALE_CUT_PAIR};
+  if (mode == kPointCheck) {
+    static const int kinds[] = {CMI_RESCALE_POINT_OPEN, CMI_RESCALE_POINT_PAIR};
     static const char *const names[] = {"test-open", "test-pair"};
-    CmiRescaleSetCutCheck(2, kinds, names, cutCheck);
+    CmiRescaleSetPointCheck(2, kinds, names, pointCheck);
   }
 
   CpvInitialize(PeState *, st);
@@ -642,8 +650,8 @@ void startFn(int argc, char **argv) {
     if (s == NULL)
       CmiAbort("rescale_noop: survivor pass %d lost the per-PE state\n", pass);
     checkTime(s);
-    const double cutMs = (CmiWallTimer() - s->armTime) * 1e3;
-    if (cutMs > s->maxCutMs) s->maxCutMs = cutMs;
+    const double pointMs = (CmiWallTimer() - s->armTime) * 1e3;
+    if (pointMs > s->maxPointMs) s->maxPointMs = pointMs;
     if (CmiInitTime() != s->initTime) fail(s, "CmiInitTime changed", pass, 0);
     if (P != s->numPes) fail(s, "the number of PEs changed", P, s->numPes);
     for (int i = 0; i < kHandlers; i++)
@@ -665,7 +673,7 @@ void startFn(int argc, char **argv) {
         fail(s, "CmiPhysicalNodeID changed", pe, CmiPhysicalNodeID(pe));
     if (CmiMyPe() == 0)
       CmiPrintf("rescale_noop: pass %d, PE 0 resumed %.3f ms after its arm\n",
-                pass, cutMs);
+                pass, pointMs);
   }
 
   if (pass == 0) {
@@ -678,15 +686,17 @@ void startFn(int argc, char **argv) {
       CmiSyncSendAndFree(CmiMyPe(), sizeof(TokenMsg), m);
     }
   }
-  if (mode == kCutInStart && pass == 0) {
-    // the arm message, and so the cut, runs here, inside the start function
+  if (mode == kPointInStart && pass == 0) {
+    // the arm message, and so the rescale point, runs here, inside the start
+    // function
     ArmMsg *m = (ArmMsg *)CmiAlloc(sizeof(ArmMsg));
     CmiSetHandler(m, armH);
     m->pass = pass;
     CmiSyncSendAndFree(CmiMyPe(), sizeof(ArmMsg), m);
     const double t0 = CmiWallTimer();
     while (CmiWallTimer() - t0 < 10.0) CsdSchedulePoll();
-    CmiAbort("rescale_noop: -cutInStart: the cut did not abort within 10 s\n");
+    CmiAbort("rescale_noop: -pointInStart: the rescale point did not abort "
+             "within 10 s\n");
   }
   maybeDone(s);
   sendNote(kReady, s);

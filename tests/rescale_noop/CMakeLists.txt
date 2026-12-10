@@ -17,13 +17,13 @@ if(RECONVERSE_SHRINK_EXPAND)
   endfunction()
   set(_pass "rescale_noop: PASS.*rescale_noop: exit hook, status 0, pass")
   # the layer above's check postpones each rescale twice; PE 0 names the entry
-  set(_cutcheck_pass "postponed: test-open: 1 open.*${_pass} 2")
+  set(_pointcheck_pass "postponed: test-open: 1 open.*${_pass} 2")
 
   rescale_noop_pass(rescale_noop "" "4 2000 3 +pe 1" "${_pass} 3")
   rescale_noop_pass(rescale_noop-reduce "" "4 2000 2 -reduce +pe 1"
                     "${_pass} 2")
-  rescale_noop_pass(rescale_noop-cutcheck "" "4 2000 2 -cutcheck +pe 1"
-                    "${_cutcheck_pass}")
+  rescale_noop_pass(rescale_noop-pointcheck "" "4 2000 2 -pointcheck +pe 1"
+                    "${_pointcheck_pass}")
   # a survivor's extra registration is appended, not compared with a
   # registration the first pass made after its start function
   rescale_noop_pass(rescale_noop-latereg "" "4 2000 2 -latereg +pe 1"
@@ -55,21 +55,21 @@ if(RECONVERSE_SHRINK_EXPAND)
                    -DSTATUS=nonzero -P ${_expect})
   add_test(NAME rescale_noop-arm-in-thread
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -armInThread +pe 1"
-                   "-DEXPECT=must be taken on the PE's main thread"
+                   "-DEXPECT=rescale point must be reached on the PE's main thread"
                    -DSTATUS=nonzero -P ${_expect})
   add_test(NAME rescale_noop-arm-in-ccd
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -armInCcd +pe 1"
-                   "-DEXPECT=must not be taken inside a Ccd callback"
+                   "-DEXPECT=rescale point must not be reached inside a Ccd callback"
                    -DSTATUS=nonzero -P ${_expect})
-  add_test(NAME rescale_noop-cut-in-start
-           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -cutInStart +pe 1"
-                   "-DEXPECT=start function has returned"
+  add_test(NAME rescale_noop-point-in-start
+           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -pointInStart +pe 1"
+                   "-DEXPECT=rescale point must not be reached before this pass's start function"
                    -DSTATUS=nonzero -P ${_expect})
   set_tests_properties(rescale_noop-refuse-multipe
                        rescale_noop-refuse-randomized rescale_noop-wrongreg
                        rescale_noop-skipreg rescale_noop-exit-while-pending
                        rescale_noop-arm-in-thread rescale_noop-arm-in-ccd
-                       rescale_noop-cut-in-start PROPERTIES TIMEOUT 60)
+                       rescale_noop-point-in-start PROPERTIES TIMEOUT 60)
 
   if(RECONVERSE_ENABLE_COMM_LCI2)
     string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
@@ -77,19 +77,21 @@ if(RECONVERSE_SHRINK_EXPAND)
                       "16 3000 2 +pe 3" "${_pass} 2")
     rescale_noop_pass(rescale_noop-2proc-multinode "${_launcher} -n 2"
                       "16 3000 2 +pe 2" "${_pass} 2")
-    # a reduction open at the cut postpones it once; the retry succeeds
+    # a reduction open at the rescale point postpones it once; the retry
+    # succeeds
     rescale_noop_pass(rescale_noop-reduce-multinode "${_launcher} -n 3"
                       "0 1 2 -reduce +pe 3" "${_pass} 2")
-    rescale_noop_pass(rescale_noop-cutcheck-multinode "${_launcher} -n 3"
-                      "16 3000 2 -cutcheck +pe 3" "${_cutcheck_pass}")
+    rescale_noop_pass(rescale_noop-pointcheck-multinode "${_launcher} -n 3"
+                      "16 3000 2 -pointcheck +pe 3" "${_pointcheck_pass}")
     add_test(NAME rescale_noop-refuse-multipe-multinode
              COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 3"
                      "-DARGS=+pe 6" -P ${_expect})
-    # one process exits while the others take the cut: both sides abort
+    # one process exits while the others are at the rescale point: both sides
+    # abort
     add_test(NAME rescale_noop-exitrace-multinode
              COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 3"
                      "-DARGS=0 1 1 -exitrace +pe 3"
-                     "-DEXPECT=took the rescale cut while the others exited"
+                     "-DEXPECT=reached the rescale point while the others exited"
                      -DSTATUS=nonzero -P ${_expect})
     # +ipc has no effect in one process, so this test uses two
     add_test(NAME rescale_noop-refuse-ipc-multinode

@@ -171,7 +171,7 @@ thread_local static struct ccd_periodic_callbacks pcb;
 thread_local int _ccd_numchecks;
 
 // Ccd callbacks running on this PE, nested ones included. ConverseCleanup
-// refuses a rescale cut while it is not zero.
+// refuses the rescale point while it is not zero.
 thread_local static int ccd_callback_depth;
 int CcdCallbackDepth(void) { return ccd_callback_depth; }
 

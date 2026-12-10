@@ -566,7 +566,7 @@ device.
 
 In a rescalable run, `CmiSignal`'s active message is counted on send and on
 arrival (`CmiRescaleCountAmSent`, `CmiRescaleCountAmArrived` in
-`signalAmHandler`) for the rescale cut; see
+`signalAmHandler`) for the rescale point; see
 [rescale.md, "Message counts"](rescale.md#message-counts).
 
 The two put-with-signal kinds, "counter" (the signal is a counter index) and
