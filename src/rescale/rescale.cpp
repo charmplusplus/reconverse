@@ -326,8 +326,6 @@ int ConverseCleanup(void) {
   // counted after the last read stays for the next cut.
   CmiRescaleSubtractAmCounts(mySent, myArrived);
 
-  // A membership change, not implemented yet, goes here.
-
   // No process starts its survivor pass until every process has finished the
   // cut.
   comm_backend::barrier();
