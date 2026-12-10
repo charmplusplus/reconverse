@@ -196,7 +196,7 @@ void CmiSetRescalePending(int pending) {
     const char *why = refusal();
     if (why != nullptr)
       CmiAbort("CmiSetRescalePending: this run cannot rescale: %s\n", why);
-    if (_Cmi_exitStarted)
+    if (_Cmi_exitStarted.load(std::memory_order_relaxed))
       CmiAbort("CmiSetRescalePending: exit has started on this process; a "
                "rescale must not be armed after the exit (see "
                "ConverseCleanup in converse.h)\n");
@@ -223,7 +223,7 @@ void CmiRescaleExitVote(void) {
 
 int ConverseCleanup(void) {
   if (!g_pending) return 0;
-  if (_Cmi_exitStarted)
+  if (_Cmi_exitStarted.load(std::memory_order_relaxed))
     CmiAbort("ConverseCleanup: exit has started on this process while a "
              "rescale is pending. One PE must sequence exit and rescale.\n");
   if (!CthIsMainThread(CthSelf()))

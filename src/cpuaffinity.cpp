@@ -29,6 +29,7 @@
 #include "hwloc.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <queue>
 #include <utility>
@@ -764,9 +765,11 @@ void CmiInitCPUAffinity(char **argv) {
     // A survivor pass keeps the first pass's binding. It calls
     // CmiInitCPUTopology only if the first pass called it here. See
     // doc/internals/rescale.md, "Topology on a no-op rescale".
-    static bool gatheredTopology = false;
+    // Every PE of the process may write it.
+    static std::atomic<bool> gatheredTopology{false};
     if (_Cmi_rescalePass > 0) {
-      if (gatheredTopology) CmiInitCPUTopology(argv);
+      if (gatheredTopology.load(std::memory_order_relaxed))
+        CmiInitCPUTopology(argv);
       if (show_affinity_flag && CmiMyPe() == 0)
         CmiPrintf("Reconverse> Rescale %d: cpu affinity kept from the first "
                   "pass\n", _Cmi_rescalePass);
@@ -808,7 +811,7 @@ void CmiInitCPUAffinity(char **argv) {
     // If no pemap provided (+setcpuaffinity) make sure topology is ready
     if (pemap == NULL) {
       CmiInitCPUTopology(argv);
-      gatheredTopology = true;
+      gatheredTopology.store(true, std::memory_order_relaxed);
     }
     // if a pemap is provided
     if (pemap != NULL){

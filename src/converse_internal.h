@@ -3,6 +3,7 @@
 #ifndef CONVCORE_H
 #define CONVCORE_H
 
+#include <atomic>
 #include <cstring>
 #include <vector>
 #include "converse.h"
@@ -86,7 +87,7 @@ void CmiRescaleSaveStart(char **argv);
 // The last rescale changed the membership. Always false in this version.
 extern bool _Cmi_rescaleMembershipChanged;
 // Exit against the cut (convcore.cpp, rescale.cpp).
-extern bool _Cmi_exitStarted;
+extern std::atomic<bool> _Cmi_exitStarted;
 void CmiRescaleExitVote(void);
 void CmiRescaleStartupCheck(void);
 // The rescale cut's message counts (convcore.cpp) and reduction state

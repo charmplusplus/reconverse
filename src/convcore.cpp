@@ -217,8 +217,9 @@ static char ***Cmi_startArgv;
 static char ***Cmi_passArgv;
 static int *Cmi_handlerStartBase;
 
-// Exit has started on this process (CmiExitHandler or ConverseExit).
-bool _Cmi_exitStarted = false;
+// Exit has started on this process (CmiExitHandler or ConverseExit). Every PE
+// of the process may write it.
+std::atomic<bool> _Cmi_exitStarted{false};
 #endif
 
 // PE LOCALS
@@ -500,7 +501,7 @@ void ConverseExit(int exitcode)
     CmiAbort("ConverseExit: reached with a rescale pending. One PE must "
              "sequence exit and rescale: no exit until the survivor pass has "
              "run, or withdraw the request first.\n");
-  _Cmi_exitStarted = true;
+  _Cmi_exitStarted.store(true, std::memory_order_relaxed);
 #endif
   // increment number of PEs ready for exit
   std::atomic_fetch_add_explicit(&numPEsReadyForExit, 1, std::memory_order_release);
@@ -1656,7 +1657,7 @@ void CmiExitHandler(void *msg) {
              "this process. One PE must sequence exit and rescale: no exit "
              "until the survivor pass has run, or withdraw the request "
              "first.\n");
-  _Cmi_exitStarted = true;
+  _Cmi_exitStarted.store(true, std::memory_order_relaxed);
 #endif
 
   // CmiExit(1): every PE aborts.
