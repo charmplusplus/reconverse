@@ -195,7 +195,7 @@ Either way the gather's handlers are registered in the same place as on the firs
 - `+partitions`: the survivor pass sets the global numbering for one partition;
 - a job of more than one process on a backend without allreduce (LCW). The base class's `allreduceSumLong` aborts.
 
-`CmiSetRescalePending(1)` is the only place the refusals are checked; it aborts with the reason. `ConverseCleanup` does nothing unless the pending flag is set. PE 0 also prints the reason as a warning at startup (`CmiRescaleStartupCheck`), so the user learns it when the run starts, not at its first rescale.
+`CmiSetRescalePending(1)` is the only place the refusals are checked; it aborts with the reason. `ConverseCleanup` does nothing unless the pending flag is set. PE 0 also prints the reason as a warning at startup (`CmiRescaleStartupCheck`), so the user learns it when the run starts, not at its first rescale. The check runs before the start function and again when the first pass's start function returns, because a layer above can build its shared-memory pool in its start function (Charm++'s `--enable-shmem`); the warning is printed once.
 
 Other refusals:
 

@@ -423,8 +423,11 @@ void converseRunPe(int rank, int everReturn) {
 #endif
     Cmi_startfn(CmiGetArgc(CmiMyArgv), CmiMyArgv);
 #if CMK_SHRINK_EXPAND
-    if (_Cmi_rescalable)
+    if (_Cmi_rescalable) {
       CmiHandlerCheckStartupReplay();
+      // again: the start function may have built a shared-memory pool
+      CmiRescaleStartupCheck();
+    }
 #endif
     if (Cmi_usched == 0) {
       CsdScheduler();

@@ -115,14 +115,19 @@ void cutCheckFailure(const long *c, char *why, size_t len) {
 
 } // namespace
 
-// PE 0, at startup: prints a warning if this run cannot rescale.
+// PE 0, on the first pass, before and again after the start function:
+// prints a warning, once, if this run cannot rescale.
 void CmiRescaleStartupCheck(void) {
-  if (!_Cmi_rescalable || CmiMyPe() != 0 || _Cmi_rescalePass != 0) return;
+  static bool warned = false;
+  if (!_Cmi_rescalable || CmiMyPe() != 0 || _Cmi_rescalePass != 0 || warned)
+    return;
   const char *why = refusal();
-  if (why != nullptr)
+  if (why != nullptr) {
+    warned = true;
     CmiPrintf("Reconverse> Warning: this run cannot rescale: %s. A rescale "
               "request will abort.\n",
               why);
+  }
 }
 
 void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn) {

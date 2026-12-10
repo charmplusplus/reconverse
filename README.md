@@ -879,7 +879,8 @@ Code above Converse must:
 
 `+ipc` (or a shared-memory pool built by Charm++'s `--enable-shmem`),
 `+randomized_msgq`, `+partitions` and the LCW backend cannot rescale. In
-such a run PE 0 prints a warning at startup, and `CmiSetRescalePending(1)`
+such a run PE 0 prints a warning at startup (for a pool built by the layer
+above, when the start function returns), and `CmiSetRescalePending(1)`
 aborts.
 
 `tests/rescale_noop` runs a counted ring through several no-op rescales,
