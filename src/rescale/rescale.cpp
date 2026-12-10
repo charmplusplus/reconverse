@@ -235,6 +235,11 @@ int ConverseCleanup(void) {
              "callback (CcdCallOnCondition, CcdCallFnAfter or a periodic "
              "one); call it from a handler. A callback can send its PE a "
              "message whose handler calls ConverseCleanup.\n");
+  if (!_Cmi_startFnReturned)
+    CmiAbort("ConverseCleanup: a rescale cut must not be taken before this "
+             "pass's start function has returned (here from a handler that "
+             "CsdSchedulePoll or CsdScheduler ran inside it); take it from a "
+             "handler the scheduler runs after the start function.\n");
 
   const int N = CmiNumNodes();
   const int myNode = CmiMyNode();

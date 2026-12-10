@@ -217,6 +217,10 @@ static char ***Cmi_startArgv;
 static char ***Cmi_passArgv;
 static int *Cmi_handlerStartBase;
 
+// Set when this PE's start function returns, cleared at the start of a
+// survivor pass. ConverseCleanup refuses a cut while it is clear.
+thread_local bool _Cmi_startFnReturned = false;
+
 // Exit has started on this process (CmiExitHandler or ConverseExit). Every PE
 // of the process may write it.
 std::atomic<bool> _Cmi_exitStarted{false};
@@ -425,6 +429,7 @@ void converseRunPe(int rank, int everReturn) {
     Cmi_startfn(CmiGetArgc(CmiMyArgv), CmiMyArgv);
 #if CMK_SHRINK_EXPAND
     if (_Cmi_rescalable) {
+      _Cmi_startFnReturned = true;
       CmiHandlerCheckStartupReplay();
       // again: the start function may have built a shared-memory pool
       CmiRescaleStartupCheck();
@@ -1025,9 +1030,11 @@ static void converseResumePe(int rank) {
   CmiFreeArgs(Cmi_passArgv[rank]);
   char **argv = CmiCopyArgs(Cmi_startArgv[rank]);
   Cmi_passArgv[rank] = argv;
+  _Cmi_startFnReturned = false;
   CmiNodeBarrier();
 
   Cmi_startfn(CmiGetArgc(argv), argv);
+  _Cmi_startFnReturned = true;
   CmiHandlerCheckStartupReplay();
   CsdScheduler();
   ConverseExit();

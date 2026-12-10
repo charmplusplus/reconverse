@@ -774,8 +774,10 @@ To rescale:
    and then `CmiSetRescalePending(1)`.
 2. Every PE calls `ConverseCleanup()` from a handler on its main thread, not
    from a user-level thread or a Ccd callback (`CcdCallOnCondition`,
-   `CcdCallFnAfter`, a periodic one); either aborts the run. This call is a
-   rescale point.
+   `CcdCallFnAfter`, a periodic one), and only after the current pass's start
+   function has returned, not from a handler that `CsdSchedulePoll` or
+   `CsdScheduler` runs inside it. Each of these aborts the run. This call is
+   a rescale point.
 
 When the cut is taken, `ConverseCleanup` does not return: it jumps
 (`longjmp`) back to `ConverseInitRescalable`. The handler that calls it must

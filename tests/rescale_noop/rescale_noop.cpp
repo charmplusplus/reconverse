@@ -48,6 +48,8 @@
 //   -armInThread       the cut is called from a user-level thread
 //   -armInCcd          the cut is called from a one-shot Ccd callback
 //                      (CcdPROCESSOR_BEGIN_IDLE)
+//   -cutInStart        the cut is called from a handler that CsdSchedulePoll
+//                      runs inside the first pass's start function
 //   -exitrace          (P >= 2) the last PE exits while the others cut
 
 #include "converse.h"
@@ -112,7 +114,8 @@ enum { kMaxRescales = 16 };
 enum { kHandlers = 8 };
 
 enum Mode { kPlain, kReduce, kCutCheck, kWrongReg, kSkipReg,
-            kExitWhilePending, kArmInThread, kArmInCcd, kExitRace };
+            kExitWhilePending, kArmInThread, kArmInCcd, kCutInStart,
+            kExitRace };
 
 // The resume hook's calls and the last pass it was given.
 int g_hookCalls = 0;
@@ -557,6 +560,7 @@ void startFn(int argc, char **argv) {
   if (CmiGetArgFlag(argv, "-exitwhilepending")) mode = kExitWhilePending;
   if (CmiGetArgFlag(argv, "-armInThread")) mode = kArmInThread;
   if (CmiGetArgFlag(argv, "-armInCcd")) mode = kArmInCcd;
+  if (CmiGetArgFlag(argv, "-cutInStart")) mode = kCutInStart;
   if (CmiGetArgFlag(argv, "-exitrace")) mode = kExitRace;
   argc = CmiGetArgc(argv);
 
@@ -648,6 +652,16 @@ void startFn(int argc, char **argv) {
       m->hop = 0;
       CmiSyncSendAndFree(CmiMyPe(), sizeof(TokenMsg), m);
     }
+  }
+  if (mode == kCutInStart && pass == 0) {
+    // the arm message, and so the cut, runs here, inside the start function
+    ArmMsg *m = (ArmMsg *)CmiAlloc(sizeof(ArmMsg));
+    CmiSetHandler(m, armH);
+    m->pass = pass;
+    CmiSyncSendAndFree(CmiMyPe(), sizeof(ArmMsg), m);
+    const double t0 = CmiWallTimer();
+    while (CmiWallTimer() - t0 < 10.0) CsdSchedulePoll();
+    CmiAbort("rescale_noop: -cutInStart: the cut did not abort within 10 s\n");
   }
   maybeDone(s);
   sendNote(kReady, s);

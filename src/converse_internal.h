@@ -84,6 +84,8 @@ extern bool _Cmi_rescalable;
 void CmiHandlerCheckStartupReplay(void);
 void CmiCheckNumberedHandler(int n);
 void CmiRescaleSaveStart(char **argv);
+// This PE's start function has returned on the current pass (convcore.cpp).
+extern thread_local bool _Cmi_startFnReturned;
 // The last rescale changed the membership. Always false in this version.
 extern bool _Cmi_rescaleMembershipChanged;
 // Exit against the cut (convcore.cpp, rescale.cpp).
