@@ -90,6 +90,8 @@ extern bool _Cmi_rescaleMembershipChanged;
 extern std::atomic<bool> _Cmi_exitStarted;
 void CmiRescaleExitVote(void);
 void CmiRescaleStartupCheck(void);
+// The Ccd callbacks running on this PE, nested ones included (conv-conds.cpp).
+int CcdCallbackDepth(void);
 // The rescale cut's message counts (convcore.cpp) and reduction state
 // (collectives.cpp).
 void CmiRescaleAmCounts(long *sent, long *arrived);

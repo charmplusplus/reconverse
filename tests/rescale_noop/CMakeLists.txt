@@ -51,10 +51,15 @@ if(RECONVERSE_SHRINK_EXPAND)
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -armInThread +pe 1"
                    "-DEXPECT=must be taken on the PE's main thread"
                    -DSTATUS=nonzero -P ${_expect})
+  add_test(NAME rescale_noop-arm-in-ccd
+           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -armInCcd +pe 1"
+                   "-DEXPECT=must not be taken inside a Ccd callback"
+                   -DSTATUS=nonzero -P ${_expect})
   set_tests_properties(rescale_noop-refuse-multipe
                        rescale_noop-refuse-randomized rescale_noop-wrongreg
                        rescale_noop-skipreg rescale_noop-exit-while-pending
-                       rescale_noop-arm-in-thread PROPERTIES TIMEOUT 60)
+                       rescale_noop-arm-in-thread rescale_noop-arm-in-ccd
+                       PROPERTIES TIMEOUT 60)
 
   if(RECONVERSE_ENABLE_COMM_LCI2)
     string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})

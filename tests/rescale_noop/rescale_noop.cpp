@@ -46,6 +46,8 @@
 //   -skipreg           the survivor pass skips its last registration
 //   -exitwhilepending  PE 0 calls CmiExit with the rescale pending
 //   -armInThread       the cut is called from a user-level thread
+//   -armInCcd          the cut is called from a one-shot Ccd callback
+//                      (CcdPROCESSOR_BEGIN_IDLE)
 //   -exitrace          (P >= 2) the last PE exits while the others cut
 
 #include "converse.h"
@@ -110,7 +112,7 @@ enum { kMaxRescales = 16 };
 enum { kHandlers = 8 };
 
 enum Mode { kPlain, kReduce, kCutCheck, kWrongReg, kSkipReg,
-            kExitWhilePending, kArmInThread, kExitRace };
+            kExitWhilePending, kArmInThread, kArmInCcd, kExitRace };
 
 // The resume hook's calls and the last pass it was given.
 int g_hookCalls = 0;
@@ -310,6 +312,10 @@ void armHandler(void *vmsg) {
     CthAwaken(CthCreate((CthVoidFn)armAction, NULL, 0));
     return;
   }
+  if (s->mode == kArmInCcd) {
+    CcdCallOnCondition(CcdPROCESSOR_BEGIN_IDLE, armAction, NULL);
+    return;
+  }
   armAction(NULL);
 }
 
@@ -344,6 +350,10 @@ void maybeArm(PeState *s) {
   }
   if (s->mode == kArmInThread) {
     CthAwaken(CthCreate((CthVoidFn)armAction, NULL, 0));
+    return;
+  }
+  if (s->mode == kArmInCcd) {
+    CcdCallOnCondition(CcdPROCESSOR_BEGIN_IDLE, armAction, NULL);
     return;
   }
   armAction(NULL);
@@ -546,6 +556,7 @@ void startFn(int argc, char **argv) {
   if (CmiGetArgFlag(argv, "-skipreg")) mode = kSkipReg;
   if (CmiGetArgFlag(argv, "-exitwhilepending")) mode = kExitWhilePending;
   if (CmiGetArgFlag(argv, "-armInThread")) mode = kArmInThread;
+  if (CmiGetArgFlag(argv, "-armInCcd")) mode = kArmInCcd;
   if (CmiGetArgFlag(argv, "-exitrace")) mode = kExitRace;
   argc = CmiGetArgc(argv);
 

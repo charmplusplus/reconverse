@@ -230,6 +230,11 @@ int ConverseCleanup(void) {
     CmiAbort("ConverseCleanup: a rescale cut must be taken on the PE's main "
              "thread, from a handler the scheduler runs, not inside a "
              "user-level thread\n");
+  if (CcdCallbackDepth() != 0)
+    CmiAbort("ConverseCleanup: a rescale cut must not be taken inside a Ccd "
+             "callback (CcdCallOnCondition, CcdCallFnAfter or a periodic "
+             "one); call it from a handler. A callback can send its PE a "
+             "message whose handler calls ConverseCleanup.\n");
 
   const int N = CmiNumNodes();
   const int myNode = CmiMyNode();
