@@ -38,13 +38,15 @@ if(RECONVERSE_SHRINK_EXPAND)
                    "-DARGS=0 1 1 +pe 1 +randomized_msgq"
                    "-DEXPECT=cannot rescale: \\+randomized_msgq"
                    -DSTATUS=nonzero -P ${_expect})
+  # The counts are of the start function's registrations (fewer than 20 here),
+  # not handler-table positions, which start after Converse's own handlers.
   add_test(NAME rescale_noop-wrongreg
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -wrongreg +pe 1"
-                   "-DEXPECT=is of a different function" -DSTATUS=nonzero
-                   -P ${_expect})
+                   "-DEXPECT=registration [1-9] of the start function .*is of a different function"
+                   -DSTATUS=nonzero -P ${_expect})
   add_test(NAME rescale_noop-skipreg
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -skipreg +pe 1"
-                   "-DEXPECT=registered [0-9]+ handlers by the end of its start"
+                   "-DEXPECT=registered 1?[0-9] handlers by the end of its start function, and 1?[0-9] on"
                    -DSTATUS=nonzero -P ${_expect})
   add_test(NAME rescale_noop-exit-while-pending
            COMMAND ${CMAKE_COMMAND} ${_prog}

@@ -1483,11 +1483,13 @@ static int CmiRegisterHandlerEntry(const CmiHandlerInfo &entry, void *fn) {
       void *was = idx < (int)registeredFn.size() ? registeredFn[idx] : nullptr;
       if (was != fn)
         CmiAbort("CmiRegisterHandler: on survivor pass %d after a rescale, "
-                 "registration %d is of a different function (%p) than on "
-                 "the first pass (%p). Every layer must repeat its handler "
-                 "registrations in the order of the first pass, so that the "
-                 "indices match those of a process that starts now.\n",
-                 _Cmi_rescalePass, idx, fn, was);
+                 "registration %d of the start function (handler index %d) "
+                 "is of a different function (%p) than on the first pass "
+                 "(%p). Every layer must repeat its handler registrations in "
+                 "the order of the first pass, so that the indices match "
+                 "those of a process that starts now.\n",
+                 _Cmi_rescalePass, idx - Cmi_handlerStartBase[rank] + 1, idx,
+                 fn, was);
       (*handlerVector)[idx] = entry;
       return idx;
     }
@@ -1540,13 +1542,15 @@ void CmiHandlerCheckStartupReplay(void) {
   }
   const int replayed = Cmi_handlerReplayNext[rank];
   Cmi_handlerReplayNext[rank] = -1;
+  // the counts printed are of the start function's registrations
+  const int base = Cmi_handlerStartBase[rank];
   if (replayed < Cmi_handlerStartupCount[rank])
     CmiAbort("CmiRegisterHandler: on survivor pass %d after a rescale, PE %d "
              "registered %d handlers by the end of its start function, and "
              "%d on the first pass. Every layer must repeat its handler "
              "registrations on a survivor pass.\n",
-             _Cmi_rescalePass, CmiMyPe(), replayed,
-             Cmi_handlerStartupCount[rank]);
+             _Cmi_rescalePass, CmiMyPe(), replayed - base,
+             Cmi_handlerStartupCount[rank] - base);
 }
 #endif
 
