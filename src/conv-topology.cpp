@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <vector>
 
 #define DEBUGP(x) /** CmiPrintf x; */
@@ -213,7 +214,10 @@ static CpuTopology cpuTopo;
 static int done = 0;
 static int _noip = 0;
 // LrtsPeOnNode's answer when the gather did not run: logical node -> its PEs.
+// Filled on first use, under bylogicalnodeLock: the PEs of a process may ask
+// at the same time.
 static std::vector<std::vector<int>> bylogicalnode;
+static std::mutex bylogicalnodeLock;
 // The broadcast message the last gather kept (nodeIDs and startBindingGroups
 // point into it).
 static nodeTopoMsg* keptTopoMsg = NULL;
@@ -410,6 +414,7 @@ void LrtsPeOnNode(int node, int** pelist, int* num)
 {
   if (!cpuTopo.supported)
   {
+    std::lock_guard<std::mutex> guard(bylogicalnodeLock);
     if (bylogicalnode.empty())
     {
       bylogicalnode.resize(CmiNumNodes());
