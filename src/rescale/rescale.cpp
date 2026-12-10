@@ -199,9 +199,11 @@ void CmiSetRescalePending(int pending) {
 
 int CmiRescalePending(void) { return g_pending; }
 
-// ConverseExit's part of the cut's allreduce: votes 0 for "cutting". See
+// ConverseExit's part of the cut's allreduce: votes 0 for "cutting". Skipped
+// on a backend without allreduce, which refuses the cut. See
 // doc/internals/rescale.md, "Exit against the cut".
 void CmiRescaleExitVote(void) {
+  if (!comm_backend::canAllreduce()) return;
   long v[kVoteTotal] = {0};
   comm_backend::allreduceSumLong(v, kVoteTotal);
   if (v[kCutting] != 0)

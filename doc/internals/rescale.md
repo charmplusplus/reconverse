@@ -97,6 +97,8 @@ The cut looks at the entries only when the message counts are quiet, after the f
 
 The `kCutting` entry detects this. In the cut, its sum must be N; in `CmiRescaleExitVote`, it must be 0. Otherwise both sides abort with `k of N processes took the rescale cut while the others exited`.
 
+On a backend without allreduce (LCW, two or more processes) `CmiRescaleExitVote` returns at once: such a run is refused (see "Refusals"), so no process can be in the cut. The test is `canAllreduce()`, which depends only on the backend and so gives the same answer on every process: every process votes or none does. A process that skipped the vote while another voted would leave that allreduce unmatched.
+
 Each process also checks locally. `_Cmi_exitStarted` is set when `CmiExitHandler` or `ConverseExit` runs. Then:
 
 - `CmiSetRescalePending(1)` aborts if the exit has started;
