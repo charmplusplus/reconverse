@@ -48,6 +48,11 @@
 //   -armInThread       the cut is called from a user-level thread
 //   -armInCcd          the cut is called from a one-shot Ccd callback
 //                      (CcdPROCESSOR_BEGIN_IDLE)
+//   -latereg           the first pass registers a handler after its start
+//                      function (in the arm action), and each survivor pass
+//                      registers one more handler in its start function than
+//                      the first pass did; that one must be appended, after
+//                      the late one, without an abort
 //   -cutInStart        the cut is called from a handler that CsdSchedulePoll
 //                      runs inside the first pass's start function
 //   -exitrace          (P >= 2) the last PE exits while the others cut
@@ -115,7 +120,7 @@ enum { kHandlers = 8 };
 
 enum Mode { kPlain, kReduce, kCutCheck, kWrongReg, kSkipReg,
             kExitWhilePending, kArmInThread, kArmInCcd, kCutInStart,
-            kExitRace };
+            kLateReg, kExitRace };
 
 // The resume hook's calls and the last pass it was given.
 int g_hookCalls = 0;
@@ -144,6 +149,7 @@ struct PeState {
   int postponed = 0;
   int attempt = 0; // cut attempts in the current rescale
   int timerRuns = 0;
+  int lateH = -1; // -latereg: the index the first pass's late handler got
   long crossedTokens = 0;
   long runs[kKinds] = {0};
   long afterCut[kKinds] = {0};
@@ -273,8 +279,20 @@ void cut(PeState *s) {
   fail(s, "ConverseCleanup returned without postponing", 0, 0);
 }
 
+// -latereg: registered only to take a handler index; never sent to
+void lateHandler(void *vmsg) {
+  CmiFree(vmsg);
+  CmiAbort("rescale_noop: lateHandler ran\n");
+}
+void extraHandler(void *vmsg) {
+  CmiFree(vmsg);
+  CmiAbort("rescale_noop: extraHandler ran\n");
+}
+
 void armAction(void *) {
   PeState *s = CpvAccess(st);
+  if (s->mode == kLateReg && CmiRescalePass() == 0)
+    s->lateH = CmiRegisterHandler(lateHandler);
   s->armTime = CmiWallTimer();
   s->attempt = 0;
   CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes());
@@ -561,6 +579,7 @@ void startFn(int argc, char **argv) {
   if (CmiGetArgFlag(argv, "-armInThread")) mode = kArmInThread;
   if (CmiGetArgFlag(argv, "-armInCcd")) mode = kArmInCcd;
   if (CmiGetArgFlag(argv, "-cutInStart")) mode = kCutInStart;
+  if (CmiGetArgFlag(argv, "-latereg")) mode = kLateReg;
   if (CmiGetArgFlag(argv, "-exitrace")) mode = kExitRace;
   argc = CmiGetArgc(argv);
 
@@ -579,6 +598,9 @@ void startFn(int argc, char **argv) {
     h[7] = stopH = CmiRegisterHandler(stopHandler);
   else
     h[7] = stopH;
+  // -latereg: one more registration than on the first pass
+  const int extraH =
+      pass > 0 && mode == kLateReg ? CmiRegisterHandler(extraHandler) : -1;
 
   if (mode == kCutCheck) {
     static const int kinds[] = {CMI_RESCALE_CUT_OPEN, CMI_RESCALE_CUT_PAIR};
@@ -627,6 +649,9 @@ void startFn(int argc, char **argv) {
     for (int i = 0; i < kHandlers; i++)
       if (h[i] != s->handlers[i])
         fail(s, "handler index moved", h[i], s->handlers[i]);
+    if (mode == kLateReg && extraH <= s->lateH)
+      fail(s, "the extra handler was not appended after the late one",
+           extraH, s->lateH);
     if (g_hookCalls != pass || g_hookPass != pass)
       fail(s, "resume hook calls / pass", g_hookCalls, g_hookPass);
     if (CmiNumPhysicalNodes() != s->physNodes)

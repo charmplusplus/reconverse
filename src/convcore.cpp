@@ -1479,7 +1479,7 @@ static int CmiRegisterHandlerEntry(const CmiHandlerInfo &entry, void *fn) {
     // Survivor pass: the registration takes the next index of the replay. It
     // aborts if the first pass registered a different function there.
     const int idx = next++;
-    if (idx < (int)handlerVector->size()) {
+    if (idx < Cmi_handlerStartupCount[rank]) {
       void *was = idx < (int)registeredFn.size() ? registeredFn[idx] : nullptr;
       if (was != fn)
         CmiAbort("CmiRegisterHandler: on survivor pass %d after a rescale, "
@@ -1491,7 +1491,7 @@ static int CmiRegisterHandlerEntry(const CmiHandlerInfo &entry, void *fn) {
       (*handlerVector)[idx] = entry;
       return idx;
     }
-    // past the end of the first pass's table: appended
+    // past the first pass's start-function registrations: appended
   }
   handlerVector->push_back(entry);
   registeredFn.resize(handlerVector->size(), nullptr);

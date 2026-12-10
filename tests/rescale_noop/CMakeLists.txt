@@ -24,6 +24,10 @@ if(RECONVERSE_SHRINK_EXPAND)
                     "${_pass} 2")
   rescale_noop_pass(rescale_noop-cutcheck "" "4 2000 2 -cutcheck +pe 1"
                     "${_cutcheck_pass}")
+  # a survivor's extra registration is appended, not compared with a
+  # registration the first pass made after its start function
+  rescale_noop_pass(rescale_noop-latereg "" "4 2000 2 -latereg +pe 1"
+                    "${_pass} 2")
 
   # Runs that must stop with a given message: exit status 1, or an abort
   # without a segmentation fault.
