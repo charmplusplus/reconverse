@@ -564,6 +564,11 @@ device.
 | `CmiGet` | `comm_backend::issueRget` from the owner's address | nothing; the reader's completion decrements `local` |
 | `CmiGet`, without one-sided support | a request to the owner PE | its handler copies the piece into the reply; the reply's handler copies it into the destination |
 
+In a rescalable run, `CmiSignal`'s active message is counted on send and on
+arrival (`CmiRescaleCountAmSent`, `CmiRescaleCountAmArrived` in
+`signalAmHandler`) for the rescale cut; see
+[rescale.md, "Message counts"](rescale.md#message-counts).
+
 The two put-with-signal kinds, "counter" (the signal is a counter index) and
 "region" (the signal is a region slot), are registered with the backend
 (`comm_backend::registerPutSignalKind`) at start-up, before the PE threads
