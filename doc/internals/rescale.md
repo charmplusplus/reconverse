@@ -178,7 +178,7 @@ A later phase will add the steps that bind a new thread to its rank (`initThread
 `cpuTopoInitDone` holds the pass of the last first call, plus one. On the first pass, later calls see their own pass and return at once. On a survivor pass the first call runs again:
 
 - After a no-op rescale (`_Cmi_rescaleMembershipChanged` false, which it always is in this version), the answers of the last gather still hold. `LrtsKeepCpuTopo` consumes the gather's flags (`+obtain_cpu_topology`, `+skip_cpu_topology`, `+show_cpu_topology`) so they do not reach the program, registers the gather's handlers, meets at a node barrier and raises `CcdTOPOLOGY_AVAIL`. It sends no message.
-- After a membership change, rank 0 of each process clears the last gather's results with `cpuTopoReset`, between node barriers, and the gather runs again for the job as it now is. The gather's results are in file-scope state. For the reset, `bylogicalnode` moved from a function-local static to file scope, the broadcast message the gather keeps is held in `keptTopoMsg` (`nodeIDs` and `startBindingGroups` point into it), and `topomsg` is cleared after the broadcast frees it.
+- After a membership change, rank 0 of each process clears the last gather's results with `cpuTopoReset`, between node barriers, and the gather runs again for the job as it now is. The gather's results are in file-scope state, so that `cpuTopoReset` can clear them: `bylogicalnode`, `keptTopoMsg` (the broadcast message the gather keeps; `nodeIDs` and `startBindingGroups` point into it) and `topomsg`, which is set to NULL once the broadcast has freed it.
 
 Either way the gather's handlers are registered in the same place as on the first pass, so the handler replay finds them at the same indices.
 
