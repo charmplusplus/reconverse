@@ -5,16 +5,25 @@ if(RECONVERSE_SHRINK_EXPAND)
   set(_expect ${CMAKE_CURRENT_SOURCE_DIR}/expect_refusal.cmake)
   set(_prog -DPROG=$<TARGET_FILE:rescale_noop>)
 
-  add_test(NAME rescale_noop COMMAND rescale_noop 4 2000 3 +pe 1)
-  add_test(NAME rescale_noop-reduce COMMAND rescale_noop 4 2000 2 -reduce +pe 1)
-  set_tests_properties(rescale_noop rescale_noop-reduce PROPERTIES TIMEOUT 120
-                       PASS_REGULAR_EXPRESSION "rescale_noop: PASS")
+  # Runs that must succeed: PE 0 prints PASS, then the exit hook prints its
+  # line, which ConverseExit reaches only after its exit vote and the node
+  # teardown, on the pass after the last rescale; and the exit status is 0.
+  function(rescale_noop_pass name launcher args expect)
+    add_test(NAME ${name}
+             COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${launcher}"
+                     "-DARGS=${args}" "-DEXPECT=${expect}" -DSTATUS=0
+                     -P ${_expect})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+  endfunction()
+  set(_pass "rescale_noop: PASS.*rescale_noop: exit hook, status 0, pass")
   # the layer above's check postpones each rescale twice; PE 0 names the entry
-  set(_cutcheck_pass "postponed: test-open: 1 open.*rescale_noop: PASS")
-  add_test(NAME rescale_noop-cutcheck
-           COMMAND rescale_noop 4 2000 2 -cutcheck +pe 1)
-  set_tests_properties(rescale_noop-cutcheck PROPERTIES TIMEOUT 120
-                       PASS_REGULAR_EXPRESSION "${_cutcheck_pass}")
+  set(_cutcheck_pass "postponed: test-open: 1 open.*${_pass} 2")
+
+  rescale_noop_pass(rescale_noop "" "4 2000 3 +pe 1" "${_pass} 3")
+  rescale_noop_pass(rescale_noop-reduce "" "4 2000 2 -reduce +pe 1"
+                    "${_pass} 2")
+  rescale_noop_pass(rescale_noop-cutcheck "" "4 2000 2 -cutcheck +pe 1"
+                    "${_cutcheck_pass}")
 
   # Runs that must stop with a given message: exit status 1, or an abort
   # without a segmentation fault.
@@ -49,25 +58,15 @@ if(RECONVERSE_SHRINK_EXPAND)
 
   if(RECONVERSE_ENABLE_COMM_LCI2)
     string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
-    add_test(NAME rescale_noop-multinode
-             COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
-                     $<TARGET_FILE:rescale_noop> 16 3000 2 +pe 3)
-    add_test(NAME rescale_noop-2proc-multinode
-             COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-                     $<TARGET_FILE:rescale_noop> 16 3000 2 +pe 2)
+    rescale_noop_pass(rescale_noop-multinode "${_launcher} -n 3"
+                      "16 3000 2 +pe 3" "${_pass} 2")
+    rescale_noop_pass(rescale_noop-2proc-multinode "${_launcher} -n 2"
+                      "16 3000 2 +pe 2" "${_pass} 2")
     # a reduction open at the cut postpones it once; the retry succeeds
-    add_test(NAME rescale_noop-reduce-multinode
-             COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
-                     $<TARGET_FILE:rescale_noop> 0 1 2 -reduce +pe 3)
-    set_tests_properties(rescale_noop-multinode rescale_noop-2proc-multinode
-                         rescale_noop-reduce-multinode
-                         PROPERTIES TIMEOUT 120
-                         PASS_REGULAR_EXPRESSION "rescale_noop: PASS")
-    add_test(NAME rescale_noop-cutcheck-multinode
-             COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
-                     $<TARGET_FILE:rescale_noop> 16 3000 2 -cutcheck +pe 3)
-    set_tests_properties(rescale_noop-cutcheck-multinode PROPERTIES TIMEOUT 120
-                         PASS_REGULAR_EXPRESSION "${_cutcheck_pass}")
+    rescale_noop_pass(rescale_noop-reduce-multinode "${_launcher} -n 3"
+                      "0 1 2 -reduce +pe 3" "${_pass} 2")
+    rescale_noop_pass(rescale_noop-cutcheck-multinode "${_launcher} -n 3"
+                      "16 3000 2 -cutcheck +pe 3" "${_cutcheck_pass}")
     add_test(NAME rescale_noop-refuse-multipe-multinode
              COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 3"
                      "-DARGS=+pe 6" -P ${_expect})

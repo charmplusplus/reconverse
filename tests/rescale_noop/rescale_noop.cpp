@@ -28,7 +28,9 @@
 //   once per PE and rescale. With P > 1, at least one neighbour probe per
 //   rescale runs after the cut;
 // - a timer set just before each cut fires once, after it.
-// PE 0 prints "rescale_noop: PASS".
+// PE 0 prints "rescale_noop: PASS". Rank 0 of each process prints
+// "rescale_noop: exit hook, status S, pass N" from the exit hook, which
+// ConverseExit calls after its exit vote and the node teardown.
 //
 // Modes (at most one):
 //   -reduce            every PE contributes to a CmiReduce just before the
@@ -642,10 +644,18 @@ void startFn(int argc, char **argv) {
   maybeCollect(s);
 }
 
+// Runs after the node teardown, so it prints with printf.
+void exitHook(int exitcode) {
+  printf("rescale_noop: exit hook, status %d, pass %d\n", exitcode,
+         CmiRescalePass());
+  fflush(stdout);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
+  CmiSetExitHook(exitHook);
   CmiSetRescaleResumeHook(resumeHook);
   ConverseInitRescalable(argc, argv, startFn);
   return 0;
