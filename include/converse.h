@@ -416,6 +416,17 @@ int CmiRescalePass(void);
    it. */
 typedef void (*CmiRescaleResumeFn)(int pass);
 void CmiSetRescaleResumeHook(CmiRescaleResumeFn fn);
+/* On a survivor pass, inside the start function, on each PE: the next n
+   registrations of the first pass's start function keep their index and
+   their table entry as they are, without being registered again; n < 0 keeps
+   all that remain. Later registrations continue the replay from there.
+   Aborts outside a survivor pass's start function, or if fewer than n
+   remain. */
+void CmiRescaleKeepHandlers(int n);
+/* Inside the start function: the handlers it has registered or kept so far
+   on this pass. After the start function returns: the number the first
+   pass's start function registered. 0 in a run that cannot rescale. */
+int CmiRescaleStartupHandlerCount(void);
 /* A check of the layer above, decided in the rescale point's allreduce. In
    each flush round the rescale point calls fn on every process. fn fills one
    long per OPEN entry and two (sent, then done) per PAIR entry, in the order

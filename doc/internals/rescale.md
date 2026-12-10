@@ -136,6 +136,21 @@ Registrations after the start function returns are appended, as in a run that ne
 
 Handlers registered inside `CmiInitCPUTopology` and `CmiInitCPUAffinity` follow the same rule; see "Topology on a no-op rescale".
 
+### Keeping the registrations
+
+A layer above may keep the first pass's registrations instead of repeating them. Charm++'s start function, `_initCharm`, registers handlers in about a dozen module initializations and in every `initnode` and `initproc`, and each of these also allocates or resets state. Repeating the registrations would mean running all of them again with guards, so Charm++'s survivor path skips them and keeps the registrations.
+
+`CmiRescaleKeepHandlers(n)` moves the replay forward over the next n registrations of the first pass's start function (all that remain for n < 0). Their slots keep their function, their `userPtr` and whatever `CmiNumberHandler` last pointed them at, for example the buffer handler a layer above installs in its resume hook. The call has the same effect on the replay as n registrations of the same functions, so the rest of the replay is unchanged:
+
+- It is valid only where the replay is active: on a survivor pass, inside the start function, on each PE for its own table. Elsewhere it aborts. On the first pass there is nothing to keep, and a process that joins later runs a first pass.
+- Registrations after a keep are compared with the slots that follow the kept ones. A layer can therefore keep some registrations, repeat others, and keep the rest. Charm++ will do this when the topology gather runs again after a membership change: it keeps the registrations before `CmiInitCPUAffinity`, calls it and `CmiInitCPUTopology`, which register their own handlers again, and keeps the rest.
+- Keeping more registrations than remain aborts: the layer's count of the first pass does not match this PE's.
+- `CmiHandlerCheckStartupReplay` counts the kept registrations as made, so keeping all that remain satisfies its check for fewer registrations.
+
+`CmiRescaleStartupHandlerCount()` gives a layer the counts it needs to split the keep: inside the start function, the registrations made or kept so far on this pass (`Cmi_handlerReplayNext` minus the base on a survivor pass, the table size minus the base on the first pass); after it, the number the first pass's start function made. A layer records the count at each split point on the first pass and passes the differences to `CmiRescaleKeepHandlers` on a survivor pass.
+
+A process that joins in a later membership change keeps nothing: it registers every handler in the order of a first pass, so its indices equal the indices the survivors kept. This holds only if the layer's first pass registers the same handlers in the same order on every process, as the replay already requires.
+
 ## The resume path
 
 ### The landing point
@@ -168,7 +183,7 @@ What `converseResumePe` does:
 
 1. It sets the PE's place in the job (`Cmi_state.pe`, `rank`, `node`, `Cmi_myrank`). A membership change renumbers it.
 2. It clears the idle state, `Cmi_state.stopFlag` and the interop exit flag.
-3. It starts the handler replay at `Cmi_handlerStartBase`.
+3. It starts the handler replay at `Cmi_handlerStartBase`. The start function repeats or keeps (`CmiRescaleKeepHandlers`) the registrations.
 4. It frees the previous pass's copy of the arguments and makes a new copy of the first pass's arguments. The start function consumes its arguments in place, so `CmiRescaleSaveStart` copied them just before the first pass's start function. The previous pass's copy would otherwise be lost at the jump.
 5. It meets the other ranks at a node barrier, runs the start function, ends the replay, and runs the scheduler and `ConverseExit`.
 
@@ -218,6 +233,6 @@ In a build without `RECONVERSE_SHRINK_EXPAND`, `ConverseInitRescalable` is `Conv
 
 ## Tests
 
-`tests/rescale_noop` runs a counted ring of tokens through several no-op rescales. Its header lists what each PE checks. In the probe check, at least one neighbour probe per rescale must run after the rescale point when P > 1, because the PE that arms last sends to neighbours that are already at the rescale point. The test's other modes cover the postponement (`-reduce`; `-pointcheck`, in which the last PE's check reports an OPEN entry on the first attempt of each rescale and an unequal PAIR on the second) and the aborts (`-wrongreg`, `-skipreg`, `-exitwhilepending`, `-armInThread`, `-armInCcd`, `-pointInStart`, `-exitrace`); `expect_refusal.cmake` checks the message and the exit status of each. It also runs the modes that succeed, among them `-latereg`, in which the first pass registers a handler after its start function and each survivor's start function registers one more handler than the first pass's, which must be appended after it: each must exit with status 0 and print the line of the test's exit hook (`CmiSetExitHook`), with the pass after the last rescale. `ConverseExit` calls the hook after its exit vote and the node teardown, so the line shows that both ran.
+`tests/rescale_noop` runs a counted ring of tokens through several no-op rescales. Its header lists what each PE checks. In the probe check, at least one neighbour probe per rescale must run after the rescale point when P > 1, because the PE that arms last sends to neighbours that are already at the rescale point. The test's other modes cover the postponement (`-reduce`; `-pointcheck`, in which the last PE's check reports an OPEN entry on the first attempt of each rescale and an unequal PAIR on the second) and the aborts (`-wrongreg`, `-skipreg`, `-exitwhilepending`, `-armInThread`, `-armInCcd`, `-pointInStart`, `-exitrace`); `expect_refusal.cmake` checks the message and the exit status of each. It also runs the modes that succeed, among them `-latereg`, in which the first pass registers a handler after its start function and each survivor's start function registers one more handler than the first pass's, which must be appended after it, and `-keep`, in which each survivor's start function keeps one registration with `CmiRescaleKeepHandlers`, repeats the topology calls' own, keeps the rest, checks `CmiRescaleStartupHandlerCount` at each of these points, and registers one new handler, which must be appended: each must exit with status 0 and print the line of the test's exit hook (`CmiSetExitHook`), with the pass after the last rescale. `ConverseExit` calls the hook after its exit vote and the node teardown, so the line shows that both ran.
 
 CI runs the whole test suite in a build with `RECONVERSE_SHRINK_EXPAND=ON`, not only `rescale_noop`. The option adds handler-table bookkeeping and other checks to the first pass of every program.

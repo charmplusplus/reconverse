@@ -28,6 +28,8 @@ if(RECONVERSE_SHRINK_EXPAND)
   # registration the first pass made after its start function
   rescale_noop_pass(rescale_noop-latereg "" "4 2000 2 -latereg +pe 1"
                     "${_pass} 2")
+  # survivors keep the first pass's registrations instead of repeating them
+  rescale_noop_pass(rescale_noop-keep "" "4 2000 3 -keep +pe 1" "${_pass} 3")
 
   # Runs that must stop with a given message: exit status 1, or an abort
   # without a segmentation fault.
@@ -77,6 +79,8 @@ if(RECONVERSE_SHRINK_EXPAND)
                       "16 3000 2 +pe 3" "${_pass} 2")
     rescale_noop_pass(rescale_noop-2proc-multinode "${_launcher} -n 2"
                       "16 3000 2 +pe 2" "${_pass} 2")
+    rescale_noop_pass(rescale_noop-keep-multinode "${_launcher} -n 3"
+                      "16 3000 2 -keep +pe 3" "${_pass} 2")
     # a reduction open at the rescale point postpones it once; the retry
     # succeeds
     rescale_noop_pass(rescale_noop-reduce-multinode "${_launcher} -n 3"

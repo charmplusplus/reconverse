@@ -1576,6 +1576,34 @@ void CmiHandlerCheckStartupReplay(void) {
              _Cmi_rescalePass, CmiMyPe(), replayed - base,
              Cmi_handlerStartupCount[rank] - base);
 }
+
+void CmiRescaleKeepHandlers(int n) {
+  const int rank = CmiMyRank();
+  int &next = Cmi_handlerReplayNext[rank];
+  if (next < 0)
+    CmiAbort("CmiRescaleKeepHandlers: PE %d is not in the start function of "
+             "a survivor pass (pass %d)\n",
+             CmiMyPe(), _Cmi_rescalePass);
+  const int left = Cmi_handlerStartupCount[rank] - next;
+  if (n < 0) n = left > 0 ? left : 0;
+  if (n > left)
+    CmiAbort("CmiRescaleKeepHandlers(%d): on survivor pass %d, PE %d has "
+             "%d registrations of the first pass's start function left\n",
+             n, _Cmi_rescalePass, CmiMyPe(), left > 0 ? left : 0);
+  next += n;
+}
+
+int CmiRescaleStartupHandlerCount(void) {
+  if (!_Cmi_rescalable) return 0;
+  const int rank = CmiMyRank();
+  const int base = Cmi_handlerStartBase[rank];
+  // a survivor pass's start function
+  if (Cmi_handlerReplayNext[rank] >= 0)
+    return Cmi_handlerReplayNext[rank] - base;
+  // the first pass's start function
+  if (!_Cmi_startFnReturned) return (int)CmiGetHandlerTable()->size() - base;
+  return Cmi_handlerStartupCount[rank] - base;
+}
 #endif
 
 //decrement to enqueue
