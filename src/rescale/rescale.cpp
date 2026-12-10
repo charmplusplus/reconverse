@@ -18,16 +18,16 @@ bool _Cmi_rescaleMembershipChanged = false;
 
 // The entries of the cut's allreduce, and of ConverseExit's vote.
 enum {
-  kSent,          // Converse messages sent to another process
+  kSent,          // active messages sent to another process
   kArrived,       // ... and arrived from one
   kCutting,       // 1 in the cut, 0 in ConverseExit
   kOpenPe,        // open PE reduction slots
   kOpenNode,      // open node reduction slots
-  kPeCount,       // PE reduction counter (low bits), and its square
+  kPeCount,       // PE reduction ids handed out (low bits), and its square
   kPeCountSq,
-  kNodeCount,     // node reduction counter (low bits), and its square
+  kNodeCount,     // node reduction ids handed out (low bits), and its square
   kNodeCountSq,
-  kReqCount,      // list reduction id counter (low bits), and its square
+  kReqCount,      // list reduction ids handed out (low bits), and its square
   kReqCountSq,
   kVoteLen
 };
@@ -58,7 +58,7 @@ CutEntry g_cutEntries[CMI_RESCALE_CUT_MAX];
 int g_cutEntryCount = 0;
 CmiRescaleCutCheckFn g_cutCheck = nullptr;
 
-// The low 20 bits of a reduction counter enter the allreduce. See
+// The low 20 bits of a reduction count enter the allreduce. See
 // doc/internals/rescale.md, "Reductions and postponement".
 const long kCounterMask = (1L << 20) - 1;
 
