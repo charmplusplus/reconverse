@@ -53,9 +53,11 @@ void collectiveInit(void) {
 
 #if CMK_SHRINK_EXPAND
 // For the rescale cut: the number of open PE and node reduction slots on this
-// process, and its two reduction counters.
+// process, and its three reduction counters: PE reductions (CmiReduce), node
+// reductions, and the ids handed out for list reductions
+// (CmiGetGlobalReduction).
 void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
-                           long *nodeCounter) {
+                           long *nodeCounter, long *requestCounter) {
   long pe = 0, node = 0;
   for (int i = 0; i < CmiMaxReductions; ++i) {
     if (CpvAccess(_reduction_info)[i] != NULL) pe++;
@@ -65,6 +67,7 @@ void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
   *openNode = node;
   *peCounter = (long)CpvAccess(_reduction_counter);
   *nodeCounter = (long)CsvAccess(_node_reduction_counter).load();
+  *requestCounter = (long)CpvAccess(_reduction_request_counter);
 }
 #endif
 

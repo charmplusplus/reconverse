@@ -65,12 +65,12 @@ A membership change, when it is added, goes between the subtraction and the fina
 
 ## Reductions and postponement
 
-A Converse reduction (`CmiReduce`, `CmiNodeReduce`) may not be open at the cut. The cut checks this in the same allreduce as the counts, using `CmiReductionsCutState` (`src/collectives.cpp`). Each process reports:
+A Converse reduction (`CmiReduce`, `CmiNodeReduce`, `CmiListReduce`) may not be open at the cut. The cut checks this in the same allreduce as the counts, using `CmiReductionsCutState` (`src/collectives.cpp`). Each process reports:
 
 - the number of open PE reduction slots and open node reduction slots. A slot is open from the first contribution or child message until the result is sent on;
-- its PE reduction counter and its node reduction counter.
+- its PE reduction counter (`_reduction_counter`, advanced by `CmiReduce`), its node reduction counter (`_node_reduction_counter`) and its list reduction id counter (`_reduction_request_counter`, advanced by `CmiGetGlobalReduction`).
 
-A contribution that has arrived but has not run is in a queue, and every slot is still empty. The counters show it: the process that sent it has moved its counter past the receiver's.
+A contribution that has arrived but has not run is in a queue, and every slot is still empty. For `CmiReduce` and `CmiNodeReduce` the counters show it: the process that sent it has moved its counter past the receiver's. For `CmiListReduce` the id counter shows it only when the program takes each id just before the reduction that uses it: every PE takes the same ids in the same order, so a contribution queued under an id that every PE has already taken (CCS, for example, takes one id per handler in `CcsSetMergeFn`, at startup) leaves the counters equal and is not seen.
 
 The counters are compared without an extra round. Each process contributes the low 20 bits of each counter (`kCounterMask`) and its square. N values are all equal to m exactly when their sum is N m and the sum of their squares is N m^2 (the sum of (c - m)^2 is then zero); `allEqual` tests this. Counters that differ by a multiple of 2^20 (a million reductions) look equal. The largest number it computes is the sum of squares, below N times 2^40, which fits in a signed 64-bit long for N up to 2^23 (about 8.4 million processes).
 

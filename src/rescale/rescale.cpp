@@ -27,6 +27,8 @@ enum {
   kPeCountSq,
   kNodeCount,     // node reduction counter (low bits), and its square
   kNodeCountSq,
+  kReqCount,      // list reduction id counter (low bits), and its square
+  kReqCountSq,
   kVoteLen
 };
 // The layer above's entries follow (CmiRescaleSetCutCheck). The vote always
@@ -243,12 +245,14 @@ int ConverseCleanup(void) {
     mySent = v[kSent];
     myArrived = v[kArrived];
     v[kCutting] = 1;
-    long pe, node;
-    CmiReductionsCutState(&v[kOpenPe], &v[kOpenNode], &pe, &node);
+    long pe, node, req;
+    CmiReductionsCutState(&v[kOpenPe], &v[kOpenNode], &pe, &node, &req);
     v[kPeCount] = pe & kCounterMask;
     v[kPeCountSq] = v[kPeCount] * v[kPeCount];
     v[kNodeCount] = node & kCounterMask;
     v[kNodeCountSq] = v[kNodeCount] * v[kNodeCount];
+    v[kReqCount] = req & kCounterMask;
+    v[kReqCountSq] = v[kReqCount] * v[kReqCount];
     for (int i = kVoteLen; i < kVoteTotal; i++) v[i] = 0;
     if (g_cutCheck != nullptr) g_cutCheck(&v[kVoteLen]);
     comm_backend::allreduceSumLong(v, kVoteTotal);
@@ -278,7 +282,8 @@ int ConverseCleanup(void) {
   // Postpone if a reduction slot is open, the counters differ, or the layer
   // above's check fails.
   const bool countersDiffer = !allEqual(v[kPeCount], v[kPeCountSq], N) ||
-                              !allEqual(v[kNodeCount], v[kNodeCountSq], N);
+                              !allEqual(v[kNodeCount], v[kNodeCountSq], N) ||
+                              !allEqual(v[kReqCount], v[kReqCountSq], N);
   char why[192] = "";
   if (v[kOpenPe] != 0 || v[kOpenNode] != 0 || countersDiffer)
     snprintf(why, sizeof(why),

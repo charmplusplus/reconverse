@@ -94,7 +94,7 @@ void CmiRescaleStartupCheck(void);
 void CmiRescaleAmCounts(long *sent, long *arrived);
 void CmiRescaleSubtractAmCounts(long sent, long arrived);
 void CmiReductionsCutState(long *openPe, long *openNode, long *peCounter,
-                           long *nodeCounter);
+                           long *nodeCounter, long *requestCounter);
 #endif
 
 // Priority of the message QueueTop would return (smaller runs first), or
