@@ -480,6 +480,9 @@ static void CmiNodeTeardown(const char *caller) {
     for (int r = 0; r < CmiMyNodeSize(); r++) {
       delete Cmi_queues[r];
       delete CmiHandlerTable[r];
+#if CMK_SHRINK_EXPAND
+      delete Cmi_handlerRegisteredFn[r];
+#endif
     }
   }
   delete[] Cmi_queues;
@@ -488,6 +491,23 @@ static void CmiNodeTeardown(const char *caller) {
   Cmi_queues = nullptr;
   CmiNodeQueue = nullptr;
   CmiHandlerTable = nullptr;
+#if CMK_SHRINK_EXPAND
+  // The current pass's argv was freed before ConverseExit; the first pass's
+  // copy is freed here.
+  for (int r = 0; r < CmiMyNodeSize(); r++) CmiFreeArgs(Cmi_startArgv[r]);
+  delete[] Cmi_handlerRegisteredFn;
+  delete[] Cmi_handlerReplayNext;
+  delete[] Cmi_handlerStartupCount;
+  delete[] Cmi_startArgv;
+  delete[] Cmi_passArgv;
+  delete[] Cmi_handlerStartBase;
+  Cmi_handlerRegisteredFn = nullptr;
+  Cmi_handlerReplayNext = nullptr;
+  Cmi_handlerStartupCount = nullptr;
+  Cmi_startArgv = nullptr;
+  Cmi_passArgv = nullptr;
+  Cmi_handlerStartBase = nullptr;
+#endif
 }
 
 /* CmiSetExitHook (converse.h). Process-wide, so that it holds before
@@ -1037,6 +1057,9 @@ static void converseResumePe(int rank) {
   _Cmi_startFnReturned = true;
   CmiHandlerCheckStartupReplay();
   CsdScheduler();
+  // as converseRunPe does before ConverseExit
+  CmiFreeArgs(argv);
+  Cmi_passArgv[rank] = nullptr;
   ConverseExit();
 }
 
