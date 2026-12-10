@@ -876,8 +876,9 @@ Code above Converse must:
 - call `CmiNumberHandler` only on an index that `CmiRegisterHandler`
   returned;
 - not register Ccd callbacks again (they are kept);
-- not take the cut while the topology gather of `CmiInitCPUTopology` or a
-  one-sided transfer is in progress.
+- not take the cut while the topology gather of `CmiInitCPUTopology`, a
+  one-sided transfer, or a send on a persistent channel
+  (`CmiUsePersistentHandle`) is in progress. The cut does not detect these.
 
 ### Runs that cannot rescale
 

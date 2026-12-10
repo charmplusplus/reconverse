@@ -32,6 +32,15 @@ A completed send means that the backend handed the message to the network, not t
 
 A message counts as arrived when it is queued, not when it runs (a signal is applied when it arrives). The survivor pass keeps the queues, so a message queued during the cut runs after the cut.
 
+### Sends the counts do not cover
+
+The counts see active messages only. A program must not take the cut while one of these is in progress, and the cut does not detect them:
+
+- One-sided transfers (zerocopy puts and gets, `CmiPut` and `CmiGet` that go by the network). The data, and a put's signal, move by `issueRput`, `issueRputSignal` or `issueRget`, which are not counted.
+- Sends on a persistent channel (`CmiSyncSendAndFree` with a handle from `CmiUsePersistentHandle`), in `src/persist-comm.cpp`. `writeToBuffer` sends the payload by `issueRput`, which is not counted; the counted notification is sent only from `persistentPutDone`, when the put completes. A send that finds no free buffer, or a channel whose setup has not finished, waits in `slot->pending` until a handler (the buffer release or the setup reply) runs, and no handler runs during the cut. The sums can therefore be equal and stable for two rounds while such a send is in flight or not yet sent. In a no-op rescale the message is still delivered on the survivor pass; once the membership changes it would be lost.
+
+Counting these paths, or reporting busy and pending persistent buffers as an OPEN entry of the cut, comes with the membership change (R2b).
+
 ### Flush rounds
 
 Each round does the following:
