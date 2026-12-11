@@ -398,9 +398,6 @@ void converseRunPe(int rank, int everReturn) {
     CmiInitCPUTopology(CmiMyArgv);
     CmiIpcStartup();
   }
-#if CMK_SHRINK_EXPAND
-  CmiRescaleStartupCheck();
-#endif
 
   if (CmiTraceFn)
     CmiTraceFn(CmiMyArgv);
@@ -436,8 +433,6 @@ void converseRunPe(int rank, int everReturn) {
     if (_Cmi_rescalable) {
       _Cmi_startFnReturned = true;
       CmiHandlerCheckStartupReplay();
-      // again: the start function may have built a shared-memory pool
-      CmiRescaleStartupCheck();
     }
 #endif
     if (Cmi_usched == 0) {
@@ -523,6 +518,16 @@ static void CmiNodeTeardown(const char *caller) {
 static std::atomic<CmiExitHookFn> exitHook{nullptr};
 
 void CmiSetExitHook(CmiExitHookFn hook) { exitHook.store(hook); }
+
+// Before any PE thread exists, or on the only PE of each process. The backend
+// goes first: the hook may finalize what it runs on (MPI).
+void CmiStartupExit(void) {
+  comm_backend::exit();
+  CmiExitHookFn hook = exitHook.load();
+  if (hook != nullptr)
+    hook(1);
+  exit(1);
+}
 
 //function to exit converse and terminate the program
 //waits for all threads to call, then does cleanup on rank 0
@@ -818,12 +823,7 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     if (Cmi_mynode == 0)
       fprintf(stderr, "Error: %s\n", sizeArgError);
     // This is the thread that called ConverseInit; no PE thread exists yet.
-    // The backend goes first: the hook may finalize what it runs on (MPI).
-    comm_backend::exit();
-    CmiExitHookFn hook = exitHook.load();
-    if (hook != nullptr)
-      hook(1);
-    exit(1);
+    CmiStartupExit();
   }
 
   // Now that the number of processes is known, derive the total PE count and
@@ -912,11 +912,7 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
               "Start it with +ppn 1, or +pe equal to the number of processes. "
               "Several PEs per process is a later phase of shrink/expand.\n",
               Cmi_mynodesize);
-    comm_backend::exit();
-    CmiExitHookFn hook = exitHook.load();
-    if (hook != nullptr)
-      hook(1);
-    exit(1);
+    CmiStartupExit();
   }
 #endif
   // register am handlers
@@ -980,6 +976,11 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   Cmi_usched = usched;
   Cmi_initret = initret;
 
+#if CMK_SHRINK_EXPAND
+  // the options are parsed; the partitions are not created yet
+  CmiRescaleStartupRefusal(argv);
+#endif
+
 #ifdef CMK_HAS_PARTITION
   CmiCreatePartitions(argv);
   #else
@@ -991,6 +992,11 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   _Cmi_numpes_global = Cmi_npes;
   Cmi_nodestartGlobal = _Cmi_mynode_global * Cmi_mynodesize;
   #endif
+#if CMK_SHRINK_EXPAND
+  // again, now that _partitionInfo.numPartitions is set
+  if (_Cmi_rescalable)
+    CmiRescaleRefuseAtStartup();
+#endif
 
   // allocate global arrays
   Cmi_queues = new ConverseQueue<void *> *[Cmi_mynodesize];

@@ -8,6 +8,8 @@
 
 #include <setjmp.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "comm_backend/comm_backend.h"
 #include "scheduler.h"
@@ -64,28 +66,55 @@ CmiRescalePointCheckFn g_pointCheck = nullptr;
 // doc/internals/rescale.md, "Reductions and postponement".
 const long kCounterMask = (1L << 20) - 1;
 
-// Why this run cannot rescale, or nullptr.
-const char *refusal(void) {
-  if (!_Cmi_rescalable)
-    return "this program was not started through ConverseInitRescalable";
-  if (CmiIpcRequested())
-    return "+ipc: messages through the shared-memory pool are not counted at "
-           "the rescale point";
-  if (CsvAccess(coreIpcManager_) != nullptr)
-    return "a shared-memory pool is in use (a Charm++ build with "
-           "--enable-shmem): its messages are not counted at the rescale "
-           "point";
-  if (CmiSchedulerIsRandomized())
-    return "+randomized_msgq: the rescale point does not take the "
-           "randomized pool";
-  if (_partitionInfo.numPartitions > 1)
-    return "+partitions";
-  if (CmiNumNodes() > 1 && !comm_backend::canAllreduce())
-    return "this communication backend has no allreduce, which the rescale "
-           "point needs "
-           "(use the LCI backend)";
-  return nullptr;
+// Read from the command line by CmiRescaleStartupRefusal: the options ask for
+// the +ipc pool, and for more than one partition.
+bool g_ipcAsked = false;
+bool g_partitionsAsked = false;
+// The option given was +ipcmode without +ipc, and +replicas, so the reason
+// names it.
+bool g_ipcByMode = false;
+bool g_partitionsByReplicas = false;
+// CmiMakeIpcManager was called in this rescalable run.
+bool g_poolMade = false;
+// The layer above builds a shared-memory pool in its start function
+// (CMK_USE_SHMEM, Charm++'s --enable-shmem).
+#ifdef CMK_USE_SHMEM
+const bool kShmemBuild = true;
+#else
+const bool kShmemBuild = false;
+#endif
+
+// The index of opt in argv, or -1.
+int argIndex(char **argv, const char *opt) {
+  for (int i = 0; argv[i] != nullptr; i++)
+    if (strcmp(argv[i], opt) == 0) return i;
+  return -1;
 }
+
+// Whether argv holds the integer option opt, matched as CmiGetArgIntDesc
+// matches it ("opt N", "opt=N", "optN", with N read by %i); *value is N, or 0
+// when N is missing or not a number. argv is not changed.
+bool peekIntArg(char **argv, const char *opt, int *value) {
+  const size_t len = strlen(opt);
+  for (int i = 0; argv[i] != nullptr; i++) {
+    if (strncmp(argv[i], opt, len) != 0) continue;
+    const char c = argv[i][len];
+    const char *text;
+    if (c == 0)
+      text = argv[i + 1];
+    else if (c == '=')
+      text = &argv[i][len + 1];
+    else if (c == '-' || c == '+' || (c >= '0' && c <= '9'))
+      text = &argv[i][len];
+    else
+      continue;
+    if (text == nullptr || sscanf(text, "%i", value) < 1) *value = 0;
+    return true;
+  }
+  return false;
+}
+
+#define RESCALABLE_RUN "a rescalable run (+rescalable, ConverseInitRescalable)"
 
 // Whether N values with this sum and sum of squares are all equal: they are
 // exactly when the sum is N m and the sum of squares is N m^2.
@@ -120,19 +149,81 @@ void pointCheckFailure(const long *c, char *why, size_t len) {
 
 } // namespace
 
-// PE 0, on the first pass, before and again after the start function:
-// prints a warning, once, if this run cannot rescale.
-void CmiRescaleStartupCheck(void) {
-  static bool warned = false;
-  if (!_Cmi_rescalable || CmiMyPe() != 0 || _Cmi_rescalePass != 0 || warned)
-    return;
-  const char *why = refusal();
-  if (why != nullptr) {
-    warned = true;
-    CmiPrintf("Reconverse> Warning: this run cannot rescale: %s. A rescale "
-              "request will abort.\n",
-              why);
-  }
+const char *CmiRescaleRefusal(void) {
+  if (!_Cmi_rescalable)
+    return "this run was not started with ConverseInitRescalable (Charm++: "
+           "+rescalable)";
+  if (g_ipcAsked || CmiIpcRequested())
+    return g_ipcByMode
+               ? RESCALABLE_RUN " cannot be combined with +ipcmode: drop one "
+                                "of the two options, or give +ipcmode off"
+               : RESCALABLE_RUN " cannot be combined with +ipc: drop one of "
+                                "the two options";
+  if (kShmemBuild)
+    return RESCALABLE_RUN " cannot be combined with a build with "
+                          "CMK_USE_SHMEM (Charm++'s --enable-shmem), whose "
+                          "shared-memory pool the layer above builds: use a "
+                          "build without --enable-shmem, or start the run "
+                          "without +rescalable";
+  if (g_poolMade || CsvAccess(coreIpcManager_) != nullptr)
+    return RESCALABLE_RUN " cannot be combined with a shared-memory pool "
+                          "(CmiMakeIpcManager): start the run without "
+                          "+rescalable";
+  if (CmiSchedulerIsRandomized())
+    return RESCALABLE_RUN " cannot be combined with +randomized_msgq: drop "
+                          "one of the two options";
+  if (g_partitionsAsked || _partitionInfo.numPartitions > 1)
+    return g_partitionsByReplicas
+               ? RESCALABLE_RUN " cannot be combined with +replicas: drop one "
+                                "of the two options"
+               : RESCALABLE_RUN " cannot be combined with +partitions: drop "
+                                "one of the two options";
+  if (CmiNumNodes() > 1 && !comm_backend::canAllreduce())
+    return RESCALABLE_RUN " of more than one process cannot be combined with "
+                          "a communication backend without allreduce (LCW): "
+                          "use the LCI backend, or start the run without "
+                          "+rescalable";
+  return nullptr;
+}
+
+// Called on every process at the same point of startup. If the run cannot
+// rescale, process 0 prints the reason to stderr and every process exits with
+// status 1.
+void CmiRescaleRefuseAtStartup(void) {
+  const char *why = CmiRescaleRefusal();
+  if (why == nullptr) return;
+  if (comm_backend::getMyNodeId() == 0) fprintf(stderr, "Error: %s\n", why);
+  CmiStartupExit();
+}
+
+// ConverseInit, first pass, before the partitions are created: reads +ipc,
+// +noipc, +ipcmode, +partitions and +replicas without removing them from
+// argv, matching each as its parser does, then refuses as
+// CmiRescaleRefuseAtStartup does.
+void CmiRescaleStartupRefusal(char **argv) {
+  if (!_Cmi_rescalable) return;
+  const int mode = argIndex(argv, "+ipcmode");
+  const char *modeArg = mode >= 0 ? argv[mode + 1] : nullptr;
+  const bool modeOff = modeArg != nullptr && (strcmp(modeArg, "off") == 0 ||
+                                              strcmp(modeArg, "none") == 0);
+  const bool ipcFlag = argIndex(argv, "+ipc") >= 0;
+  g_ipcAsked = argIndex(argv, "+noipc") < 0 && !modeOff &&
+               (ipcFlag || modeArg != nullptr);
+  g_ipcByMode = !ipcFlag;
+  // create_partition_map reads +replicas only without +partitions
+  int parts = 0;
+  if (!peekIntArg(argv, "+partitions", &parts))
+    g_partitionsByReplicas = peekIntArg(argv, "+replicas", &parts);
+  g_partitionsAsked = parts > 1;
+  CmiRescaleRefuseAtStartup();
+}
+
+// CmiMakeIpcManager, on entry. A backstop: ConverseInit has already refused
+// a CMK_USE_SHMEM build.
+void CmiRescaleRefusePool(void) {
+  if (!_Cmi_rescalable) return;
+  g_poolMade = true;
+  CmiRescaleRefuseAtStartup();
 }
 
 void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn) {
@@ -196,11 +287,10 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
   g_postponeWarned = false;
 }
 
-// The only place the refusals are checked. ConverseCleanup does nothing
-// unless the pending flag is set.
+// ConverseCleanup does nothing unless the pending flag is set.
 void CmiSetRescalePending(int pending) {
   if (pending) {
-    const char *why = refusal();
+    const char *why = CmiRescaleRefusal();
     if (why != nullptr)
       CmiAbort("CmiSetRescalePending: this run cannot rescale: %s\n", why);
     if (_Cmi_exitStarted.load(std::memory_order_relaxed))
@@ -345,10 +435,13 @@ int ConverseCleanup(void) {
 
 #else // !CMK_SHRINK_EXPAND
 
+const char *CmiRescaleRefusal(void) {
+  return "reconverse was built without RECONVERSE_SHRINK_EXPAND, so it cannot "
+         "rescale";
+}
+
 static void notBuilt(const char *where) {
-  CmiAbort("%s: this Reconverse was built without RECONVERSE_SHRINK_EXPAND, "
-           "so it cannot rescale\n",
-           where);
+  CmiAbort("%s: %s\n", where, CmiRescaleRefusal());
 }
 
 void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn) {

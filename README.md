@@ -929,16 +929,37 @@ and repeating.
 
 ### Runs that cannot rescale
 
-`+ipc` (or a shared-memory pool built by Charm++'s `--enable-shmem`),
-`+randomized_msgq`, `+partitions` and the LCW backend cannot rescale. In
-such a run PE 0 prints a warning at startup (for a pool built by the layer
-above, when the start function returns), and `CmiSetRescalePending(1)`
-aborts.
+A rescalable run refuses, at startup, the options it cannot rescale with:
+`+ipc` (or `+ipcmode` other than `off` or `none`), `+randomized_msgq`,
+`+partitions` (or `+replicas`), and the LCW backend in a job of more than
+one process. Every process exits with status 1, and process 0 prints the
+reason, naming the option given, to stderr, for example
+
+```
+Error: a rescalable run (+rescalable, ConverseInitRescalable) cannot be combined with +randomized_msgq: drop one of the two options
+```
+
+These are refused in `ConverseInit`, before any PE thread starts. A build
+with `CMK_USE_SHMEM` (which Charm++'s `--enable-shmem` sets; Charm++ then
+builds a shared-memory pool in its start function) is refused there too,
+so in such a build a rescalable program that uses Reconverse alone is
+refused as well.
+
+```c
+const char *CmiRescaleRefusal(void);
+```
+
+returns `NULL` when the run can reach a rescale point, and otherwise the
+reason: one of the texts above, `this run was not started with
+ConverseInitRescalable`, or, in a build without the option, `reconverse was
+built without RECONVERSE_SHRINK_EXPAND`. `CmiSetRescalePending(1)` aborts
+with the same reason when it is not `NULL`.
 
 `tests/rescale_noop` runs a counted ring through several no-op rescales,
 with and without a reduction open at the rescale point, with a check of the
 layer above that postpones each rescale twice (`-pointcheck`), with
-survivors that keep their registrations (`-keep`), and checks the refusals.
+survivors that keep their registrations (`-keep`), and checks the refusals
+and `CmiRescaleRefusal()`.
 
 ## Example Steps to Build and Run Reconverse
 
