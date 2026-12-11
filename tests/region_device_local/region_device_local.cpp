@@ -92,6 +92,11 @@
 
 #include "converse.h"
 #include "conv-region.h"
+#include "converse_config.h" // CMK_CUDA, CMK_HIP; converse.h does not include it
+
+#if !defined(CMK_CUDA) || !defined(CMK_HIP)
+#error "converse_config.h must define CMK_CUDA and CMK_HIP (0 or 1)"
+#endif
 
 #if CMK_CUDA
 #include <cuda_runtime.h>
