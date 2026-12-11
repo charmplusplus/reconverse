@@ -103,6 +103,9 @@ extern int thread_queue_max;
 extern bool thread_queue_per_producer;
 extern int node_queue_max; // node messages in a row before local work gets a turn (both schedulers)
 extern int backend_poll_thread; // every backend_poll_thread threads will call progress
+// Ends this process with status 1 during startup: the backend, then the exit
+// hook with 1 (convcore.cpp).
+void CmiStartupExit(void);
 #if CMK_SHRINK_EXPAND
 // This run may rescale. Set by ConverseInitRescalable.
 extern bool _Cmi_rescalable;
@@ -121,8 +124,6 @@ void CmiRescaleExitVote(void);
 // process with status 1 if CmiRescaleRefusal() gives a reason.
 void CmiRescaleStartupRefusal(char **argv);
 void CmiRescaleRefusePool(void);
-// Ends this process with status 1 during startup (convcore.cpp).
-void CmiStartupExit(void);
 // The Ccd callbacks running on this PE, nested ones included (conv-conds.cpp).
 int CcdCallbackDepth(void);
 // The rescale point's message counts (convcore.cpp) and reduction state

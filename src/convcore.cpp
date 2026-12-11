@@ -519,7 +519,6 @@ static std::atomic<CmiExitHookFn> exitHook{nullptr};
 
 void CmiSetExitHook(CmiExitHookFn hook) { exitHook.store(hook); }
 
-#if CMK_SHRINK_EXPAND
 // Before any PE thread exists, or on the only PE of each process. The backend
 // goes first: the hook may finalize what it runs on (MPI).
 void CmiStartupExit(void) {
@@ -529,7 +528,6 @@ void CmiStartupExit(void) {
     hook(1);
   exit(1);
 }
-#endif
 
 //function to exit converse and terminate the program
 //waits for all threads to call, then does cleanup on rank 0
@@ -825,12 +823,7 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     if (Cmi_mynode == 0)
       fprintf(stderr, "Error: %s\n", sizeArgError);
     // This is the thread that called ConverseInit; no PE thread exists yet.
-    // The backend goes first: the hook may finalize what it runs on (MPI).
-    comm_backend::exit();
-    CmiExitHookFn hook = exitHook.load();
-    if (hook != nullptr)
-      hook(1);
-    exit(1);
+    CmiStartupExit();
   }
 
   // Now that the number of processes is known, derive the total PE count and
