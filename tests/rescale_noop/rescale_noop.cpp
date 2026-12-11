@@ -72,6 +72,12 @@
 //                      function
 //   -exitrace          (P >= 2) the last PE exits while the others are at
 //                      the rescale point
+//   -plainInit         main starts the run with ConverseInit, not
+//                      ConverseInitRescalable; CmiSetRescalePending(1)
+//                      aborts
+//
+// PE 0 prints CmiRescaleRefusal() at the start of the first pass ("NULL" when
+// the run can rescale). A survivor pass fails if it is not NULL.
 
 #include "converse.h"
 
@@ -655,6 +661,11 @@ void startFn(int argc, char **argv) {
   if (CmiGetArgFlag(argv, "-exitrace")) mode = kExitRace;
   argc = CmiGetArgc(argv);
 
+  const char *refusal = CmiRescaleRefusal();
+  if (pass == 0 && CmiMyPe() == 0)
+    CmiPrintf("rescale_noop: CmiRescaleRefusal(): %s\n",
+              refusal != NULL ? refusal : "NULL");
+
   int h[kHandlers];
   if (kept) {
     CmiRescaleKeepHandlers(-1);
@@ -758,6 +769,7 @@ void startFn(int argc, char **argv) {
         fail(s, "-keep: count after the new handler",
              CmiRescaleStartupHandlerCount(), g_keepAll + 1);
     }
+    if (refusal != NULL) fail(s, "CmiRescaleRefusal() is not NULL", pass, 0);
     if (g_hookCalls != pass || g_hookPass != pass)
       fail(s, "resume hook calls / pass", g_hookCalls, g_hookPass);
     if (CmiNumPhysicalNodes() != s->physNodes)
@@ -815,6 +827,17 @@ int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   CmiSetExitHook(exitHook);
   CmiSetRescaleResumeHook(resumeHook);
-  ConverseInitRescalable(argc, argv, startFn);
+  bool plainInit = false;
+  for (int i = 1; i < argc; i++)
+    if (strcmp(argv[i], "-plainInit") == 0) {
+      plainInit = true;
+      for (int j = i; j < argc; j++) argv[j] = argv[j + 1];
+      argc--;
+      break;
+    }
+  if (plainInit)
+    ConverseInit(argc, argv, startFn, 0, 0);
+  else
+    ConverseInitRescalable(argc, argv, startFn);
   return 0;
 }

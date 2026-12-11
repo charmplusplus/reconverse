@@ -398,9 +398,6 @@ void converseRunPe(int rank, int everReturn) {
     CmiInitCPUTopology(CmiMyArgv);
     CmiIpcStartup();
   }
-#if CMK_SHRINK_EXPAND
-  CmiRescaleStartupCheck();
-#endif
 
   if (CmiTraceFn)
     CmiTraceFn(CmiMyArgv);
@@ -436,8 +433,6 @@ void converseRunPe(int rank, int everReturn) {
     if (_Cmi_rescalable) {
       _Cmi_startFnReturned = true;
       CmiHandlerCheckStartupReplay();
-      // again: the start function may have built a shared-memory pool
-      CmiRescaleStartupCheck();
     }
 #endif
     if (Cmi_usched == 0) {
@@ -523,6 +518,18 @@ static void CmiNodeTeardown(const char *caller) {
 static std::atomic<CmiExitHookFn> exitHook{nullptr};
 
 void CmiSetExitHook(CmiExitHookFn hook) { exitHook.store(hook); }
+
+#if CMK_SHRINK_EXPAND
+// Before any PE thread exists, or on the only PE of each process. The backend
+// goes first: the hook may finalize what it runs on (MPI).
+void CmiStartupExit(void) {
+  comm_backend::exit();
+  CmiExitHookFn hook = exitHook.load();
+  if (hook != nullptr)
+    hook(1);
+  exit(1);
+}
+#endif
 
 //function to exit converse and terminate the program
 //waits for all threads to call, then does cleanup on rank 0
@@ -912,11 +919,7 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
               "Start it with +ppn 1, or +pe equal to the number of processes. "
               "Several PEs per process is a later phase of shrink/expand.\n",
               Cmi_mynodesize);
-    comm_backend::exit();
-    CmiExitHookFn hook = exitHook.load();
-    if (hook != nullptr)
-      hook(1);
-    exit(1);
+    CmiStartupExit();
   }
 #endif
   // register am handlers
@@ -979,6 +982,11 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     CmiAbort("CmiInteropReturnOnExit requires CharmLibInterOperate");
   Cmi_usched = usched;
   Cmi_initret = initret;
+
+#if CMK_SHRINK_EXPAND
+  // the options are parsed; the partitions are not created yet
+  CmiRescaleStartupRefusal(argv);
+#endif
 
 #ifdef CMK_HAS_PARTITION
   CmiCreatePartitions(argv);

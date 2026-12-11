@@ -1,9 +1,21 @@
 # No-op rescales during a counted ring, one PE per process. rescale_noop.cpp
 # lists the checks and the modes.
 add_reconverse_executable(rescale_noop rescale_noop.cpp)
-if(RECONVERSE_SHRINK_EXPAND)
-  set(_expect ${CMAKE_CURRENT_SOURCE_DIR}/expect_refusal.cmake)
-  set(_prog -DPROG=$<TARGET_FILE:rescale_noop>)
+set(_expect ${CMAKE_CURRENT_SOURCE_DIR}/expect_refusal.cmake)
+set(_prog -DPROG=$<TARGET_FILE:rescale_noop>)
+# A startup refusal: process 0 prints it once, before the start function
+# prints CmiRescaleRefusal(), and the exit status is 1.
+set(_startup_forbid
+    "Error: a rescalable.*Error: a rescalable|CmiRescaleRefusal|Fatal signal|Segmentation fault|Stack trace")
+set(_rescalable "Error: a rescalable run \\(\\+rescalable, ConverseInitRescalable\\)")
+if(NOT RECONVERSE_SHRINK_EXPAND)
+  # CmiRescaleRefusal() names the build option; the rescale request aborts.
+  add_test(NAME rescale_noop-refuse-not-built
+           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1"
+                   "-DEXPECT=CmiRescaleRefusal\\(\\): reconverse was built without RECONVERSE_SHRINK_EXPAND.*CmiRescaleRequest: reconverse was built without RECONVERSE_SHRINK_EXPAND"
+                   -DSTATUS=nonzero -P ${_expect})
+  set_tests_properties(rescale_noop-refuse-not-built PROPERTIES TIMEOUT 60)
+else()
 
   # Runs that must succeed: PE 0 prints PASS, then the exit hook prints its
   # line, which ConverseExit reaches only after its exit vote and the node
@@ -19,7 +31,8 @@ if(RECONVERSE_SHRINK_EXPAND)
   # the layer above's check postpones each rescale twice; PE 0 names the entry
   set(_pointcheck_pass "postponed: test-open: 1 open.*${_pass} 2")
 
-  rescale_noop_pass(rescale_noop "" "4 2000 3 +pe 1" "${_pass} 3")
+  rescale_noop_pass(rescale_noop "" "4 2000 3 +pe 1"
+                    "CmiRescaleRefusal\\(\\): NULL.*${_pass} 3")
   rescale_noop_pass(rescale_noop-reduce "" "4 2000 2 -reduce +pe 1"
                     "${_pass} 2")
   rescale_noop_pass(rescale_noop-pointcheck "" "4 2000 2 -pointcheck +pe 1"
@@ -38,7 +51,25 @@ if(RECONVERSE_SHRINK_EXPAND)
   add_test(NAME rescale_noop-refuse-randomized
            COMMAND ${CMAKE_COMMAND} ${_prog}
                    "-DARGS=0 1 1 +pe 1 +randomized_msgq"
-                   "-DEXPECT=cannot rescale: \\+randomized_msgq"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+randomized_msgq: drop one of the two options"
+                   "-DFORBID=${_startup_forbid}" -P ${_expect})
+  add_test(NAME rescale_noop-refuse-partitions
+           COMMAND ${CMAKE_COMMAND} ${_prog}
+                   "-DARGS=0 1 1 +pe 1 +partitions 2"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
+                   "-DFORBID=${_startup_forbid}" -P ${_expect})
+  # in one process too: +ipc gathers the topology before the start function
+  add_test(NAME rescale_noop-refuse-ipc
+           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1 +ipc"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+ipc: drop one of the two options"
+                   "-DFORBID=${_startup_forbid}" -P ${_expect})
+  # +ipcmode off asks for no pool: the run is not refused
+  rescale_noop_pass(rescale_noop-ipcmode-off "" "4 2000 1 +pe 1 +ipcmode off"
+                    "CmiRescaleRefusal\\(\\): NULL.*${_pass} 1")
+  # CmiSetRescalePending(1) refuses a run started with ConverseInit
+  add_test(NAME rescale_noop-refuse-plain-init
+           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 -plainInit +pe 1"
+                   "-DEXPECT=CmiRescaleRefusal\\(\\): this run was not started with ConverseInitRescalable.*CmiSetRescalePending: this run cannot rescale: this run was not started with ConverseInitRescalable"
                    -DSTATUS=nonzero -P ${_expect})
   # The counts are of the start function's registrations (fewer than 20 here),
   # not handler-table positions, which start after Converse's own handlers.
@@ -68,7 +99,9 @@ if(RECONVERSE_SHRINK_EXPAND)
                    "-DEXPECT=rescale point must not be reached before this pass's start function"
                    -DSTATUS=nonzero -P ${_expect})
   set_tests_properties(rescale_noop-refuse-multipe
-                       rescale_noop-refuse-randomized rescale_noop-wrongreg
+                       rescale_noop-refuse-randomized
+                       rescale_noop-refuse-partitions rescale_noop-refuse-ipc
+                       rescale_noop-refuse-plain-init rescale_noop-wrongreg
                        rescale_noop-skipreg rescale_noop-exit-while-pending
                        rescale_noop-arm-in-thread rescale_noop-arm-in-ccd
                        rescale_noop-point-in-start PROPERTIES TIMEOUT 60)
@@ -76,7 +109,7 @@ if(RECONVERSE_SHRINK_EXPAND)
   if(RECONVERSE_ENABLE_COMM_LCI2)
     string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
     rescale_noop_pass(rescale_noop-multinode "${_launcher} -n 3"
-                      "16 3000 2 +pe 3" "${_pass} 2")
+                      "16 3000 2 +pe 3" "CmiRescaleRefusal\\(\\): NULL.*${_pass} 2")
     rescale_noop_pass(rescale_noop-2proc-multinode "${_launcher} -n 2"
                       "16 3000 2 +pe 2" "${_pass} 2")
     rescale_noop_pass(rescale_noop-keep-multinode "${_launcher} -n 3"
@@ -97,14 +130,21 @@ if(RECONVERSE_SHRINK_EXPAND)
                      "-DARGS=0 1 1 -exitrace +pe 3"
                      "-DEXPECT=reached the rescale point while the others exited"
                      -DSTATUS=nonzero -P ${_expect})
-    # +ipc has no effect in one process, so this test uses two
     add_test(NAME rescale_noop-refuse-ipc-multinode
              COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 2"
                      "-DARGS=0 1 1 +pe 2 +ipc"
-                     "-DEXPECT=cannot rescale: \\+ipc" -DSTATUS=nonzero
-                     -P ${_expect})
+                     "-DEXPECT=${_rescalable} cannot be combined with \\+ipc: drop one of the two options"
+                     "-DFORBID=${_startup_forbid}" -P ${_expect})
+    # every process refuses; process 0 alone prints the reason
+    add_test(NAME rescale_noop-refuse-randomized-multinode
+             COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 3"
+                     "-DARGS=0 1 1 +pe 3 +randomized_msgq"
+                     "-DEXPECT=${_rescalable} cannot be combined with \\+randomized_msgq: drop one of the two options"
+                     "-DFORBID=${_startup_forbid}" -P ${_expect})
     set_tests_properties(rescale_noop-refuse-multipe-multinode
                          rescale_noop-exitrace-multinode
-                         rescale_noop-refuse-ipc-multinode PROPERTIES TIMEOUT 60)
+                         rescale_noop-refuse-ipc-multinode
+                         rescale_noop-refuse-randomized-multinode
+                         PROPERTIES TIMEOUT 60)
   endif()
 endif()
