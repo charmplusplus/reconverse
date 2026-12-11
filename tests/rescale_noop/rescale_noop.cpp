@@ -62,7 +62,11 @@
 //                      topology calls, which replay their own, and the rest
 //                      after them. Then it registers one new handler, which
 //                      must be appended, and keeps all that remain and 0
-//                      registrations, which must keep nothing
+//                      registrations, which must keep nothing. The resume
+//                      hook repoints the kept slot of the first registration
+//                      with CmiNumberHandler; a message the survivor pass
+//                      sends to that slot must run the new function, which
+//                      points the slot back
 //   -pointInStart      the rescale point is called from a handler that
 //                      CsdSchedulePoll runs inside the first pass's start
 //                      function
@@ -134,12 +138,18 @@ enum Mode { kPlain, kReduce, kPointCheck, kWrongReg, kSkipReg,
             kExitWhilePending, kArmInThread, kArmInCcd, kPointInStart,
             kLateReg, kExitRace, kKeep };
 
+// -keep: the index of the first pass's first registration, -1 otherwise
+int g_keptH = -1;
+void repointHandler(void *vmsg);
+
 // The resume hook's calls and the last pass it was given.
 int g_hookCalls = 0;
 int g_hookPass = -1;
 void resumeHook(int pass) {
   g_hookCalls++;
   g_hookPass = pass;
+  // -keep: the survivor pass keeps this slot with the repoint
+  if (g_keptH >= 0) CmiNumberHandler(g_keptH, repointHandler);
 }
 
 // Per-PE state, kept in a Cpv variable.
@@ -162,6 +172,7 @@ struct PeState {
   int attempt = 0; // ConverseCleanup calls in the current rescale
   int timerRuns = 0;
   int lateH = -1; // -latereg: the index the first pass's late handler got
+  int repointRuns = 0; // -keep: messages to g_keptH that ran repointHandler
   long crossedTokens = 0;
   long runs[kKinds] = {0};
   long afterPoint[kKinds] = {0};
@@ -300,6 +311,31 @@ void lateHandler(void *vmsg) {
 void extraHandler(void *vmsg) {
   CmiFree(vmsg);
   CmiAbort("rescale_noop: extraHandler ran\n");
+}
+
+// -keep: the function the first pass registers at g_keptH, and the one the
+// resume hook points that slot at. The message carries the pass it was sent
+// in.
+struct KeptMsg {
+  CmiMessageHeader header;
+  int pass;
+};
+void keptHandler(void *vmsg) {
+  KeptMsg *m = (KeptMsg *)vmsg;
+  fail(CpvAccess(st), "-keep: the kept slot ran its first function, not the "
+                      "resume hook's repoint",
+       m->pass, CmiRescalePass());
+  CmiFree(vmsg);
+}
+void repointHandler(void *vmsg) {
+  KeptMsg *m = (KeptMsg *)vmsg;
+  PeState *s = CpvAccess(st);
+  if (m->pass != CmiRescalePass())
+    fail(s, "-keep: repoint message from another pass", m->pass,
+         CmiRescalePass());
+  s->repointRuns++;
+  CmiNumberHandler(g_keptH, keptHandler);
+  CmiFree(vmsg);
 }
 
 void armAction(void *) {
@@ -566,11 +602,15 @@ void sendStats(void *, double) {
   bool waiting = s->timerRuns < CmiRescalePass();
   for (int k = kSelf; k < kLocalKinds; k++)
     if (s->runs[k] < CmiRescalePass()) waiting = true;
+  if (s->mode == kKeep && s->repointRuns < CmiRescalePass()) waiting = true;
   if (s->mode != kReduce && s->mode != kPointCheck && waiting &&
       CmiWallTimer() - s->armTime < 10.0) {
     CcdCallFnAfter(sendStats, NULL, 5.0);
     return;
   }
+  if (s->mode == kKeep && s->repointRuns != CmiRescalePass())
+    fail(s, "-keep: repoint messages run / passes", s->repointRuns,
+         CmiRescalePass());
   sendNote(kStats, s);
 }
 
@@ -591,7 +631,7 @@ void startFn(int argc, char **argv) {
   const bool kept = keep && pass > 0;
   int keepCount[3] = {0, 0, 0}; // the survivor pass's counts
   if (keep && pass == 0) {
-    CmiRegisterHandler(extraHandler);
+    g_keptH = CmiRegisterHandler(keptHandler);
     g_keepBefore = CmiRescaleStartupHandlerCount();
   } else if (kept) {
     CmiRescaleKeepHandlers(g_keepBefore);
@@ -619,6 +659,11 @@ void startFn(int argc, char **argv) {
   if (kept) {
     CmiRescaleKeepHandlers(-1);
     keepCount[2] = CmiRescaleStartupHandlerCount();
+    // the kept slot must run the resume hook's repoint
+    KeptMsg *m = (KeptMsg *)CmiAlloc(sizeof(KeptMsg));
+    CmiSetHandler(m, g_keptH);
+    m->pass = pass;
+    CmiSyncSendAndFree(CmiMyPe(), sizeof(KeptMsg), m);
     const int first[kHandlers] = {tokenH, armH,       noteH,  collectH,
                                   probeH, redResultH, retryH, stopH};
     for (int i = 0; i < kHandlers; i++) h[i] = first[i];
