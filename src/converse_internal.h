@@ -28,6 +28,12 @@ typedef struct GroupDef_s {
 void CmiStartThreads(char **argv);
 // Installs the fatal-signal stack-trace handlers unless +truecrash is given.
 void CmiInitCrashHandlers(char **argv);
+// Stores up to max return addresses of the calling thread's stack, skipping
+// nSkip innermost frames besides its own; returns how many it stored.
+int CmiCaptureStack(void **frames, int max, int nSkip);
+// Prints frames from CmiCaptureStack to stderr, one per line, as
+// CmiPrintStackTrace does.
+void CmiPrintStack(void *const *frames, int n);
 // Registers the Cfuture store handler; runs on every PE (futures.cpp).
 void CfutureModuleInit(void);
 void converseRunPe(int rank, int everReturn);

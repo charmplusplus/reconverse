@@ -147,6 +147,7 @@ set `LCT_PMI_BACKEND=local`.
 - **`+region_arena_bytes <num>`**: with `+ipc`, where the process shares its host with another, `CmiRegionAlloc` takes regions from a shared-memory arena of this many bytes of address space, which the host's other processes map and copy into directly; pages are allocated when first touched (on Linux, reserved in `/dev/shm` when the region is allocated). Default 256 MiB; 0 for no arena. A region that does not fit, or whose memory `/dev/shm` cannot hold, is ordinary memory, which those processes reach through the network. See [Regions and counters](#regions-and-counters-conv-regionh).
 - **`+region_verbose`**: say how a `CmiPut`, `CmiGet` or `CmiSignal` to another process travels, the first time each way is used, and every time a shared-memory way is not used where it could have been (without it, each kind of such failure is reported once, in every build).
 - **`+region_destroy_report_s <seconds>`**: a `CmiRegionDestroy` or `CmiCounterDestroy` still waiting after this long prints one line to stderr saying what it waits for (a process that has not detached, contributions that have not landed, regions not yet destroyed). Default 30; 0 turns it off.
+- **`+msg_free_history <N>`**: in builds with error checking (`RECONVERSE_ERROR_CHECKING`), each PE holds the last N messages it freed out of reuse (default 64; 1 to 65536, and at most N x 64 KiB of messages) and records where each was freed, so that a duplicate free of one aborts with the stack of the first free as well as its own. Without the option those builds still abort on a duplicate free, and on handling or sending a freed message, of a message among the last 64. Production builds have neither and leave the option in argv. See [Duplicate frees of messages](doc/internals/message-free-checks.md).
 - **`+randomized_msgq`**: run messages in a uniformly random order, for shaking out message-order races. See [Randomized message order](#randomized-message-order-randomized_msgq). Cannot be combined with `+old-scheduler`.
 - **`+randomized_seed <N>`**: base seed for `+randomized_msgq`. Defaults to a value taken from the wall clock; the startup banner prints the seed in use.
 - **`+glibc_tuned_malloc`**: on glibc systems, raise glibc's malloc thresholds at startup (`mallopt`: mmap threshold 32 MB, trim threshold 1 GB, top pad 256 MB) and print `Reconverse> glibc malloc (+glibc_tuned_malloc): ...`. Off by default; accepted and ignored on other C libraries. See [glibc malloc tuning](#glibc-malloc-tuning-glibc_tuned_malloc).
@@ -613,7 +614,8 @@ shared memory can miss such a destroy the same way. The CMake option
 it) adds the checks that cost something on every contribution: a contribution
 that arrives after its round fired and before the re-arm, and, for counters
 created with `CMI_COUNTER_CHECK_ROUNDS`, one that would count in place of
-another round's.
+another round's. The same option turns on the checks for duplicate frees of
+messages (see `+msg_free_history`).
 
 ## Randomized message order (`+randomized_msgq`)
 

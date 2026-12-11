@@ -39,6 +39,18 @@
 #endif
 
 // GLOBALS
+// On in error-checking builds (RECONVERSE_ERROR_CHECKING); see CmiFree.
+#ifndef CMI_MSG_FREE_CHECKS
+#define CMI_MSG_FREE_CHECKS 0
+#endif
+#if CMI_MSG_FREE_CHECKS
+// The reference count CmiFree leaves in a block it freed: positive and below
+// CMK_PERSISTENT_REFBASE, so neither a nested message nor a persistent buffer.
+#define CMI_FREED_REFCOUNT 0x3F0FF0F0
+static void CmiFreedRingDrain();
+static void CmiFreedRingInitArgs(char **argv);
+#endif
+
 static char **Cmi_argv;
 char **Cmi_argvcopy; // do not remove, needed for tracing
 int Cmi_npes;        // total number of PE's across the entire system
@@ -464,6 +476,9 @@ static void CmiJoinPeThreads();
 // free their per-PE queues and handler vectors.
 static void CmiNodeTeardown(const char *caller) {
   static std::atomic<int> arrived{0};
+#if CMI_MSG_FREE_CHECKS
+  CmiFreedRingDrain();
+#endif
   comm_backend::exitThread();
   int n = std::atomic_fetch_add_explicit(&arrived, 1, std::memory_order_release) + 1;
   if (n > CmiMyNodeSize())
@@ -920,6 +935,9 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   CmiInitHwlocTopology();
 #endif
 
+#if CMI_MSG_FREE_CHECKS
+  CmiFreedRingInitArgs(argv);
+#endif
   backend_poll_freq = BACKEND_POLL_FREQ_DEFAULT;
   CmiGetArgInt(argv, "+backend_poll_freq", &backend_poll_freq);
   thread_queue_max = 16;
@@ -1288,6 +1306,119 @@ void CmiPushNode(void *msg) {
   CmiNodeQueue->push(msg);
 }
 
+#if CMI_MSG_FREE_CHECKS
+// Duplicate-free checks; see doc/internals/message-free-checks.md.
+namespace {
+const int kFreedFrames = 24;
+struct FreedStack {
+  void *frames[kFreedFrames];
+  int n;
+};
+// This thread's freed blocks not yet returned to the allocator, oldest at
+// head. stacks parallels blocks when +msg_free_history records stacks.
+struct FreedRing {
+  void **blocks;
+  FreedStack *stacks;
+  int head;
+  int count;
+  size_t bytes;
+  bool off; // drained at teardown: later frees go to the allocator at once
+};
+thread_local FreedRing t_freed = {nullptr, nullptr, 0, 0, 0, false};
+int g_freedCapacity = 64;
+size_t g_freedMaxBytes = 64 * 65536;
+bool g_freedStacks = false;
+
+void freedRingPop(FreedRing &r) {
+  void *blk = r.blocks[r.head];
+  r.bytes -= (size_t)SIZEFIELD(blk);
+  r.head = (r.head + 1) % g_freedCapacity;
+  r.count--;
+  comm_backend::free(blk);
+}
+
+// Takes a poisoned ordinary block; returns the oldest to the allocator when
+// the ring is over its count or byte bound.
+void freedRingPush(void *blk) {
+  FreedRing &r = t_freed;
+  size_t size = (size_t)SIZEFIELD(blk);
+  if (r.off || size > g_freedMaxBytes) {
+    comm_backend::free(blk);
+    return;
+  }
+  if (r.blocks == nullptr) {
+    r.blocks = (void **)calloc(g_freedCapacity, sizeof(void *));
+    if (g_freedStacks)
+      r.stacks = (FreedStack *)calloc(g_freedCapacity, sizeof(FreedStack));
+    if (r.blocks == nullptr || (g_freedStacks && r.stacks == nullptr))
+      CmiAbort("CmiFree: out of memory for the freed-message ring\n");
+  }
+  while (r.count == g_freedCapacity ||
+         (r.count > 0 && r.bytes + size > g_freedMaxBytes))
+    freedRingPop(r);
+  int slot = (r.head + r.count) % g_freedCapacity;
+  r.blocks[slot] = blk;
+  if (r.stacks)
+    r.stacks[slot].n = CmiCaptureStack(r.stacks[slot].frames, kFreedFrames, 0);
+  r.count++;
+  r.bytes += size;
+}
+
+[[noreturn]] void freedAbort(void *blk, void *msg, const char *what) {
+  FreedRing &r = t_freed;
+  int found = -1;
+  for (int i = 0; i < r.count && found < 0; i++) {
+    int slot = (r.head + i) % g_freedCapacity;
+    if (r.blocks[slot] == blk) found = slot;
+  }
+  if (found >= 0 && r.stacks) {
+    fprintf(stderr, "[%d] The message %p was freed earlier on this PE at:\n",
+            CmiMyPe(), msg);
+    CmiPrintStack(r.stacks[found].frames, r.stacks[found].n);
+  } else if (found >= 0) {
+    fprintf(stderr, "[%d] Run with +msg_free_history <N> to see the stack of "
+            "the first free.\n", CmiMyPe());
+  }
+  CmiAbort("%s %p (freed earlier%s)\n", what, msg,
+           found >= 0 ? " on this PE" : "");
+}
+} // namespace
+
+// Returns this thread's held blocks to the allocator; later frees go to it
+// at once.
+static void CmiFreedRingDrain() {
+  FreedRing &r = t_freed;
+  while (r.count > 0) freedRingPop(r);
+  free(r.blocks);
+  free(r.stacks);
+  r.blocks = nullptr;
+  r.stacks = nullptr;
+  r.off = true;
+}
+
+static void CmiFreedRingInitArgs(char **argv) {
+  int n = 0;
+  if (CmiGetArgIntDesc(argv, "+msg_free_history", &n,
+                       "error-checking builds: hold the last N freed messages "
+                       "per PE and record where each was freed")) {
+    if (n < 1 || n > 65536)
+      CmiAbort("+msg_free_history %d: give a count from 1 to 65536\n", n);
+    g_freedCapacity = n;
+    g_freedMaxBytes = (size_t)n * 65536;
+    g_freedStacks = true;
+  }
+}
+
+// Aborts if msg's own header says it was freed (nested messages are checked
+// in CmiFree, through their enclosing block).
+#define CMI_CHECK_NOT_FREED(msg, what)                                         \
+  do {                                                                         \
+    if (REFFIELD(msg) == CMI_FREED_REFCOUNT) freedAbort(msg, msg, what);       \
+  } while (0)
+#else
+#define CMI_CHECK_NOT_FREED(msg, what) ((void)0)
+#endif
+
 void *CmiAlloc(int size) {
   if (size <= 0) {
     CmiPrintf("CmiAlloc: size <= 0\n");
@@ -1335,6 +1466,14 @@ void CmiFree(void *msg) {
   }
   void *parentBlk = CmiAllocFindEnclosing(msg);
   int refCount = REFFIELDDEC(parentBlk);
+#if CMI_MSG_FREE_CHECKS
+  if (refCount == CMI_FREED_REFCOUNT)
+    freedAbort(parentBlk, msg, "CmiFree: duplicate free of a message");
+  // an idle persistent receive buffer holds exactly the base
+  if (refCount == CMK_PERSISTENT_REFBASE)
+    freedAbort(parentBlk, msg,
+               "CmiFree: duplicate free of a persistent receive buffer");
+#endif
 
   // Persistent receive buffers carry a reference count biased above
   // CMK_PERSISTENT_REFBASE. They belong to their channel, not to the
@@ -1346,12 +1485,11 @@ void CmiFree(void *msg) {
     return;
   }
 
-  // TODO: does this make sense??
-  // if(refCount==0) /* Logic error: reference count shouldn't already have been
-  // zero */
-  //   CmiAbort("CmiFree reference count was zero-- is this a duplicate free?");
-
   if (refCount == 1) {
+#if CMI_MSG_FREE_CHECKS
+    // before the IPC pool can hand the block out again
+    REFFIELDSET(parentBlk, CMI_FREED_REFCOUNT);
+#endif
     // we should only free _our_ IPC blocks -- so calling CmiFree on
     // an IPC block issued by another process will cause a bad free!
     // (note -- this would only occur if you alloc an ipc block then
@@ -1371,15 +1509,21 @@ void CmiFree(void *msg) {
       return;
     }
 
-    //free(BLKSTART(parentBlk));
+#if CMI_MSG_FREE_CHECKS
+    freedRingPush(parentBlk);
+#else
     comm_backend::free(parentBlk);
+#endif
   }
-  
 }
 
 int CmiGetReference(void *blk) { return REFFIELD(CmiAllocFindEnclosing(blk)); }
 
-void CmiReference(void *blk) { REFFIELDINC(CmiAllocFindEnclosing(blk)); }
+void CmiReference(void *blk) {
+  void *parentBlk = CmiAllocFindEnclosing(blk);
+  CMI_CHECK_NOT_FREED(parentBlk, "CmiReference: a reference to a freed message");
+  REFFIELDINC(parentBlk);
+}
 
 int CmiSize(void *blk) { return SIZEFIELD(blk); }
 
@@ -1402,6 +1546,7 @@ void CmiSyncSendAndFree(int destPE, int messageSize, void *msg) {
 }
 
 void CmiSyncSendAndFreeNoPersistent(int destPE, int messageSize, void *msg) {
+  CMI_CHECK_NOT_FREED(msg, "CmiSyncSendAndFree: sending a freed message");
   CmiMessageHeader *header = static_cast<CmiMessageHeader *>(msg);
 
   header->destPE = destPE;
@@ -1857,6 +2002,7 @@ CmiHandler CmiGetHandlerFunction(void *msg) {
 }
 
 void CmiHandleMessage(void *msg) {
+  CMI_CHECK_NOT_FREED(msg, "CmiHandleMessage: handling a freed message");
   // process event
   CmiMessageHeader *header = (CmiMessageHeader *)msg;
   int handler = header->handlerId;

@@ -107,6 +107,12 @@ void CmiPrintStackTrace(int nSkip) {
   printFrames(frames, n, 0);
 }
 
+int CmiCaptureStack(void **frames, int max, int nSkip) {
+  return CaptureStackBackTrace((DWORD)(nSkip + 1), (DWORD)max, frames, NULL);
+}
+
+void CmiPrintStack(void *const *frames, int n) { printFrames(frames, n, 0); }
+
 // The exception, and the POSIX signal the same fault raises elsewhere, so
 // that a report reads (and greps) the same on every platform.
 static const char *exceptionName(DWORD code, const char **signame) {
@@ -193,12 +199,9 @@ void CmiInitCrashHandlers(char **argv) {
 #include <sys/ucontext.h>
 #endif
 
-void CmiPrintStackTrace(int nSkip) {
-  void *frames[kMaxFrames];
-  const int n = backtrace(frames, kMaxFrames);
-  nSkip += 1; // this function's own frame
-  fprintf(stderr, "[%d] Stack trace (most recent call first):\n", CmiMyPe());
-  for (int i = nSkip; i < n; i++) {
+// Frames are return addresses (see the top of this file).
+static void printReturnAddresses(void *const *frames, int n) {
+  for (int i = 0; i < n; i++) {
     Dl_info info;
     const char *name = nullptr;
     const char *object = "?";
@@ -215,12 +218,32 @@ void CmiPrintStackTrace(int nSkip) {
         object = slash ? slash + 1 : info.dli_fname;
       }
     }
-    fprintf(stderr, "[%d]   #%-2d %s (%s) [%p]\n", CmiMyPe(), i - nSkip,
+    fprintf(stderr, "[%d]   #%-2d %s (%s) [%p]\n", CmiMyPe(), i,
             name ? name : "??", object, frames[i]);
     free(demangled);
   }
   fflush(stderr);
 }
+
+void CmiPrintStackTrace(int nSkip) {
+  void *frames[kMaxFrames];
+  const int n = backtrace(frames, kMaxFrames);
+  nSkip += 1; // this function's own frame
+  fprintf(stderr, "[%d] Stack trace (most recent call first):\n", CmiMyPe());
+  if (n > nSkip) printReturnAddresses(frames + nSkip, n - nSkip);
+  else fflush(stderr);
+}
+
+int CmiCaptureStack(void **frames, int max, int nSkip) {
+  void *all[kMaxFrames];
+  const int n = backtrace(all, kMaxFrames);
+  nSkip += 1; // this function's own frame
+  int k = 0;
+  for (int i = nSkip; i < n && k < max; i++) frames[k++] = all[i];
+  return k;
+}
+
+void CmiPrintStack(void *const *frames, int n) { printReturnAddresses(frames, n); }
 
 static const char *signalName(int sig) {
   switch (sig) {

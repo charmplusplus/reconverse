@@ -291,12 +291,13 @@ if(RECONVERSE_ROOT_PROJECT)
 endif()
 
 # The checks of regions and counters that cost something on every
-# contribution (include/conv-region.h). AUTO, the default, decides at every
-# configure: on where CMK_OPTIMIZE is 0 (a standalone Debug build, a Charm++
-# build without --with-production), so reconfiguring a directory from Debug
-# to Release turns them off. ON or OFF overrides it.
+# contribution (include/conv-region.h), and the checks for duplicate frees of
+# messages (doc/internals/message-free-checks.md). AUTO, the default, decides
+# at every configure: on where CMK_OPTIMIZE is 0 (a standalone Debug build, a
+# Charm++ build without --with-production), so reconfiguring a directory from
+# Debug to Release turns them off. ON or OFF overrides it.
 set(RECONVERSE_ERROR_CHECKING AUTO CACHE STRING
-    "check the use of regions and counters (readiness, rounds): AUTO (where CMK_OPTIMIZE is 0), ON or OFF")
+    "check the use of regions and counters (readiness, rounds) and duplicate frees of messages: AUTO (where CMK_OPTIMIZE is 0), ON or OFF")
 set_property(CACHE RECONVERSE_ERROR_CHECKING PROPERTY STRINGS AUTO ON OFF)
 if(RECONVERSE_ERROR_CHECKING STREQUAL "AUTO")
   if(CMK_OPTIMIZE)
@@ -310,9 +311,11 @@ else()
   set(RECONVERSE_REGION_CHECKS OFF)
 endif()
 if(RECONVERSE_REGION_CHECKS)
-  target_compile_definitions(reconverse PRIVATE CMI_REGION_CHECKS=1)
+  target_compile_definitions(reconverse PRIVATE CMI_REGION_CHECKS=1
+                                                CMI_MSG_FREE_CHECKS=1)
 else()
-  target_compile_definitions(reconverse PRIVATE CMI_REGION_CHECKS=0)
+  target_compile_definitions(reconverse PRIVATE CMI_REGION_CHECKS=0
+                                                CMI_MSG_FREE_CHECKS=0)
 endif()
 
 if(RECONVERSE_ENABLE_CPU_AFFINITY)
