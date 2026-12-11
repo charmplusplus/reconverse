@@ -475,24 +475,27 @@ table built on HAPI. Two tables come with reconverse:
   `hipMemcpyAsync` with the default direction, and a completion that is an
   event recorded on the stream. Events come from a per-PE pool per device
   (created once, recorded many times). Each PE keeps a FIFO of pending
-  completions per stream, and the poll queries only the oldest event of
-  each stream, since events on one stream complete in order.
+  completions per stream and device (the NULL stream is a different stream
+  on each device), and the poll queries only the oldest event of each FIFO,
+  since events on one stream complete in order; one device's completions do
+  not wait behind another's.
   An event must be recorded on its stream's device (design Q66), and the
   completion is recorded later than the copy, at the batch's end, when
-  another device may be current. So `copyAsync` notes the stream's device
-  when it issues a copy: `cudaStreamGetDevice` (CUDA 12.8 and later) or
-  `hipStreamGetDevice`; for the NULL stream, and with CUDA 12.0 to 12.7, the
-  device current at the call, which the program must have made the
-  stream's (as a kernel launch on the stream needs). `onComplete` makes that
-  device current around `cudaEventRecord` and restores the previous one. A
-  batch of only 0-byte copies issues no copy, and its stream's device is
-  taken at `onComplete`. The driver API (`cuStreamGetCtx`) would answer for
-  any stream on CUDA 12.0 to 12.7, at the price of linking `libcuda`; the
-  rule above avoids it.
+  another device may be current. So `copyAsync` returns the stream's device:
+  `cudaStreamGetDevice` (CUDA 12.8 and later) or `hipStreamGetDevice`; for
+  the NULL stream, and with CUDA 12.0 to 12.7, the device current at the
+  call, which the program must have made the stream's (as a kernel launch on
+  the stream needs). It does so for a 0-byte copy too, without copying. The
+  core keys the batch on that device and passes it to `onComplete`, which
+  makes it current around `cudaEventRecord` and restores the previous one.
+  The driver API (`cuStreamGetCtx`) would answer for any stream on CUDA 12.0
+  to 12.7, at the price of linking `libcuda`; the rule above avoids it.
 - `CmiDeviceOpsMock` (`conv-region-device.cpp`), for tests without a GPU:
   device memory is host memory from `malloc`, recorded with its device (two
   devices) so that `pointerDevice` answers for any address inside an
-  allocation. Each PE keeps one queue of copies and completions in issue
+  allocation. Each PE has a current device (`CmiDeviceOpsMockSetDevice`, 0
+  at start), which `copyAsync` returns as every stream's device, as CUDA
+  before 12.8 does. Each PE keeps one queue of copies and completions in issue
   order, whatever their stream; its poll runs what was queued before its
   previous poll, so a copy lands, and its completion runs, one scheduler
   iteration after it was issued. A program that reads a region before the
@@ -525,16 +528,20 @@ in-flight count and the registration's `outstanding` count, as a transfer to
 another process does. `deviceIssue` then issues the copy with `copyAsync` on
 the caller's stream before the call returns (design P2), and aborts if it
 fails, so that work the caller queues on the stream after the call runs
-after the copy, and adds the copy's entry to the PE's open batch.
+after the copy, and adds the copy's entry to the PE's open batch. A 0-byte
+copy calls `copyAsync` too, which copies nothing and returns the stream's
+device.
 
 **The batch** holds only completions. Each PE (thread-local state in
-`conv-region-device.cpp`) has at most one open batch, on one stream, of
-entries {counter line, local counter, handle, registration, put or get}.
-A copy on another stream records the open batch's completion first; the
+`conv-region-device.cpp`) has at most one open batch, on one stream of one
+device (the device `copyAsync` returned), of entries {counter line, local
+counter, handle, registration, put or get}. A copy on another stream or
+device records the open batch's completion, after the copy is issued (the
+device is known only then); the
 256th entry records it at once; and the scheduler records it at every
 iteration (`CmiRegionDevicePoll`, called from `CmiSchedulerPollIpc`, which
 every loop calls once per iteration, so after each handler). Recording is
-one `onComplete` on the batch's stream. Batches are reused, so the steady
+one `onComplete` on the batch's stream and device. Batches are reused, so the steady
 state allocates nothing. A per-PE count of the open batch and the recorded
 batches whose completion has not run lets `CmiRegionDevicePoll` return
 after one thread-local load on a PE with no device copies outstanding; the

@@ -644,9 +644,11 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    issued, for tests without a GPU.
    CmiPut and CmiGet issue a device copy with copyAsync on the caller's
    stream before they return, and abort if it fails. The completions are
-   batched: a PE's device puts and gets on one stream share one onComplete,
-   recorded when a put or get on another stream comes, at 256 of them, and
-   at the end of each scheduler iteration (after each handler). The
+   batched: a PE's device puts and gets on one stream of one device (the
+   device copyAsync returns; the NULL stream is a different stream on each
+   device) share one onComplete, recorded when a put or get on another
+   stream or device comes, at 256 of them, and at the end of each scheduler
+   iteration (after each handler). The
    batch's completion decrements each counter once, by the number of the
    batch's puts it received. Within the owner's process, a device put
    lands at its completion; only a detach notice, and the destroy that
@@ -657,11 +659,14 @@ typedef struct CmiDeviceOps {
   /* the device p is on, CMI_DEVICE_NONE or CMI_DEVICE_MANAGED */
   int (*pointerDevice)(const void *p);
   /* n bytes from src to dst on stream, after its queued work; either may be
-     host or device memory, of any device; 0 on success */
+     host or device memory, of any device. n may be 0: nothing is copied.
+     Returns the stream's device, or a negative value if the copy could not
+     be issued */
   int (*copyAsync)(void *dst, const void *src, size_t n, void *stream);
   /* fn(arg) runs on the calling PE, from its scheduler, once the work queued
-     on stream before this call has completed */
-  void (*onComplete)(void *stream, void (*fn)(void *), void *arg);
+     on stream before this call has completed; dev is the stream's device,
+     as copyAsync returned it for that work */
+  void (*onComplete)(void *stream, int dev, void (*fn)(void *), void *arg);
   void *(*allocDevice)(size_t n, int devId); /* NULL on failure */
   void (*freeDevice)(void *p);
   /* runs the completions that are ready on the calling PE; called at
@@ -674,12 +679,16 @@ typedef struct CmiDeviceOps {
    run. Installing the same table again is allowed; another one aborts.
    Aborts if any member but poll is NULL. */
 void CmiRegionSetDeviceOps(const CmiDeviceOps *ops);
-/* CmiDeviceOpsNative records each completion's event on the stream's
-   device: cudaStreamGetDevice (CUDA 12.8 and later) or hipStreamGetDevice;
-   for the NULL stream, and with CUDA before 12.8, the device current at the
-   CmiPut or CmiGet call, which must then be the stream's. */
+/* CmiDeviceOpsNative's copyAsync returns the stream's device:
+   cudaStreamGetDevice (CUDA 12.8 and later) or hipStreamGetDevice; for the
+   NULL stream, and with CUDA before 12.8, the device current at the CmiPut
+   or CmiGet call, which must then be the stream's. Each completion's event
+   is recorded on that device. */
 const CmiDeviceOps *CmiDeviceOpsNative(void);
 const CmiDeviceOps *CmiDeviceOpsMock(void);
+/* The calling PE's current device under the mock, 0 or 1 (0 at start); the
+   mock's copyAsync returns it as the device of every stream. */
+void CmiDeviceOpsMockSetDevice(int dev);
 
 #ifdef __cplusplus
 }

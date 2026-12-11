@@ -1,8 +1,8 @@
 // CmiDeviceOpsNative: device operations on the CUDA or HIP runtime, for
 // Converse programs and reconverse's tests (Charm++ installs its own, on
 // HAPI). A completion is an event, from a per-PE pool per device, recorded
-// on the stream's device and queued in the calling PE's FIFO for its stream;
-// the poll queries the oldest event of each stream. See
+// on the stream's device and queued in the calling PE's FIFO for that stream
+// and device; the poll queries the oldest event of each FIFO. See
 // doc/internals/persistent-family.md, "Device memory".
 
 #include "converse_internal.h"
@@ -37,15 +37,14 @@ struct Pending {
   void (*fn)(void *);
   void *arg;
 };
-// A stream's completions, in the order they were recorded.
+// The completions of one stream of one device, in the order they were
+// recorded. The NULL stream is a different stream on each device.
 struct StreamQueue {
   void *stream;
+  int dev;
   std::deque<Pending> q;
 };
 thread_local std::vector<StreamQueue> t_queues;
-// The device of each stream with copies whose completion is not recorded
-// yet, taken at its latest copyAsync.
-thread_local std::vector<std::pair<void *, int>> t_streamDev;
 // Events for reuse, by device.
 thread_local std::vector<std::vector<GpuEvent>> t_events;
 
@@ -97,29 +96,15 @@ int nativePointerDevice(const void *p) {
 }
 
 int nativeCopyAsync(void *dst, const void *src, size_t n, void *stream) {
-  if (GPU(MemcpyAsync)(dst, src, n, GPU(MemcpyDefault), (GpuStream)stream) !=
-      GPU(Success))
-    return 1;
-  int dev = streamDevice(stream);
-  for (auto &e : t_streamDev)
-    if (e.first == stream) {
-      e.second = dev;
-      return 0;
-    }
-  t_streamDev.push_back({stream, dev});
-  return 0;
+  if (n > 0 && GPU(MemcpyAsync)(dst, src, n, GPU(MemcpyDefault),
+                                (GpuStream)stream) != GPU(Success)) {
+    (void)GPU(GetLastError)();
+    return -1;
+  }
+  return streamDevice(stream);
 }
 
-void nativeOnComplete(void *stream, void (*fn)(void *), void *arg) {
-  int dev = -1;
-  for (size_t i = 0; i < t_streamDev.size(); i++)
-    if (t_streamDev[i].first == stream) {
-      dev = t_streamDev[i].second;
-      t_streamDev[i] = t_streamDev.back();
-      t_streamDev.pop_back();
-      break;
-    }
-  if (dev < 0) dev = streamDevice(stream);
+void nativeOnComplete(void *stream, int dev, void (*fn)(void *), void *arg) {
   int cur = currentDevice();
   if (cur != dev && GPU(SetDevice)(dev) != GPU(Success))
     CmiAbort("regions: could not make device %d current\n", dev);
@@ -137,11 +122,11 @@ void nativeOnComplete(void *stream, void (*fn)(void *), void *arg) {
              "device %d\n", stream, dev);
   if (cur != dev) (void)GPU(SetDevice)(cur);
   for (StreamQueue &s : t_queues)
-    if (s.stream == stream) {
+    if (s.stream == stream && s.dev == dev) {
       s.q.push_back(Pending{e, dev, fn, arg});
       return;
     }
-  t_queues.push_back(StreamQueue{stream, {Pending{e, dev, fn, arg}}});
+  t_queues.push_back(StreamQueue{stream, dev, {Pending{e, dev, fn, arg}}});
 }
 
 int nativePoll(void) {

@@ -4,7 +4,7 @@ add_reconverse_executable(region_device_local region_device_local.cpp)
 # (origins on the owner's PE) and four.
 set(_cases put rounds other_device local get nocounter actions qd batch256
     batch257 stream_change stream_order detach_inflight detach_inflight_create
-    detach_inflight_all mixed_batch errors)
+    detach_inflight_all mixed_batch null_two_devices zero_dev errors)
 foreach(_case ${_cases})
   foreach(_pes 1 4)
     add_test(NAME region_device_local_${_case}_pe${_pes}
@@ -15,7 +15,8 @@ foreach(_case ${_cases})
 endforeach()
 
 # Other message orders: the randomized queue and the original scheduler.
-foreach(_case local qd stream_change)
+foreach(_case local qd stream_change detach_inflight detach_inflight_create
+        detach_inflight_all)
   foreach(_sched randomized_msgq old-scheduler)
     add_test(NAME region_device_local_${_case}_${_sched}_pe4
              COMMAND region_device_local ${_case} +pe 4 +${_sched})
@@ -39,7 +40,7 @@ set_tests_properties(region_device_local_remote_2proc
 # The CUDA or HIP operations, on a node with two devices (77: skipped).
 if(RECONVERSE_ENABLE_CUDA OR RECONVERSE_ENABLE_HIP)
   foreach(_case put other_device get local stream_order stream_change
-          mixed_batch detach_inflight stream_dev1)
+          mixed_batch detach_inflight stream_dev1 null_two_devices)
     add_test(NAME region_device_local_native_${_case}_pe2
              COMMAND region_device_local ${_case} native +pe 2)
     set_tests_properties(region_device_local_native_${_case}_pe2 PROPERTIES

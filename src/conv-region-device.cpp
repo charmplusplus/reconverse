@@ -23,9 +23,11 @@ std::atomic<const CmiDeviceOps *> g_ops{nullptr};
 // A batch's completion is recorded at this many copies (design 8.2, A.4.6).
 constexpr size_t kBatchMax = 256;
 
-// Copies issued on one stream whose completion is recorded together.
+// Copies issued on one stream of one device whose completion is recorded
+// together. The NULL stream is a different stream on each device.
 struct Batch {
   void *stream;
+  int dev; // the stream's device, as copyAsync returned it
   std::vector<DeviceCopy> copies;
 };
 
@@ -80,7 +82,7 @@ void batchDone(void *arg) {
 void closeBatch(const CmiDeviceOps *ops) {
   Batch *b = t_open;
   t_open = nullptr;
-  ops->onComplete(b->stream, batchDone, b);
+  ops->onComplete(b->stream, b->dev, batchDone, b);
 }
 
 } // namespace
@@ -102,11 +104,13 @@ const CmiDeviceOps *needDeviceOps(const char *call) {
 void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c) {
   const CmiDeviceOps *ops = deviceOps();
-  const char *call = c.put ? "CmiPut" : "CmiGet";
-  if (t_open != nullptr && t_open->stream != stream) closeBatch(ops);
-  if (bytes > 0 && ops->copyAsync(dst, src, bytes, stream) != 0)
+  // called for 0 bytes too: the table returns the stream's device
+  int dev = ops->copyAsync(dst, src, bytes, stream);
+  if (dev < 0)
     CmiAbort("%s: a device copy of %zu bytes from %p to %p on stream %p "
-             "failed\n", call, bytes, src, dst, stream);
+             "failed\n", c.put ? "CmiPut" : "CmiGet", bytes, src, dst, stream);
+  if (t_open != nullptr && (t_open->stream != stream || t_open->dev != dev))
+    closeBatch(ops);
   if (t_open == nullptr) {
     if (t_free.empty()) {
       t_open = new Batch();
@@ -115,6 +119,7 @@ void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
       t_free.pop_back();
     }
     t_open->stream = stream;
+    t_open->dev = dev;
     t_outstanding++;
   }
   t_open->copies.push_back(c);
@@ -147,7 +152,9 @@ bool CmiRegionDevicePoll(void) {
 
 // ---------------------------------------------------------------------------
 // The mock operations: device memory is host memory from malloc, recorded
-// with its device (two devices, 0 and 1). Each PE keeps one queue of copies
+// with its device (two devices, 0 and 1). Each PE has a current device (0 at
+// start; CmiDeviceOpsMockSetDevice), which copyAsync returns as the device
+// of every stream, as CUDA before 12.8 does. Each PE keeps one queue of copies
 // and completions, whatever their stream, in issue order; its poll runs
 // those that were queued before its previous poll, so a copy lands, and its
 // completion runs, one scheduler iteration after it was issued. No IPC.
@@ -174,6 +181,7 @@ struct MockPe {
   std::vector<MockOp> issued, due; // due: queued before the last poll
 };
 thread_local MockPe t_mock;
+thread_local int t_mockDev = 0;
 
 int mockPointerDevice(const void *p) {
   uintptr_t a = (uintptr_t)p;
@@ -185,11 +193,11 @@ int mockPointerDevice(const void *p) {
 }
 
 int mockCopyAsync(void *dst, const void *src, size_t n, void *) {
-  t_mock.issued.push_back(MockOp{dst, src, n, nullptr, nullptr});
-  return 0;
+  if (n > 0) t_mock.issued.push_back(MockOp{dst, src, n, nullptr, nullptr});
+  return t_mockDev;
 }
 
-void mockOnComplete(void *, void (*fn)(void *), void *arg) {
+void mockOnComplete(void *, int, void (*fn)(void *), void *arg) {
   t_mock.issued.push_back(MockOp{nullptr, nullptr, 0, fn, arg});
 }
 
@@ -242,3 +250,10 @@ const CmiDeviceOps g_mockOps = makeMockOps();
 } // namespace
 
 const CmiDeviceOps *CmiDeviceOpsMock(void) { return &g_mockOps; }
+
+void CmiDeviceOpsMockSetDevice(int dev) {
+  if (dev < 0 || dev >= kMockDevices)
+    CmiAbort("CmiDeviceOpsMockSetDevice: the mock has devices 0 and 1, not "
+             "%d\n", dev);
+  t_mockDev = dev;
+}

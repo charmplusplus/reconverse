@@ -485,8 +485,8 @@ and a copy completes one scheduler iteration after it is issued. A `CmiPut`
 or `CmiGet` into or from a device region, or with a stream, issues its copy
 on that stream (NULL: the default stream) before it returns, and decrements
 its counters once the copy has completed; a PE's completions are batched per
-stream and recorded when the stream changes, at 256 copies, and at the end of
-each scheduler iteration. Managed memory is refused for regions of either
+stream and device, and recorded when either changes, at 256 copies, and at
+the end of each scheduler iteration. Managed memory is refused for regions of either
 kind.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
