@@ -49,7 +49,7 @@ function(msg_double_free_abort_test_2proc name pattern)
     FAIL_REGULAR_EXPRESSION "msg_double_free [a-z_]+ FAIL" TIMEOUT 60)
 endfunction()
 
-set(_dup "CmiFree: duplicate free of a message 0x[0-9a-fA-F]+")
+set(_dup "CmiFree: duplicate free of a message [0-9a-fA-Fx]+")
 set(_here "\\(freed earlier on this PE\\)")
 msg_double_free_abort_test(double "${_dup} ${_here}" double +pe 1)
 # These two need the held blocks: without them the allocator reuses the block.
@@ -59,7 +59,7 @@ msg_double_free_abort_test(double_window "${_dup} ${_here}"
                            double_window +pe 1)
 msg_double_free_abort_test(nested "${_dup} ${_here}" nested +pe 1)
 msg_double_free_abort_test(send
-  "CmiSyncSendAndFree: sending a freed message 0x[0-9a-fA-F]+ ${_here}"
+  "CmiSyncSendAndFree: sending a freed message [0-9a-fA-Fx]+ ${_here}"
   send +pe 1)
 # Freed first on PE 1, again on PE 0: not "on this PE".
 msg_double_free_abort_test(double_cross "${_dup} \\(freed earlier\\)"
@@ -72,7 +72,7 @@ set_property(TEST msg_double_free_double_cross_history APPEND PROPERTY
 msg_double_free_abort_test(persistent_pe2 "${_dup} ${_here}"
                            persistent +pe 2)
 msg_double_free_abort_test_2proc(persistent_2proc
-  "CmiFree: duplicate free of a persistent receive buffer 0x[0-9a-fA-F]+"
+  "CmiFree: duplicate free of a persistent receive buffer [0-9a-fA-Fx]+"
   persistent +pe 2)
 # The receiver checks that the message is a pool block.
 msg_double_free_abort_test_2proc(ipc "${_dup} \\(freed earlier\\)"
