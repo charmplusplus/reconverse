@@ -874,10 +874,10 @@ in the resume hook.
 Code above Converse must:
 
 - repeat its handler registrations on the survivor pass, in the order of the
-  first pass, up to the end of the start function. Each registration gets
-  the index it got on the first pass. A different function at an index, or
-  fewer registrations by the end of the start function, aborts the run.
-  Later registrations are appended as usual;
+  first pass, up to the end of the start function, or keep them. Each
+  registration gets the index it got on the first pass. A different function
+  at an index, or fewer registrations by the end of the start function,
+  aborts the run. Later registrations are appended as usual;
 - call `CmiNumberHandler` only on an index that `CmiRegisterHandler`
   returned;
 - not register Ccd callbacks again (they are kept);
@@ -885,6 +885,26 @@ Code above Converse must:
   `CmiInitCPUTopology`, a one-sided transfer, or a send on a persistent
   channel (`CmiUsePersistentHandle`) is in progress. The rescale point does
   not detect these.
+
+A survivor's start function may keep registrations instead of repeating
+them:
+
+```c
+void CmiRescaleKeepHandlers(int n);
+int CmiRescaleStartupHandlerCount(void);
+```
+
+`CmiRescaleKeepHandlers(n)` keeps the next `n` registrations of the first
+pass's start function (all that remain for `n < 0`) with their indices and
+their current table entries. Call it on each PE, on a survivor pass, inside
+the start function; elsewhere, or with `n` larger than what remains, it
+aborts. Registrations after it continue the replay, so a start function can
+keep some, repeat others (such as those of `CmiInitCPUTopology`) and keep
+the rest. `CmiRescaleStartupHandlerCount()` returns, inside the start
+function, the handlers it has registered or kept so far on this pass, and
+after it, the number the first pass's start function registered; record it
+on the first pass at each point where a survivor will switch between keeping
+and repeating.
 
 ### Runs that cannot rescale
 
@@ -896,8 +916,8 @@ aborts.
 
 `tests/rescale_noop` runs a counted ring through several no-op rescales,
 with and without a reduction open at the rescale point, with a check of the
-layer above that postpones each rescale twice (`-pointcheck`), and checks the
-refusals.
+layer above that postpones each rescale twice (`-pointcheck`), with
+survivors that keep their registrations (`-keep`), and checks the refusals.
 
 ## Example Steps to Build and Run Reconverse
 

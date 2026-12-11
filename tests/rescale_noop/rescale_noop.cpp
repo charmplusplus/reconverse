@@ -56,6 +56,13 @@
 //                      registers one more handler in its start function than
 //                      the first pass did; that one must be appended, after
 //                      the late one, without an abort
+//   -keep              each survivor pass keeps the first pass's
+//                      registrations with CmiRescaleKeepHandlers instead of
+//                      repeating them: one registration made before the
+//                      topology calls, which replay their own, and the rest
+//                      after them. Then it registers one new handler, which
+//                      must be appended, and keeps all that remain and 0
+//                      registrations, which must keep nothing
 //   -pointInStart      the rescale point is called from a handler that
 //                      CsdSchedulePoll runs inside the first pass's start
 //                      function
@@ -125,7 +132,7 @@ enum { kHandlers = 8 };
 
 enum Mode { kPlain, kReduce, kPointCheck, kWrongReg, kSkipReg,
             kExitWhilePending, kArmInThread, kArmInCcd, kPointInStart,
-            kLateReg, kExitRace };
+            kLateReg, kExitRace, kKeep };
 
 // The resume hook's calls and the last pass it was given.
 int g_hookCalls = 0;
@@ -572,13 +579,30 @@ void collectHandler(void *vmsg) {
   sendStats(NULL, 0);
 }
 
+// -keep: CmiRescaleStartupHandlerCount() on the first pass before and after
+// the topology calls, and at the end of the registrations
+int g_keepBefore, g_keepAfter, g_keepAll;
+
 void startFn(int argc, char **argv) {
   const int pass = CmiRescalePass();
   // The arguments are the first pass's on every pass.
+  // -keep: the first pass registers one handler before the topology calls
+  const bool keep = CmiGetArgFlag(argv, "-keep");
+  const bool kept = keep && pass > 0;
+  int keepCount[3] = {0, 0, 0}; // the survivor pass's counts
+  if (keep && pass == 0) {
+    CmiRegisterHandler(extraHandler);
+    g_keepBefore = CmiRescaleStartupHandlerCount();
+  } else if (kept) {
+    CmiRescaleKeepHandlers(g_keepBefore);
+    keepCount[0] = CmiRescaleStartupHandlerCount();
+  }
   CmiInitCPUAffinity(argv);
   CmiInitCPUTopology(argv);
+  if (keep && pass == 0) g_keepAfter = CmiRescaleStartupHandlerCount();
+  if (kept) keepCount[1] = CmiRescaleStartupHandlerCount();
 
-  Mode mode = kPlain;
+  Mode mode = keep ? kKeep : kPlain;
   if (CmiGetArgFlag(argv, "-reduce")) mode = kReduce;
   if (CmiGetArgFlag(argv, "-pointcheck")) mode = kPointCheck;
   if (CmiGetArgFlag(argv, "-wrongreg")) mode = kWrongReg;
@@ -592,23 +616,39 @@ void startFn(int argc, char **argv) {
   argc = CmiGetArgc(argv);
 
   int h[kHandlers];
-  // -wrongreg: the survivor pass registers another function first
-  h[0] = tokenH = CmiRegisterHandler(
-      pass > 0 && mode == kWrongReg ? stopHandler : tokenHandler);
-  h[1] = armH = CmiRegisterHandler(armHandler);
-  h[2] = noteH = CmiRegisterHandler(noteHandler);
-  h[3] = collectH = CmiRegisterHandler(collectHandler);
-  h[4] = probeH = CmiRegisterHandler(probeHandler);
-  h[5] = redResultH = CmiRegisterHandler(redResultHandler);
-  h[6] = retryH = CmiRegisterHandler(retryHandler);
-  // -skipreg: the survivor pass leaves out its last registration
-  if (pass == 0 || mode != kSkipReg)
-    h[7] = stopH = CmiRegisterHandler(stopHandler);
-  else
-    h[7] = stopH;
-  // -latereg: one more registration than on the first pass
-  const int extraH =
-      pass > 0 && mode == kLateReg ? CmiRegisterHandler(extraHandler) : -1;
+  if (kept) {
+    CmiRescaleKeepHandlers(-1);
+    keepCount[2] = CmiRescaleStartupHandlerCount();
+    const int first[kHandlers] = {tokenH, armH,       noteH,  collectH,
+                                  probeH, redResultH, retryH, stopH};
+    for (int i = 0; i < kHandlers; i++) h[i] = first[i];
+  } else {
+    // -wrongreg: the survivor pass registers another function first
+    h[0] = tokenH = CmiRegisterHandler(
+        pass > 0 && mode == kWrongReg ? stopHandler : tokenHandler);
+    h[1] = armH = CmiRegisterHandler(armHandler);
+    h[2] = noteH = CmiRegisterHandler(noteHandler);
+    h[3] = collectH = CmiRegisterHandler(collectHandler);
+    h[4] = probeH = CmiRegisterHandler(probeHandler);
+    h[5] = redResultH = CmiRegisterHandler(redResultHandler);
+    h[6] = retryH = CmiRegisterHandler(retryHandler);
+    // -skipreg: the survivor pass leaves out its last registration
+    if (pass == 0 || mode != kSkipReg)
+      h[7] = stopH = CmiRegisterHandler(stopHandler);
+    else
+      h[7] = stopH;
+  }
+  if (keep && pass == 0) g_keepAll = CmiRescaleStartupHandlerCount();
+  // -latereg, -keep: one more registration than on the first pass
+  const int extraH = pass > 0 && (mode == kLateReg || mode == kKeep)
+                         ? CmiRegisterHandler(extraHandler)
+                         : -1;
+  // -keep: nothing of the first pass's start function remains after the new
+  // registration, so keeping all that remain, or 0, keeps nothing
+  if (kept) {
+    CmiRescaleKeepHandlers(-1);
+    CmiRescaleKeepHandlers(0);
+  }
 
   if (mode == kPointCheck) {
     static const int kinds[] = {CMI_RESCALE_POINT_OPEN, CMI_RESCALE_POINT_PAIR};
@@ -660,6 +700,19 @@ void startFn(int argc, char **argv) {
     if (mode == kLateReg && extraH <= s->lateH)
       fail(s, "the extra handler was not appended after the late one",
            extraH, s->lateH);
+    if (mode == kKeep) {
+      const int want[3] = {g_keepBefore, g_keepAfter, g_keepAll};
+      for (int i = 0; i < 3; i++)
+        if (keepCount[i] != want[i])
+          fail(s, "-keep: start-function handler count", keepCount[i],
+               want[i]);
+      if (extraH <= s->handlers[kHandlers - 1])
+        fail(s, "-keep: the new handler was not appended", extraH,
+             s->handlers[kHandlers - 1]);
+      if (CmiRescaleStartupHandlerCount() != g_keepAll + 1)
+        fail(s, "-keep: count after the new handler",
+             CmiRescaleStartupHandlerCount(), g_keepAll + 1);
+    }
     if (g_hookCalls != pass || g_hookPass != pass)
       fail(s, "resume hook calls / pass", g_hookCalls, g_hookPass);
     if (CmiNumPhysicalNodes() != s->physNodes)

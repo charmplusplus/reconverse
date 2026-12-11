@@ -375,6 +375,13 @@ int CmiRescalePass(void) { return 0; }
 
 void CmiSetRescaleResumeHook(CmiRescaleResumeFn fn) { (void)fn; }
 
+void CmiRescaleKeepHandlers(int n) {
+  (void)n;
+  notBuilt("CmiRescaleKeepHandlers");
+}
+
+int CmiRescaleStartupHandlerCount(void) { return 0; }
+
 void CmiRescaleSetPointCheck(int n, const int *kinds,
                              const char *const *names,
                              CmiRescalePointCheckFn fn) {
