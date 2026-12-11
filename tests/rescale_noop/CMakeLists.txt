@@ -15,6 +15,24 @@ if(NOT RECONVERSE_SHRINK_EXPAND)
                    "-DEXPECT=CmiRescaleRefusal\\(\\): reconverse was built without RECONVERSE_SHRINK_EXPAND.*CmiRescaleRequest: reconverse was built without RECONVERSE_SHRINK_EXPAND"
                    -DSTATUS=nonzero -P ${_expect})
   set_tests_properties(rescale_noop-refuse-not-built PROPERTIES TIMEOUT 60)
+elseif(CMK_USE_SHMEM)
+  # A build in which the layer above builds a shared-memory pool: every
+  # rescalable run is refused in ConverseInit, so the other entries cannot run.
+  set(_shmem_reason "${_rescalable} cannot be combined with a build with CMK_USE_SHMEM")
+  add_test(NAME rescale_noop-refuse-shmem-build
+           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1"
+                   "-DEXPECT=${_shmem_reason}"
+                   "-DFORBID=${_startup_forbid}" -P ${_expect})
+  set_tests_properties(rescale_noop-refuse-shmem-build PROPERTIES TIMEOUT 60)
+  if(RECONVERSE_ENABLE_COMM_LCI2)
+    string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
+    add_test(NAME rescale_noop-refuse-shmem-build-multinode
+             COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 2"
+                     "-DARGS=0 1 1 +pe 2" "-DEXPECT=${_shmem_reason}"
+                     "-DFORBID=${_startup_forbid}" -P ${_expect})
+    set_tests_properties(rescale_noop-refuse-shmem-build-multinode
+                         PROPERTIES TIMEOUT 60)
+  endif()
 else()
 
   # Runs that must succeed: PE 0 prints PASS, then the exit hook prints its

@@ -76,6 +76,13 @@ bool g_ipcByMode = false;
 bool g_partitionsByReplicas = false;
 // CmiMakeIpcManager was called in this rescalable run.
 bool g_poolMade = false;
+// The layer above builds a shared-memory pool in its start function
+// (CMK_USE_SHMEM, Charm++'s --enable-shmem).
+#ifdef CMK_USE_SHMEM
+const bool kShmemBuild = true;
+#else
+const bool kShmemBuild = false;
+#endif
 
 // The index of opt in argv, or -1.
 int argIndex(char **argv, const char *opt) {
@@ -152,11 +159,16 @@ const char *CmiRescaleRefusal(void) {
                                 "of the two options, or give +ipcmode off"
                : RESCALABLE_RUN " cannot be combined with +ipc: drop one of "
                                 "the two options";
+  if (kShmemBuild)
+    return RESCALABLE_RUN " cannot be combined with a build with "
+                          "CMK_USE_SHMEM (Charm++'s --enable-shmem), whose "
+                          "shared-memory pool the layer above builds: use a "
+                          "build without --enable-shmem, or start the run "
+                          "without +rescalable";
   if (g_poolMade || CsvAccess(coreIpcManager_) != nullptr)
     return RESCALABLE_RUN " cannot be combined with a shared-memory pool "
-                          "(a Charm++ build with --enable-shmem): use a "
-                          "Charm++ build without --enable-shmem, or start "
-                          "the run without +rescalable";
+                          "(CmiMakeIpcManager): start the run without "
+                          "+rescalable";
   if (CmiSchedulerIsRandomized())
     return RESCALABLE_RUN " cannot be combined with +randomized_msgq: drop "
                           "one of the two options";
@@ -206,7 +218,8 @@ void CmiRescaleStartupRefusal(char **argv) {
   CmiRescaleRefuseAtStartup();
 }
 
-// CmiMakeIpcManager, on entry.
+// CmiMakeIpcManager, on entry. A backstop: ConverseInit has already refused
+// a CMK_USE_SHMEM build.
 void CmiRescaleRefusePool(void) {
   if (!_Cmi_rescalable) return;
   g_poolMade = true;

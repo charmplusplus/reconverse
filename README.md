@@ -939,10 +939,11 @@ reason, naming the option given, to stderr, for example
 Error: a rescalable run (+rescalable, ConverseInitRescalable) cannot be combined with +randomized_msgq: drop one of the two options
 ```
 
-These are refused in `ConverseInit`, before any PE thread starts. A
-shared-memory pool built by Charm++'s `--enable-shmem` is refused when the
-layer above starts building it (`CmiMakeIpcManager`, inside its start
-function), in the same way.
+These are refused in `ConverseInit`, before any PE thread starts. A build
+with `CMK_USE_SHMEM` (which Charm++'s `--enable-shmem` sets; Charm++ then
+builds a shared-memory pool in its start function) is refused there too,
+so in such a build a rescalable program that uses Reconverse alone is
+refused as well.
 
 ```c
 const char *CmiRescaleRefusal(void);

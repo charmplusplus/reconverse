@@ -78,8 +78,9 @@ jobs:
       # The shared-memory IPC pool is built unconditionally and turned on at
       # run time with +ipc, so the tests above already cover it. This build
       # only checks that CMK_USE_SHMEM -- which Charm++'s buildcmake passes
-      # for --enable-shmem -- still configures and still works.
-      - name: With the LCI communication backend and CMK_USE_SHMEM=ON
+      # for --enable-shmem -- still configures and still works, and that a
+      # rescalable run is refused in such a build (rescale_noop).
+      - name: With the LCI communication backend, CMK_USE_SHMEM=ON and RECONVERSE_SHRINK_EXPAND=ON
         shell: bash
         run: |
             cmake \
@@ -90,9 +91,10 @@ jobs:
                 -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
                 -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
                 -DCMK_USE_SHMEM=ON \
+                -DRECONVERSE_SHRINK_EXPAND=ON \
                 .
             cmake --build build-shmem --target all
-            ctest --test-dir build-shmem --extra-verbose --timeout 120 -R 'runtime_modes|ipc'
+            ctest --test-dir build-shmem --extra-verbose --timeout 120 -R 'runtime_modes|ipc|rescale_noop'
 
       # The whole test suite with RECONVERSE_SHRINK_EXPAND=ON, including the
       # rescale_noop entries.
