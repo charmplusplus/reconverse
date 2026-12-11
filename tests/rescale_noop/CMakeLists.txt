@@ -190,4 +190,14 @@ else()
                          rescale_noop-refuse-randomized-multinode
                          PROPERTIES TIMEOUT 60)
   endif()
+  if(RECONVERSE_ENABLE_COMM_LCW)
+    # LCW has no allreduce: refused at startup in more than one process
+    string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
+    add_test(NAME rescale_noop-refuse-lcw-multinode
+             COMMAND ${CMAKE_COMMAND} ${_prog} "-DLAUNCHER=${_launcher} -n 2"
+                     "-DARGS=0 1 1 +pe 2 +backend lcw"
+                     "-DEXPECT=${_rescalable} of more than one process cannot be combined with a communication backend without allreduce \\(LCW\\)"
+                     "-DFORBID=${_startup_forbid}" -P ${_expect})
+    set_tests_properties(rescale_noop-refuse-lcw-multinode PROPERTIES TIMEOUT 60)
+  endif()
 endif()

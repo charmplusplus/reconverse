@@ -114,7 +114,9 @@ jobs:
             cmake --build build-rescale --target all
             ctest --test-dir build-rescale --extra-verbose --timeout 120
 
-      - name: With the LCW communication backend
+      # RECONVERSE_SHRINK_EXPAND=ON: rescale_noop-refuse-lcw-multinode checks
+      # that a rescalable run of two processes on LCW is refused at startup.
+      - name: With the LCW communication backend and RECONVERSE_SHRINK_EXPAND=ON
         shell: bash
         run: |
             cmake \
@@ -124,6 +126,7 @@ jobs:
                 -DRECONVERSE_AUTOFETCH_LCW=ON \
                 -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
                 -DCMK_TASKQUEUE=ON \
+                -DRECONVERSE_SHRINK_EXPAND=ON \
                 .
             cmake --build build --target all
             ctest --test-dir build --extra-verbose --timeout 60
