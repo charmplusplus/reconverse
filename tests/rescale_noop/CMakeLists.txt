@@ -8,6 +8,9 @@ set(_prog -DPROG=$<TARGET_FILE:rescale_noop>)
 set(_startup_forbid
     "Error: a rescalable.*Error: a rescalable|CmiRescaleRefusal|Fatal signal|Segmentation fault|Stack trace")
 set(_rescalable "Error: a rescalable run \\(\\+rescalable, ConverseInitRescalable\\)")
+# CmiStartupExit calls the test's exit hook with 1 (in one process, after the
+# reason)
+set(_hook1 ".*rescale_noop: exit hook, status 1, pass 0")
 if(NOT RECONVERSE_SHRINK_EXPAND)
   # CmiRescaleRefusal() names the build option; the rescale request aborts.
   add_test(NAME rescale_noop-refuse-not-built
@@ -21,7 +24,7 @@ elseif(CMK_USE_SHMEM)
   set(_shmem_reason "${_rescalable} cannot be combined with a build with CMK_USE_SHMEM")
   add_test(NAME rescale_noop-refuse-shmem-build
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1"
-                   "-DEXPECT=${_shmem_reason}"
+                   "-DEXPECT=${_shmem_reason}${_hook1}"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   set_tests_properties(rescale_noop-refuse-shmem-build PROPERTIES TIMEOUT 60)
   if(RECONVERSE_ENABLE_COMM_LCI2)
@@ -65,43 +68,47 @@ else()
   # Runs that must stop with a given message: exit status 1, or an abort
   # without a segmentation fault.
   add_test(NAME rescale_noop-refuse-multipe
-           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=+pe 2" -P ${_expect})
+           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=+pe 2"
+                   "-DEXPECT=needs one PE per process${_hook1}" -P ${_expect})
   add_test(NAME rescale_noop-refuse-randomized
            COMMAND ${CMAKE_COMMAND} ${_prog}
                    "-DARGS=0 1 1 +pe 1 +randomized_msgq"
-                   "-DEXPECT=${_rescalable} cannot be combined with \\+randomized_msgq: drop one of the two options"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+randomized_msgq: drop one of the two options${_hook1}"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   add_test(NAME rescale_noop-refuse-partitions
            COMMAND ${CMAKE_COMMAND} ${_prog}
                    "-DARGS=0 1 1 +pe 1 +partitions 2"
-                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options${_hook1}"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   # the forms CmiGetArgIntDesc takes, and +replicas
   add_test(NAME rescale_noop-refuse-partitions-eq
            COMMAND ${CMAKE_COMMAND} ${_prog}
                    "-DARGS=0 1 1 +pe 1 +partitions=2"
-                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options${_hook1}"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   add_test(NAME rescale_noop-refuse-partitions-hex
            COMMAND ${CMAKE_COMMAND} ${_prog}
                    "-DARGS=0 1 1 +pe 1 +partitions 0x2"
-                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options${_hook1}"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   add_test(NAME rescale_noop-refuse-replicas
            COMMAND ${CMAKE_COMMAND} ${_prog}
                    "-DARGS=0 1 1 +pe 1 +replicas 2"
-                   "-DEXPECT=${_rescalable} cannot be combined with \\+replicas: drop one of the two options"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+replicas: drop one of the two options${_hook1}"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   # in one process too: +ipc gathers the topology before the start function
   add_test(NAME rescale_noop-refuse-ipc
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1 +ipc"
-                   "-DEXPECT=${_rescalable} cannot be combined with \\+ipc: drop one of the two options"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+ipc: drop one of the two options${_hook1}"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   # +ipcmode other than off asks for the pool without +ipc
   add_test(NAME rescale_noop-refuse-ipcmode
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1 +ipcmode shm"
-                   "-DEXPECT=${_rescalable} cannot be combined with \\+ipcmode: drop one of the two options, or give \\+ipcmode off"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+ipcmode: drop one of the two options, or give \\+ipcmode off${_hook1}"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
+  # +noipc wins over +ipc: the run is not refused
+  rescale_noop_pass(rescale_noop-ipc-noipc "" "4 2000 1 +pe 1 +ipc +noipc"
+                    "CmiRescaleRefusal\\(\\): NULL.*${_pass} 1")
   # +ipcmode off asks for no pool: the run is not refused
   rescale_noop_pass(rescale_noop-ipcmode-off "" "4 2000 1 +pe 1 +ipcmode off"
                     "CmiRescaleRefusal\\(\\): NULL.*${_pass} 1")
