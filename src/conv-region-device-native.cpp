@@ -1,9 +1,9 @@
 // CmiDeviceOpsNative: device operations on the CUDA or HIP runtime, for
 // Converse programs and reconverse's tests (Charm++ installs its own, on
-// HAPI). A completion is an event recorded on the stream, kept in the
-// calling PE's list and queried at its poll, every scheduler iteration.
-// Device numbers are the process's; an event is created on the current
-// device, which must be the stream's.
+// HAPI). A completion is an event, from a per-PE pool per device, recorded
+// on the stream's device and queued in the calling PE's FIFO for its stream;
+// the poll queries the oldest event of each stream. See
+// doc/internals/persistent-family.md, "Device memory".
 
 #include "converse_internal.h"
 #include "conv-region.h"
@@ -11,6 +11,8 @@
 #if CMK_CUDA || CMK_HIP
 
 #include <cstdint>
+#include <deque>
+#include <utility>
 #include <vector>
 
 #if CMK_CUDA
@@ -31,10 +33,48 @@ namespace {
 
 struct Pending {
   GpuEvent event;
+  int dev;
   void (*fn)(void *);
   void *arg;
 };
-thread_local std::vector<Pending> t_pending;
+// A stream's completions, in the order they were recorded.
+struct StreamQueue {
+  void *stream;
+  std::deque<Pending> q;
+};
+thread_local std::vector<StreamQueue> t_queues;
+// The device of each stream with copies whose completion is not recorded
+// yet, taken at its latest copyAsync.
+thread_local std::vector<std::pair<void *, int>> t_streamDev;
+// Events for reuse, by device.
+thread_local std::vector<std::vector<GpuEvent>> t_events;
+
+int currentDevice() {
+  int d = 0;
+  if (GPU(GetDevice)(&d) != GPU(Success))
+    CmiAbort("regions: could not read the current device\n");
+  return d;
+}
+
+// The device of stream: the runtime's answer where it has one, else the
+// current device.
+int streamDevice(void *stream) {
+#if CMK_CUDA && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+  int d = 0;
+  if (stream != nullptr) {
+    if (cudaStreamGetDevice((cudaStream_t)stream, &d) == cudaSuccess) return d;
+    (void)cudaGetLastError();
+  }
+#elif CMK_HIP
+  hipDevice_t d = 0;
+  if (stream != nullptr) {
+    if (hipStreamGetDevice((hipStream_t)stream, &d) == hipSuccess)
+      return (int)d;
+    (void)hipGetLastError();
+  }
+#endif
+  return currentDevice();
+}
 
 int nativePointerDevice(const void *p) {
 #if CMK_CUDA
@@ -57,72 +97,75 @@ int nativePointerDevice(const void *p) {
 }
 
 int nativeCopyAsync(void *dst, const void *src, size_t n, void *stream) {
-  return GPU(MemcpyAsync)(dst, src, n, GPU(MemcpyDefault), (GpuStream)stream) ==
-                 GPU(Success)
-             ? 0
-             : 1;
-}
-
-// One batched copy where the runtime has it (CUDA 12.8 and later, not on
-// the legacy stream 0); otherwise nonzero, and the caller copies one by one.
-int nativeCopyBatchAsync(void **dst, const void **src, size_t *n, size_t k,
-                         void *stream) {
-#if CMK_CUDA && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-  if (stream == nullptr) return 1;
-  cudaMemcpyAttributes attr{};
-  attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-  size_t attrIdx = 0;
-#if CUDART_VERSION >= 13000
-  cudaError_t e = cudaMemcpyBatchAsync(dst, src, n, k, &attr, &attrIdx, 1,
-                                       (cudaStream_t)stream);
-#else
-  size_t failIdx = 0;
-  cudaError_t e = cudaMemcpyBatchAsync(dst, src, n, k, &attr, &attrIdx, 1,
-                                       &failIdx, (cudaStream_t)stream);
-#endif
-  if (e != cudaSuccess) {
-    (void)cudaGetLastError();
+  if (GPU(MemcpyAsync)(dst, src, n, GPU(MemcpyDefault), (GpuStream)stream) !=
+      GPU(Success))
     return 1;
-  }
+  int dev = streamDevice(stream);
+  for (auto &e : t_streamDev)
+    if (e.first == stream) {
+      e.second = dev;
+      return 0;
+    }
+  t_streamDev.push_back({stream, dev});
   return 0;
-#else
-  (void)dst;
-  (void)src;
-  (void)n;
-  (void)k;
-  (void)stream;
-  return 1;
-#endif
 }
 
 void nativeOnComplete(void *stream, void (*fn)(void *), void *arg) {
+  int dev = -1;
+  for (size_t i = 0; i < t_streamDev.size(); i++)
+    if (t_streamDev[i].first == stream) {
+      dev = t_streamDev[i].second;
+      t_streamDev[i] = t_streamDev.back();
+      t_streamDev.pop_back();
+      break;
+    }
+  if (dev < 0) dev = streamDevice(stream);
+  int cur = currentDevice();
+  if (cur != dev && GPU(SetDevice)(dev) != GPU(Success))
+    CmiAbort("regions: could not make device %d current\n", dev);
+  if ((int)t_events.size() <= dev) t_events.resize(dev + 1);
   GpuEvent e;
-  if (GPU(EventCreateWithFlags)(&e, GPU(EventDisableTiming)) != GPU(Success) ||
-      GPU(EventRecord)(e, (GpuStream)stream) != GPU(Success))
-    CmiAbort("regions: could not record a device event on stream %p\n",
-             stream);
-  t_pending.push_back(Pending{e, fn, arg});
+  if (!t_events[dev].empty()) {
+    e = t_events[dev].back();
+    t_events[dev].pop_back();
+  } else if (GPU(EventCreateWithFlags)(&e, GPU(EventDisableTiming)) !=
+             GPU(Success)) {
+    CmiAbort("regions: could not create a device event on device %d\n", dev);
+  }
+  if (GPU(EventRecord)(e, (GpuStream)stream) != GPU(Success))
+    CmiAbort("regions: could not record a device event on stream %p of "
+             "device %d\n", stream, dev);
+  if (cur != dev) (void)GPU(SetDevice)(cur);
+  for (StreamQueue &s : t_queues)
+    if (s.stream == stream) {
+      s.q.push_back(Pending{e, dev, fn, arg});
+      return;
+    }
+  t_queues.push_back(StreamQueue{stream, {Pending{e, dev, fn, arg}}});
 }
 
 int nativePoll(void) {
-  std::vector<Pending> &v = t_pending;
-  if (v.empty()) return 0;
   std::vector<Pending> ready;
-  size_t keep = 0;
-  for (size_t i = 0; i < v.size(); i++) {
-    GpuError q = GPU(EventQuery)(v[i].event);
-    if (q == GPU(Success)) {
-      ready.push_back(v[i]);
-    } else if (q == GPU(ErrorNotReady)) {
-      v[keep++] = v[i];
+  for (size_t i = 0; i < t_queues.size();) {
+    std::deque<Pending> &q = t_queues[i].q;
+    while (!q.empty()) {
+      GpuError r = GPU(EventQuery)(q.front().event);
+      if (r == GPU(ErrorNotReady)) break;
+      if (r != GPU(Success))
+        CmiAbort("regions: a device event reports error %d\n", (int)r);
+      ready.push_back(q.front());
+      q.pop_front();
+    }
+    if (q.empty()) {
+      t_queues[i] = std::move(t_queues.back());
+      t_queues.pop_back();
     } else {
-      CmiAbort("regions: a device event reports error %d\n", (int)q);
+      i++;
     }
   }
-  v.resize(keep);
-  // the callbacks run after the list is consistent: they may add to it
+  // the callbacks run after the queues are consistent: they may add to them
   for (const Pending &p : ready) {
-    (void)GPU(EventDestroy)(p.event);
+    t_events[p.dev].push_back(p.event);
     p.fn(p.arg);
   }
   return (int)ready.size();
@@ -146,34 +189,17 @@ void *nativeAllocDevice(size_t n, int dev) {
 
 void nativeFreeDevice(void *p) { (void)GPU(Free)(p); }
 
-void *nativeAllocPinned(size_t n) {
-  void *p = nullptr;
-#if CMK_CUDA
-  if (cudaMallocHost(&p, n) != cudaSuccess) p = nullptr;
-#else
-  if (hipHostMalloc(&p, n, hipHostMallocDefault) != hipSuccess) p = nullptr;
-#endif
-  return p;
+CmiDeviceOps makeNativeOps() {
+  CmiDeviceOps o{};
+  o.pointerDevice = nativePointerDevice;
+  o.copyAsync = nativeCopyAsync;
+  o.onComplete = nativeOnComplete;
+  o.allocDevice = nativeAllocDevice;
+  o.freeDevice = nativeFreeDevice;
+  o.poll = nativePoll;
+  return o;
 }
-
-void nativeFreePinned(void *p) {
-#if CMK_CUDA
-  (void)cudaFreeHost(p);
-#else
-  (void)hipHostFree(p);
-#endif
-}
-
-// IPC, the allocation base and the remote-write flush come with the
-// same-host and cross-host milestones.
-const CmiDeviceOps g_nativeOps = {
-    nativePointerDevice, nullptr,
-    nullptr,             nullptr,
-    nullptr,             nativeCopyAsync,
-    nativeCopyBatchAsync, nativeOnComplete,
-    nullptr,             nativeAllocPinned,
-    nativeFreePinned,    nativeAllocDevice,
-    nativeFreeDevice,    nativePoll};
+const CmiDeviceOps g_nativeOps = makeNativeOps();
 
 } // namespace
 

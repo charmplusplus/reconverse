@@ -4,8 +4,9 @@
   Runs under the mock device operations (CmiDeviceOpsMock: device memory is
   host memory on two devices, and a copy lands one scheduler iteration after
   it is issued), or, with the argument `native`, under CmiDeviceOpsNative in
-  a CUDA or HIP build (by hand, on a node with two GPUs). The test installs
-  a table that forwards to one of them and records each PE's batches. With
+  a CUDA or HIP build (on a node with two GPUs). The test installs a table
+  that forwards to one of them, records each PE's completions with the
+  copies issued before each, and can hold completions back. With
   +pe 1 the origins share the owner's PE; with more, they are other PEs of
   its process, each with a stream of its own (PE 0 uses the default stream,
   NULL). The argument names the case; it prints "<case> PASS" or aborts.
@@ -32,11 +33,27 @@
                completion, and in flight on its attachment until then; a
                round of two puts counts 2 for the round and 2 for the copies
     batch256, batch257  one origin's 256 (257) puts on one stream in one
-               handler: one batch of 256 (and one of 1); one firing of a
-               counter of N 256 (257) with every byte
-    batch_fallback  the batch call refused: one copy per put, same result
-    stream_change  puts on streams A A A B B A, then CmiRegionDeviceFlush,
-               then A A: four batches of 3, 2, 1 and 2
+               handler: one completion for 256 (and one for 1); one firing
+               of a counter of N 256 (257) with every byte
+    stream_change  puts on streams A A A B B A in one handler, A A in the
+               next: completions for 3, 2, 1 and 2
+    stream_order  a get and a put on a stream, each followed by work the
+               test queues on the stream: that work sees the copy's result
+    detach_inflight  a put without a counter, its completion held by the
+               test's table, and a detach in the same handler; the owner's
+               destroy of a CmiRegionAlloc region, and freeDevice (once),
+               wait for the release
+    detach_inflight_create  the same over CmiRegionCreate: no freeDevice
+    detach_inflight_all  the same with no detach, and the owner's destroy
+               with CMI_DESTROY_DETACH_ALL
+    mixed_batch  one batch with two counters, local counters, a 0-byte put,
+               a get and a host region with a stream; then two held batches
+               on streams A and B, released B first
+    remote     two processes: a device target, and a host target with a
+               stream, from the other process return CMI_REGION_EUNSUPPORTED
+               (with +ipc, from a host peer); nothing counted
+    stream_dev1  native only: a put on a stream of device 1, device 0
+               current when its completion is recorded
     errors     the return codes: a put or get larger than its piece or past
                its end (CMI_REGION_ECAPACITY), a layout
                (CMI_REGION_EUNSUPPORTED), a counter-only target
@@ -48,7 +65,15 @@
     managed         managed memory given as CMI_MEM_DEVICE
     alloc_device    CmiRegionAlloc on a device that does not exist
     no_ops          a device region with no device operations installed
-    ops_change      another table installed once a device region exists
+    ops_change      another table installed
+    managed_host    managed memory given as CMI_MEM_HOST
+    past_alloc      a device region whose last byte is past its allocation
+    copy_fails      copyAsync fails
+    no_ops_stream   a host put with a stream, no device operations
+    device_src_host, device_dst_host  (error-checking builds) device memory
+                    as src of a host put, or dst of a host get
+  With `native`, every case exits 77 (skipped) where there are fewer than
+  two devices.
  ****************************************************************/
 
 #include <atomic>
@@ -76,35 +101,56 @@ static const int kPiece = 256;
 // ------------------------------------------------ the recording table
 static const CmiDeviceOps *g_base = nullptr;
 static CmiDeviceOps g_ops;
+// One recorded completion: the copies issued since the PE's previous one.
 struct BatchCall {
   size_t k;
   void *stream;
 };
 static thread_local std::vector<BatchCall> t_batchCalls;
+static thread_local size_t t_sinceComplete = 0;
 static thread_local int t_copies = 0, t_completions = 0;
-static std::atomic<bool> g_refuseBatch{false};
+// While t_hold is set, completions are kept in t_held until released.
+struct Held {
+  void *stream;
+  void (*fn)(void *);
+  void *arg;
+};
+static thread_local bool t_hold = false;
+static thread_local std::vector<Held> t_held;
+static std::atomic<bool> g_failCopy{false};
+static std::atomic<int> g_freed{0};
 static std::atomic<const char *> g_managed{nullptr}; // reported as managed
 static const size_t kManagedBytes = 64;
+// [g_noneFrom, g_noneTo) is reported as not device memory
+static std::atomic<const char *> g_noneFrom{nullptr}, g_noneTo{nullptr};
 
 static int wPointerDevice(const void *p) {
+  const char *c = (const char *)p;
   const char *m = g_managed.load();
-  if (m != nullptr && (const char *)p >= m && (const char *)p < m + kManagedBytes)
-    return CMI_DEVICE_MANAGED;
+  if (m != nullptr && c >= m && c < m + kManagedBytes) return CMI_DEVICE_MANAGED;
+  if (c >= g_noneFrom.load() && c < g_noneTo.load()) return CMI_DEVICE_NONE;
   return g_base->pointerDevice(p);
 }
 static int wCopyAsync(void *d, const void *s, size_t n, void *st) {
+  if (g_failCopy.load()) return 1;
   t_copies++;
+  t_sinceComplete++;
   return g_base->copyAsync(d, s, n, st);
-}
-static int wCopyBatchAsync(void **d, const void **s, size_t *n, size_t k,
-                           void *st) {
-  t_batchCalls.push_back({k, st});
-  if (g_refuseBatch.load() || g_base->copyBatchAsync == nullptr) return 1;
-  return g_base->copyBatchAsync(d, s, n, k, st);
 }
 static void wOnComplete(void *st, void (*fn)(void *), void *arg) {
   t_completions++;
-  g_base->onComplete(st, fn, arg);
+  t_batchCalls.push_back({t_sinceComplete, st});
+  t_sinceComplete = 0;
+  if (t_hold) t_held.push_back({st, fn, arg});
+  else g_base->onComplete(st, fn, arg);
+}
+static void wFreeDevice(void *p) {
+  g_freed++;
+  g_base->freeDevice(p);
+}
+// Passes held completion i to the base table.
+static void release(size_t i) {
+  g_base->onComplete(t_held[i].stream, t_held[i].fn, t_held[i].arg);
 }
 
 // ------------------------------------------------------------ helpers
@@ -210,11 +256,12 @@ static void *myStream() {
 
 // ----------------------------------------------------------- messages
 enum Op { OP_PUT, OP_ACK, OP_DETACH, OP_GET, OP_GOT, OP_FINISHED,
-          OP_DETACHED, OP_DESTROYED, OP_LANDED, OP_POLL, OP_RUN, OP_REPORT };
+          OP_DETACHED, OP_DESTROYED, OP_LANDED, OP_POLL, OP_RUN, OP_REPORT,
+          OP_ATTACHED, OP_DESTROY, OP_RELEASE, OP_NEXT };
 struct Msg {
   char core[CmiMsgHeaderSizeBytes];
   int op, round, from, a;
-  CmiTarget t;
+  CmiTarget t, t2;
 };
 CpvDeclare(int, msgIdx);
 CpvDeclare(int, firedIdx);
@@ -721,20 +768,20 @@ void start() {
 
 // ---------------------------------------------- batches and streams
 namespace batch {
-// The origin (the last PE) issues its puts in one handler; the owner (PE 0)
-// asks it for its record once the counter fires.
-int n;
-std::vector<BatchCall> want; // the batch calls the origin must have made
-int wantCopies, wantCompletions;
-std::vector<void *> streams; // streams[i] for put i; filled by the origin
+// The origin (the last PE) issues puts 0 .. split-1 in one handler and the
+// rest in the next; the owner (PE 0) asks it for its record once the
+// counter fires.
+int n, split;
+std::vector<BatchCall> want; // the completions the origin must record
+std::vector<void *> streams; // streams[i] for put i
 CmiRegion r;
 CmiCounter c;
 CmiTarget t;
-void *mem;
+void *mem, *src;
 const int kBytes = 16;
 int dones;
 void allDone(void *) {
-  if (++dones == 2) pass("batches as expected, one firing, every byte checked");
+  if (++dones == 2) pass("completions as expected, one firing, every byte checked");
 }
 void onRound(void *, CmiCounter) {
   for (int i = 0; i < n; i++)
@@ -742,7 +789,6 @@ void onRound(void *, CmiCounter) {
   sendMsg(npes() - 1, OP_REPORT);
 }
 void report() {
-  // the record of this origin's PE
   bool same = t_batchCalls.size() == want.size();
   for (size_t i = 0; same && i < want.size(); i++)
     same = t_batchCalls[i].k == want[i].k &&
@@ -751,51 +797,35 @@ void report() {
     char s[256] = "";
     for (auto &b : t_batchCalls)
       snprintf(s + strlen(s), sizeof(s) - strlen(s), " %zu@%p", b.k, b.stream);
-    fail("batch calls:%s; expected %zu", s, want.size());
+    fail("completions:%s; expected %zu", s, want.size());
   }
-  if (t_completions != wantCompletions)
-    fail("%d completions, expected %d", t_completions, wantCompletions);
-  if (!g_native && t_copies != wantCopies)
-    fail("%d single copies, expected %d", t_copies, wantCopies);
+  if (t_copies != n) fail("%d copies, expected %d", t_copies, n);
   CmiDetachTarget(t_o.att, nullptr, nullptr);
   sendMsg(0, OP_ACK);
 }
-void issue(Msg *m) {
-  attOf(m);
-  void *src = devAlloc((size_t)n * kBytes, 0);
-  for (int i = 0; i < n; i++) fillDev((char *)src + i * kBytes, 1, i, 0, kBytes);
-  t_batchCalls.clear();
-  t_copies = 0;
-  t_completions = 0;
-  for (int i = 0; i < n; i++) {
-    if (i > 0 && streams[i] == (void *)1) CmiRegionDeviceFlush();
-    void *s = streams[i] == (void *)1 ? streams[i - 1] : streams[i];
+void issue(int from, int to) {
+  for (int i = from; i < to; i++)
     ok(CmiPut(t_o.att, i * kBytes, (char *)src + i * kBytes, kBytes, nullptr,
-              nullptr, s),
+              nullptr, streams[i]),
        "CmiPut");
-  }
 }
 void on(Msg *m) {
   switch (m->op) {
-  case OP_RUN: issue(m); break;
+  case OP_RUN:
+    attOf(m);
+    src = devAlloc((size_t)n * kBytes, 0);
+    for (int i = 0; i < n; i++) fillDev((char *)src + i * kBytes, 1, i, 0, kBytes);
+    t_batchCalls.clear();
+    t_copies = 0;
+    issue(0, split);
+    if (split < n) sendMsg(CmiMyPe(), OP_NEXT);
+    break;
+  case OP_NEXT: issue(split, n); break;
   case OP_REPORT: report(); break;
   case OP_ACK:
     CmiRegionDestroy(r, 0, allDone, nullptr);
     CmiCounterDestroy(c, 0, allDone, nullptr);
     break;
-  }
-}
-// One stream for every put.
-void startN(int count, bool refuse) {
-  n = count;
-  g_refuseBatch = refuse;
-  void *s = makeStream(1);
-  streams.assign(n, s);
-  for (int done = 0; done < n; done += 256) {
-    int k = n - done < 256 ? n - done : 256;
-    if (k > 1) want.push_back({(size_t)k, s});
-    if (k == 1 || refuse) wantCopies += k;
-    wantCompletions++;
   }
 }
 void begin() {
@@ -805,20 +835,434 @@ void begin() {
   t = CmiTargetMake(r, CMI_PIECE_ALL, c);
   sendMsg(npes() - 1, OP_RUN, 0, &t);
 }
-void start256() { startN(256, false); begin(); }
-void start257() { startN(257, false); begin(); }
-void startFallback() { startN(5, true); begin(); }
-// A A A B B A, a flush (marked by stream 1), A A.
+// One stream for every put, in one handler.
+void startN(int count) {
+  n = split = count;
+  void *s = makeStream(1);
+  streams.assign(n, s);
+  for (int done = 0; done < n; done += 256)
+    want.push_back({(size_t)(n - done < 256 ? n - done : 256), s});
+  begin();
+}
+void start256() { startN(256); }
+void start257() { startN(257); }
+// A A A B B A in one handler, A A in the next.
 void startStreams() {
   void *A = makeStream(1), *B = makeStream(2);
-  streams = {A, A, A, B, B, A, (void *)1, A};
+  streams = {A, A, A, B, B, A, A, A};
   n = (int)streams.size();
-  want = {{3, A}, {2, B}, {2, A}};
-  wantCopies = 1;
-  wantCompletions = 4;
+  split = 6;
+  want = {{3, A}, {2, B}, {1, A}, {2, A}};
   begin();
 }
 } // namespace batch
+
+// ---------------------------------------------------------- stream_order
+namespace order {
+// The origin (the last PE) gets piece 0 and puts piece 1 on stream S, and
+// queues on S, after each call, its own copy of the result and a completion
+// that checks it: the region's copy ran before work queued after the call.
+CmiRegion r;
+CmiTarget t;
+void *mem;
+thread_local void *dst, *dst2, *src, *seen;
+thread_local int checked;
+void destroyed(void *) { pass("work queued on the stream after the call sees its copy"); }
+void detached(void *) { sendMsg(0, OP_DETACHED); }
+void seenBoth(void *) {
+  if (++checked == 2) sendMsg(CmiMyPe(), OP_FINISHED);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_RUN: {
+    attOf(m);
+    void *S = makeStream(7);
+    dst = devAlloc(kPiece, 0);
+    dst2 = devAlloc(kPiece, 0);
+    src = devAlloc(kPiece, 0);
+    seen = devAlloc(kPiece, 0);
+    fillDev(src, 4, 0, 0, kPiece);
+    ok(CmiGet(dst, kPiece, nullptr, t_o.att, 0, nullptr, S), "CmiGet");
+    if (g_base->copyAsync(dst2, dst, kPiece, S) != 0) fail("copyAsync");
+    g_base->onComplete(S, seenBoth, nullptr);
+    ok(CmiPut(t_o.att, kPiece, src, kPiece, nullptr, nullptr, S), "CmiPut");
+    if (g_base->copyAsync(seen, (char *)mem + kPiece, kPiece, S) != 0)
+      fail("copyAsync");
+    g_base->onComplete(S, seenBoth, nullptr);
+    break;
+  }
+  case OP_FINISHED:
+    expectDev(dst2, 3, 0, 0, kPiece, "the get's data, copied on its stream");
+    expectDev(seen, 4, 0, 0, kPiece, "the put's data, copied on its stream");
+    CmiDetachTarget(t_o.att, detached, nullptr);
+    t_o.att = nullptr;
+    break;
+  case OP_DETACHED: CmiRegionDestroy(r, 0, destroyed, nullptr); break;
+  }
+}
+void start() {
+  g_on = on;
+  mem = CmiRegionAlloc(2 * kPiece, CMI_MEM_DEVICE, 0, 0, &r);
+  fillDev(mem, 3, 0, 0, kPiece);
+  t = CmiTargetMake(r, CMI_PIECE_ALL, nullptr);
+  sendMsg(npes() - 1, OP_RUN, 0, &t);
+}
+} // namespace order
+
+// -------------------------------------------------------- detach_inflight
+namespace inflight {
+// The origin (the last PE) puts without a counter, its completion held, and
+// detaches in the same handler (or, with CMI_DESTROY_DETACH_ALL, does not
+// detach); the owner destroys the region. Neither the destroy's done nor
+// freeDevice may run while the completion is held.
+bool created, all;
+CmiRegion r;
+CmiTarget t;
+void *mem;
+int polls;
+bool destroyedYet;
+thread_local void *src;
+void destroyed(void *) {
+  destroyedYet = true;
+  int want = created ? 0 : 1;
+  if (polls < 20) fail("the destroy completed while the put was held");
+  if (g_freed.load() != want)
+    fail("freeDevice ran %d times, expected %d", g_freed.load(), want);
+  if (created) {
+    expectDev(mem, 9, 0, 0, kPiece, "the put's data");
+    g_base->freeDevice(mem);
+  }
+  pass("the destroy and freeDevice waited for the held copy");
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_RUN:
+    attOf(m);
+    src = devAlloc(kPiece, 0);
+    fillDev(src, 9, 0, 0, kPiece);
+    sendMsg(0, OP_ATTACHED);
+    break;
+  case OP_ATTACHED: sendMsg(npes() - 1, OP_PUT); break;
+  case OP_PUT:
+    // held until the release: recorded at the end of this handler
+    t_hold = true;
+    ok(CmiPut(t_o.att, 0, src, kPiece, nullptr, nullptr, myStream()), "CmiPut");
+    if (!all) {
+      CmiDetachTarget(t_o.att, nullptr, nullptr);
+      t_o.att = nullptr;
+    }
+    sendMsg(0, OP_DESTROY);
+    break;
+  case OP_DESTROY:
+    CmiRegionDestroy(r, all ? CMI_DESTROY_DETACH_ALL : 0, destroyed, nullptr);
+    sendMsg(0, OP_POLL);
+    break;
+  case OP_POLL:
+    if (destroyedYet || g_freed.load() != 0)
+      fail("the destroy completed, or freeDevice ran, while the put was held");
+    if (++polls < 20) sendMsg(0, OP_POLL);
+    else sendMsg(npes() - 1, OP_RELEASE);
+    break;
+  case OP_RELEASE:
+    t_hold = false;
+    if (t_held.size() != 1) fail("%zu completions held, expected 1", t_held.size());
+    release(0);
+    t_held.clear();
+    if (all) {
+      CmiDetachTarget(t_o.att, nullptr, nullptr);
+      t_o.att = nullptr;
+    }
+    break;
+  }
+}
+void begin(bool create, bool detachAll) {
+  created = create;
+  all = detachAll;
+  g_on = on;
+  if (created) {
+    mem = devAlloc(kPiece, 0);
+    r = CmiRegionCreate(mem, kPiece, CMI_MEM_DEVICE, 0, 0);
+  } else {
+    mem = CmiRegionAlloc(kPiece, CMI_MEM_DEVICE, 0, 0, &r);
+  }
+  t = CmiTargetMake(r, CMI_PIECE_ALL, nullptr);
+  sendMsg(npes() - 1, OP_RUN, 0, &t);
+}
+void startAlloc() { begin(false, false); }
+void startCreate() { begin(true, false); }
+void startAll() { begin(false, true); }
+} // namespace inflight
+
+// ------------------------------------------------------------ mixed_batch
+namespace mixed {
+// One handler of the origin (the last PE), one stream, one batch: puts into
+// counters c1 (an action; one of its puts has 0 bytes) and c2 (none), one
+// of them into a host region, with local counter L1; a get with L2. Then
+// two puts on streams A and B, completions held and released B first.
+CmiRegion rd, rh;
+CmiCounter c1, c2, c3, c4;
+void *dmem, *hmem;
+int fired1, dones;
+thread_local CmiAttachment a1, a0, a2, ah, a3, a4;
+thread_local CmiCounter L1, L2;
+thread_local void *src, *dst;
+void onC1(void *, CmiCounter) { fired1++; }
+void allDone(void *) {
+  if (++dones == 6) pass("one batch of mixed entries; held batches released in reverse order");
+}
+void on(Msg *m);
+void issueMixed() {
+  void *S = makeStream(5);
+  src = devAlloc(3 * kPiece, 0);
+  dst = devAlloc(kPiece, 1);
+  for (int i = 0; i < 3; i++) fillDev((char *)src + i * kPiece, 11, i, 0, kPiece);
+  L1 = CmiCounterCreate(4, CmiCounterActionNone(), 0);
+  L2 = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+  t_batchCalls.clear();
+  t_copies = 0;
+  ok(CmiPut(a1, 0, src, kPiece, nullptr, L1, S), "CmiPut c1");
+  ok(CmiPut(a0, 0, src, 0, nullptr, L1, S), "a 0-byte CmiPut");
+  ok(CmiPut(a2, 0, (char *)src + kPiece, kPiece, nullptr, L1, S), "CmiPut c2");
+  ok(CmiPut(ah, 0, (char *)src + 2 * kPiece, kPiece, nullptr, L1, S),
+     "CmiPut into a host region with a stream");
+  ok(CmiGet(dst, kPiece, nullptr, a1, 0, L2, S), "CmiGet");
+  sendMsg(CmiMyPe(), OP_POLL, 1);
+}
+void issueHeld() {
+  void *A = makeStream(8), *B = makeStream(9);
+  // held until the release: A's completion, recorded at B's put, and B's,
+  // recorded at the end of this handler
+  t_hold = true;
+  ok(CmiPut(a3, 0, src, 16, nullptr, nullptr, A), "CmiPut on A");
+  ok(CmiPut(a4, 16, src, 16, nullptr, nullptr, B), "CmiPut on B");
+  sendMsg(CmiMyPe(), OP_RELEASE, 0);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_RUN: {
+    // the owner's targets come in six messages; m->a says which this is
+    static thread_local CmiTarget got[6];
+    static thread_local int ngot;
+    got[m->a] = m->t;
+    if (++ngot < 6) break;
+    a1 = CmiAttachTarget(&got[0]);
+    a0 = CmiAttachTarget(&got[1]);
+    a2 = CmiAttachTarget(&got[2]);
+    ah = CmiAttachTarget(&got[3]);
+    a3 = CmiAttachTarget(&got[4]);
+    a4 = CmiAttachTarget(&got[5]);
+    issueMixed();
+    break;
+  }
+  case OP_POLL:
+    // round 1: the mixed batch; round 2: the held puts
+    if (m->round == 1) {
+      if (CmiCounterValue(L1) > 0 || CmiCounterValue(L2) > 0) {
+        sendMsg(CmiMyPe(), OP_POLL, 1);
+        break;
+      }
+      expectDev(dst, 11, 0, 0, kPiece, "the get's data");
+      if (t_batchCalls.size() != 1 || t_batchCalls[0].k != 4)
+        fail("%zu completions, the first of %zu copies; expected 1 of 4",
+             t_batchCalls.size(), t_batchCalls.empty() ? 0 : t_batchCalls[0].k);
+      sendMsg(0, OP_REPORT, 1);
+    }
+    break;
+  case OP_REPORT:
+    // owner: the mixed batch's counters
+    if (fired1 != 1 || CmiCounterValue(c2) > 0) {
+      sendMsg(0, OP_REPORT, 1);
+      break;
+    }
+    expectDev(dmem, 11, 0, 0, kPiece, "c1's piece");
+    expectDev((char *)dmem + 2 * kPiece, 11, 1, 0, kPiece, "c2's piece");
+    for (int i = 0; i < kPiece; i++)
+      if (((unsigned char *)hmem)[i] != pat(11, 2, i)) fail("host region byte %d", i);
+    sendMsg(npes() - 1, OP_NEXT);
+    break;
+  case OP_NEXT: issueHeld(); break;
+  case OP_RELEASE:
+    // m->a: 0 nothing released yet, 1 B released, 2 both
+    if (m->a == 0) {
+      t_hold = false;
+      if (t_held.size() != 2) fail("%zu completions held, expected 2", t_held.size());
+      release(1);
+      sendMsg(0, OP_LANDED, 1);
+    } else {
+      release(0);
+      t_held.clear();
+      sendMsg(0, OP_LANDED, 2);
+    }
+    break;
+  case OP_LANDED:
+    // owner: after B's release c4 fires and c3 does not; after A's, c3
+    if (m->round == 1) {
+      if (CmiCounterValue(c4) > 0) {
+        sendMsg(0, OP_LANDED, 1);
+        break;
+      }
+      if (CmiCounterValue(c3) != 1) fail("c3 is %d before A's release", CmiCounterValue(c3));
+      sendMsg(npes() - 1, OP_RELEASE, 0, nullptr, 1);
+    } else {
+      if (CmiCounterValue(c3) > 0) {
+        sendMsg(0, OP_LANDED, 2);
+        break;
+      }
+      expectDev((char *)dmem + kPiece, 11, 0, 0, 16, "A's put");
+      expectDev((char *)dmem + kPiece + 16, 11, 0, 0, 16, "B's put");
+      sendMsg(npes() - 1, OP_DETACH);
+    }
+    break;
+  case OP_DETACH: {
+    CmiAttachment all[6] = {a1, a0, a2, ah, a3, a4};
+    CmiDetachTargets(all, 6, [](void *) { sendMsg(0, OP_ACK); }, nullptr);
+    break;
+  }
+  case OP_ACK:
+    CmiRegionDestroy(rd, 0, allDone, nullptr);
+    CmiRegionDestroy(rh, 0, allDone, nullptr);
+    CmiCounterDestroy(c1, 0, allDone, nullptr);
+    CmiCounterDestroy(c2, 0, allDone, nullptr);
+    CmiCounterDestroy(c3, 0, allDone, nullptr);
+    CmiCounterDestroy(c4, 0, allDone, nullptr);
+    break;
+  }
+}
+void start() {
+  g_on = on;
+  dmem = CmiRegionAlloc(4 * kPiece, CMI_MEM_DEVICE, 0, 0, &rd);
+  hmem = CmiRegionAlloc(kPiece, CMI_MEM_HOST, 0, 0, &rh);
+  CmiRegionAddPiece(rd, 0, kPiece, nullptr, 0);          // 0: c1
+  CmiRegionAddPiece(rd, kPiece, kPiece, nullptr, 0);     // 1: c3, c4
+  CmiRegionAddPiece(rd, 2 * kPiece, kPiece, nullptr, 0); // 2: c2
+  CmiRegionAddPiece(rd, 3 * kPiece, kPiece, nullptr, 0); // 3: the 0-byte put
+  c1 = CmiCounterCreate(2, CmiCounterActionFn(onC1, nullptr), 0);
+  c2 = CmiCounterCreate(2, CmiCounterActionNone(), 0);
+  c3 = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+  c4 = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+  CmiTarget t[6] = {CmiTargetMake(rd, 0, c1), CmiTargetMake(rd, 3, c1),
+                    CmiTargetMake(rd, 2, c2), CmiTargetMake(rh, CMI_PIECE_ALL, c2),
+                    CmiTargetMake(rd, 1, c3), CmiTargetMake(rd, 1, c4)};
+  for (int i = 0; i < 6; i++) sendMsg(npes() - 1, OP_RUN, 0, &t[i], i);
+}
+} // namespace mixed
+
+// ----------------------------------------------------------------- remote
+namespace remote {
+// Two processes: the owner (PE 0) makes a device region and a host region
+// from CmiRegionAlloc, both with counter c; a PE of the other process
+// attaches to both. Device puts and gets there return
+// CMI_REGION_EUNSUPPORTED, as do host ones with a stream (under +ipc, from
+// a host peer); nothing is counted or in flight.
+CmiRegion rd, rh;
+CmiCounter c;
+int dones;
+void allDone(void *) {
+  if (++dones == 3) pass("device targets and streams from another process refused");
+}
+void check(int got, const char *what) {
+  if (got != CMI_REGION_EUNSUPPORTED)
+    fail("%s returned %d, expected CMI_REGION_EUNSUPPORTED", what, got);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_RUN: {
+    CmiAttachment ad = CmiAttachTarget(&m->t), ah = CmiAttachTarget(&m->t2);
+    static char host[64];
+    void *dev = devAlloc(64, 0);
+    void *s = makeStream(3);
+    check(CmiPut(ad, 0, dev, 64, nullptr, nullptr, nullptr), "a device put");
+    check(CmiPut(ad, 0, host, 64, nullptr, nullptr, s), "a device put with a stream");
+    check(CmiGet(dev, 64, nullptr, ad, 0, nullptr, nullptr), "a device get");
+    check(CmiPut(ah, 0, host, 64, nullptr, nullptr, s), "a host put with a stream");
+    check(CmiGet(host, 64, nullptr, ah, 0, nullptr, s), "a host get with a stream");
+    if (CmiAttachmentInFlight(ad) != 0 || CmiAttachmentInFlight(ah) != 0)
+      fail("a refused call is in flight");
+    balanced("after the refused calls");
+    CmiAttachment both[2] = {ad, ah};
+    CmiDetachTargets(both, 2, [](void *) { sendMsg(0, OP_DETACHED); }, nullptr);
+    break;
+  }
+  case OP_DETACHED:
+    if (CmiCounterValue(c) != 5) fail("the counter is %d, expected 5", CmiCounterValue(c));
+    CmiRegionDestroy(rd, 0, allDone, nullptr);
+    CmiRegionDestroy(rh, 0, allDone, nullptr);
+    CmiCounterDestroy(c, 0, allDone, nullptr);
+    break;
+  }
+}
+void start() {
+  g_on = on;
+  if (CmiNumNodes() < 2) fail("needs two processes");
+  CmiRegionAlloc(64, CMI_MEM_DEVICE, 0, 0, &rd);
+  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &rh);
+  c = CmiCounterCreate(5, CmiCounterActionNone(), 0);
+  Msg *m = (Msg *)CmiAlloc(sizeof(Msg));
+  memset((char *)m + CmiMsgHeaderSizeBytes, 0, sizeof(Msg) - CmiMsgHeaderSizeBytes);
+  m->op = OP_RUN;
+  m->t = CmiTargetMake(rd, CMI_PIECE_ALL, c);
+  m->t2 = CmiTargetMake(rh, CMI_PIECE_ALL, c);
+  CmiSetHandler(m, CpvAccess(msgIdx));
+  CmiSyncSendAndFree(CmiNodeFirst(1), sizeof(Msg), m);
+}
+} // namespace remote
+
+// ------------------------------------------------------------- stream_dev1
+namespace dev1 {
+// Native only: a put into a region of device 0 on a stream of device 1,
+// with device 1 current at the call and device 0 current when the batch's
+// completion is recorded (at the end of the handler).
+CmiRegion r;
+CmiCounter c;
+void *mem;
+thread_local void *src;
+int dones;
+void allDone(void *) {
+  if (++dones == 2) pass("a completion recorded on the stream's device");
+}
+void onRound(void *, CmiCounter) {
+  expectDev(mem, 6, 0, 0, kPiece, "the put's data");
+  sendMsg(npes() - 1, OP_DETACH);
+}
+void setDevice(int d) {
+#if CMK_CUDA
+  if (cudaSetDevice(d) != cudaSuccess) fail("cudaSetDevice(%d)", d);
+#elif CMK_HIP
+  if (hipSetDevice(d) != hipSuccess) fail("hipSetDevice(%d)", d);
+#else
+  (void)d;
+#endif
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_RUN: {
+    attOf(m);
+    src = devAlloc(kPiece, 1);
+    fillDev(src, 6, 0, 0, kPiece);
+    setDevice(1);
+    void *s = makeStream(1);
+    ok(CmiPut(t_o.att, 0, src, kPiece, nullptr, nullptr, s), "CmiPut");
+    setDevice(0);
+    break;
+  }
+  case OP_DETACH:
+    CmiDetachTarget(t_o.att, [](void *) { sendMsg(0, OP_ACK); }, nullptr);
+    t_o.att = nullptr;
+    break;
+  case OP_ACK:
+    CmiRegionDestroy(r, 0, allDone, nullptr);
+    CmiCounterDestroy(c, 0, allDone, nullptr);
+    break;
+  }
+}
+void start() {
+  g_on = on;
+  mem = CmiRegionAlloc(kPiece, CMI_MEM_DEVICE, 0, 0, &r);
+  c = CmiCounterCreate(1, CmiCounterActionFn(onRound, nullptr), 0);
+  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  sendMsg(npes() - 1, OP_RUN, 0, &t);
+}
+} // namespace dev1
 
 // -------------------------------------------------------------- errors
 namespace errors {
@@ -891,6 +1335,50 @@ void noOps() {
   CmiRegionCreate(mem, 64, CMI_MEM_DEVICE, 0, 0);
   fail("not refused");
 }
+void managedHost() {
+  void *p = devAlloc(kManagedBytes, 0);
+  g_managed = (const char *)p;
+  CmiRegionCreate(p, kManagedBytes, CMI_MEM_HOST, 0, 0);
+  fail("not refused");
+}
+void pastAlloc() {
+  // the allocation's 64 bytes and, past them, memory reported as not
+  // device memory
+  char *p = (char *)devAlloc(64, 0);
+  g_noneFrom = p + 64;
+  g_noneTo = p + 128;
+  CmiRegionCreate(p, 128, CMI_MEM_DEVICE, 0, 0);
+  fail("not refused");
+}
+// a put through attachment a of a fresh region of kind kind on PE 0
+CmiAttachment fresh(CmiMemKind kind) {
+  CmiRegion r;
+  CmiRegionAlloc(64, kind, 0, 0, &r);
+  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, nullptr);
+  return CmiAttachTarget(&t);
+}
+void copyFails() {
+  CmiAttachment a = fresh(CMI_MEM_DEVICE);
+  g_failCopy = true;
+  (void)CmiPut(a, 0, devAlloc(64, 0), 64, nullptr, nullptr, nullptr);
+  fail("not refused");
+}
+void noOpsStream() {
+  CmiAttachment a = fresh(CMI_MEM_HOST);
+  static char src[64];
+  (void)CmiPut(a, 0, src, 64, nullptr, nullptr, (void *)src);
+  fail("not refused");
+}
+void deviceSrcHost() {
+  CmiAttachment a = fresh(CMI_MEM_HOST);
+  (void)CmiPut(a, 0, devAlloc(64, 0), 64, nullptr, nullptr, nullptr);
+  fail("not refused");
+}
+void deviceDstHost() {
+  CmiAttachment a = fresh(CMI_MEM_HOST);
+  (void)CmiGet(devAlloc(64, 1), 64, nullptr, a, 0, nullptr, nullptr);
+  fail("not refused");
+}
 CmiDeviceOps other;
 void opsChange() {
   CmiRegion r;
@@ -940,8 +1428,14 @@ static const Case kCases[] = {
     {"qd", qd::start},
     {"batch256", batch::start256},
     {"batch257", batch::start257},
-    {"batch_fallback", batch::startFallback},
     {"stream_change", batch::startStreams},
+    {"stream_order", order::start},
+    {"detach_inflight", inflight::startAlloc},
+    {"detach_inflight_create", inflight::startCreate},
+    {"detach_inflight_all", inflight::startAll},
+    {"mixed_batch", mixed::start},
+    {"remote", remote::start},
+    {"stream_dev1", dev1::start},
     {"errors", errors::start},
     {"wrong_device", aborts::wrongDevice},
     {"not_device", aborts::notDevice},
@@ -950,6 +1444,12 @@ static const Case kCases[] = {
     {"alloc_device", aborts::allocDevice},
     {"no_ops", aborts::noOps},
     {"ops_change", aborts::opsChange},
+    {"managed_host", aborts::managedHost},
+    {"past_alloc", aborts::pastAlloc},
+    {"copy_fails", aborts::copyFails},
+    {"no_ops_stream", aborts::noOpsStream},
+    {"device_src_host", aborts::deviceSrcHost},
+    {"device_dst_host", aborts::deviceDstHost},
 };
 
 int main(int argc, char **argv) {
@@ -967,17 +1467,28 @@ int main(int argc, char **argv) {
     fprintf(stderr, " (and `native` for CmiDeviceOpsNative)\n");
     return 1;
   }
-  g_noOps = strcmp(g_mode, "no_ops") == 0;
+  g_noOps = strcmp(g_mode, "no_ops") == 0 || strcmp(g_mode, "no_ops_stream") == 0;
+  if (g_start == remote::start) g_on = remote::on; // every process
   g_base = g_native ? CmiDeviceOpsNative() : CmiDeviceOpsMock();
   if (g_base == nullptr) {
     fprintf(stderr, "region_device_local: this build has no CUDA or HIP\n");
     return 1;
   }
+  int devices = 2;
+#if CMK_CUDA
+  if (g_native && cudaGetDeviceCount(&devices) != cudaSuccess) devices = 0;
+#elif CMK_HIP
+  if (g_native && hipGetDeviceCount(&devices) != hipSuccess) devices = 0;
+#endif
+  if (devices < 2) {
+    printf("region_device_local: %d devices; the cases need 2 (skipped)\n", devices);
+    return 77;
+  }
   g_ops = *g_base;
   g_ops.pointerDevice = wPointerDevice;
   g_ops.copyAsync = wCopyAsync;
-  g_ops.copyBatchAsync = wCopyBatchAsync;
   g_ops.onComplete = wOnComplete;
+  g_ops.freeDevice = wFreeDevice;
   ConverseInit(argc, argv, (CmiStartFn)mymain, 0, 0);
   return 0;
 }

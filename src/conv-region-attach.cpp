@@ -106,7 +106,8 @@ uint64_t countKey(uint32_t index, uint32_t gen) {
 // What the process contributed through a registration, for its notice
 // (design 10.2): every contribution to a counter, and, for an owner in
 // another process, the puts without a counter (one within a process has
-// landed when CmiPut returns). Under the table lock.
+// landed when CmiPut returns, or, a device put, before the notice is sent,
+// since the notice waits for it). Under the table lock.
 std::vector<CountEntry> countsOf(CmiAttachRec *rec) {
   std::unordered_map<uint64_t, uint64_t> all = rec->retired;
   for (CmiAttachmentRec *a : rec->handles) {

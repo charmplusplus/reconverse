@@ -271,9 +271,11 @@ _Static_assert(offsetof(CmiTarget, devHandle) == 160 &&
    that they copy into it directly, and from ordinary memory otherwise, or
    when the arena is full or (on Linux) /dev/shm cannot hold the region,
    with a notice; device memory with the operations' allocDevice.
-   Every build aborts on device memory given as CMI_MEM_HOST, and, for
-   CMI_MEM_DEVICE, on memory that is not device memory, is on another
-   device than devId, or is managed (unified) memory. */
+   Where device operations are installed, every build checks the first and
+   the last byte of the memory: it aborts on managed (unified) memory of
+   either kind, on device memory given as CMI_MEM_HOST, and, for
+   CMI_MEM_DEVICE, on memory that is not device memory or is on another
+   device than devId. Device memory must be one allocation. */
 CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
                           int flags);
 /* Allocates the memory too, and returns it; *out receives the region (out
@@ -386,7 +388,8 @@ int64_t CmiCounterLanded(CmiCounter c);
 /* The puts without a counter from other processes that have landed in r
    since it was created: through the network, or from a host peer through
    shared memory. A put without a counter made within r's process is not
-   counted, since its data is in place when CmiPut returns. Owner PE; an
+   counted: a host put's data is in place when CmiPut returns, and a device
+   put's at its completion, which only a detach notice waits for. Owner PE; an
    acquire load, as for CmiCounterLanded. */
 uint64_t CmiRegionLandedUncounted(CmiRegion r);
 
@@ -472,7 +475,8 @@ CmiCounter CmiCounterCreateFrom(const CmiCounterState *s,
    callback and sends its message from there, and the region's destroy,
    called once the owner has every origin's message, completes only after
    every such put has landed (CmiRegionDestroy). Within the owner's process
-   the data is in place when CmiPut returns. When the owner must know
+   the data is in place when CmiPut returns, except for a device put, whose
+   data is in place at its completion; the detach notice waits for it. When the owner must know
    during the run, give the target a counter: one with no action costs the
    same, one atomic decrement where the put lands, and CmiCounterValue
    shows it. */
@@ -541,9 +545,11 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    device put.
    A device put: into a device region, or with a stream (NULL is the
    default stream for a device region). src may be device or host memory.
-   The copy runs on stream, after the work already queued there, and the
-   counter is decremented, and local, once the copy has completed, from
-   this PE's scheduler (see "Device memory" below). Within the owner's
+   The copy is issued on stream before CmiPut returns, after the work
+   already queued there and before any queued later; the counter, and
+   local, are decremented once the copy has completed, from this PE's
+   scheduler (see "Device memory" below). Error-checking builds abort on
+   device memory as src of a put that is not a device put. Within the owner's
    process only: through a device target from another process, or with a
    stream there, CmiPut returns CMI_REGION_EUNSUPPORTED.
    When src may be reused: local, if not NULL, is a counter of this process
@@ -565,7 +571,8 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
    through shared memory, and for 0 bytes, before CmiGet returns, except for
    a device get). The target's counter is not touched. A device get (from a
    device region, or with a stream) copies on stream and decrements local
-   once the copy has completed, as a device put does. */
+   once the copy has completed, as a device put does. Error-checking builds
+   abort on device memory as dst of a get that is not a device get. */
 CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                                   const CmiLayout *dstLayout, CmiAttachment a,
                                   size_t offset, CmiCounter local,
@@ -635,56 +642,44 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    otherwise), and CmiDeviceOpsMock, in which device memory is host memory
    on two devices and a copy completes one scheduler iteration after it is
    issued, for tests without a GPU.
-   An operation that returns int returns 0 on success. Members marked
-   "optional" may be NULL.
-   A PE's device puts and gets go into one batch per stream: the batch is
-   issued with one copyBatchAsync (or one copyAsync per copy where that is
-   NULL or fails) and one onComplete, when a put on another stream arrives,
-   at 256 copies, at every scheduler iteration, and on
-   CmiRegionDeviceFlush. Its completion decrements each counter once, by
-   the number of the batch's puts it received. */
+   CmiPut and CmiGet issue a device copy with copyAsync on the caller's
+   stream before they return, and abort if it fails. The completions are
+   batched: a PE's device puts and gets on one stream share one onComplete,
+   recorded when a put or get on another stream comes, at 256 of them, and
+   at the end of each scheduler iteration (after each handler). The
+   batch's completion decrements each counter once, by the number of the
+   batch's puts it received. Within the owner's process, a device put
+   lands at its completion; only a detach notice, and the destroy that
+   waits for it, wait for a device put without a counter. */
 #define CMI_DEVICE_NONE (-1)    /* pointerDevice: not device memory */
 #define CMI_DEVICE_MANAGED (-2) /* pointerDevice: managed (unified) memory */
 typedef struct CmiDeviceOps {
   /* the device p is on, CMI_DEVICE_NONE or CMI_DEVICE_MANAGED */
   int (*pointerDevice)(const void *p);
-  /* the base of the allocation p is in (optional; for IPC, later) */
-  int (*allocationBase)(const void *p, uintptr_t *base);
-  /* IPC of an allocation's base (optional; not used yet) */
-  int (*ipcGetHandle)(void *handle64, const void *base);
-  void *(*ipcOpen)(const void *handle64); /* NULL when it does not open */
-  void (*ipcClose)(void *base);
   /* n bytes from src to dst on stream, after its queued work; either may be
-     host or device memory, of any device */
+     host or device memory, of any device; 0 on success */
   int (*copyAsync)(void *dst, const void *src, size_t n, void *stream);
-  /* k such copies in one call (optional) */
-  int (*copyBatchAsync)(void **dst, const void **src, size_t *n, size_t k,
-                        void *stream);
   /* fn(arg) runs on the calling PE, from its scheduler, once the work queued
      on stream before this call has completed */
   void (*onComplete)(void *stream, void (*fn)(void *), void *arg);
-  /* orders network writes into devId's memory before later device work
-     (optional; not used yet) */
-  void (*flushRemoteWrites)(int devId);
-  void *(*allocPinned)(size_t n); /* optional; not used yet */
-  void (*freePinned)(void *p);
   void *(*allocDevice)(size_t n, int devId); /* NULL on failure */
   void (*freeDevice)(void *p);
-  /* runs the completions that are ready on the calling PE; called at every
-     scheduler iteration; returns how many ran (optional: NULL where
-     onComplete's own polling runs them, as HAPI's does) */
+  /* runs the completions that are ready on the calling PE; called at
+     scheduler iterations while this PE has device copies outstanding;
+     returns how many ran (may be NULL where onComplete's own polling runs
+     them, as HAPI's does) */
   int (*poll)(void);
 } CmiDeviceOps;
 /* Installs ops for the process, from any PE; the table must outlive the
-   run. Installing the same table again is allowed; another one aborts once
-   a device region exists. Aborts if pointerDevice, copyAsync, onComplete,
-   allocDevice or freeDevice is NULL. */
+   run. Installing the same table again is allowed; another one aborts.
+   Aborts if any member but poll is NULL. */
 void CmiRegionSetDeviceOps(const CmiDeviceOps *ops);
+/* CmiDeviceOpsNative records each completion's event on the stream's
+   device: cudaStreamGetDevice (CUDA 12.8 and later) or hipStreamGetDevice;
+   for the NULL stream, and with CUDA before 12.8, the device current at the
+   CmiPut or CmiGet call, which must then be the stream's. */
 const CmiDeviceOps *CmiDeviceOpsNative(void);
 const CmiDeviceOps *CmiDeviceOpsMock(void);
-/* Issues the calling PE's open batch of device copies now (Charm++ calls it
-   when an entry method returns). */
-void CmiRegionDeviceFlush(void);
 
 #ifdef __cplusplus
 }

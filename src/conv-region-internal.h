@@ -177,16 +177,15 @@ struct DoneMsg {
   void *arg;
 };
 
-// A device put or get in a PE's batch (conv-region-device.cpp): its copy,
-// and what its completion decrements and ends.
+// A device put or get in a PE's batch (conv-region-device.cpp): what its
+// completion checks, decrements and ends. The handle's target holds the
+// generations checked; the handle is not reused while the copy is in flight.
 struct DeviceCopy {
-  void *dst;
-  const void *src;
-  size_t bytes;
   CounterLine *line;  // the target's counter, for a put that has one
   CmiCounter local;   // or null
   CmiAttachmentRec *handle;
   CmiAttachRec *rec;
+  bool put;           // CmiPut, else CmiGet
 };
 
 // Per-PE state, touched only by its PE.
@@ -207,9 +206,6 @@ struct PeState {
   std::vector<CmiRegionRec *> regions;
   std::vector<uint32_t> regionGen; // outlives the records
   std::deque<uint32_t> freeRegions;
-  // the open batch of device copies, all on deviceStream
-  std::vector<DeviceCopy> deviceBatch;
-  void *deviceStream = nullptr;
 #if CMI_REGION_CHECKS
   // +region_test_take_delay: when this PE first found its fired list not
   // empty and left it untaken; below 0 when it is not holding one
@@ -237,11 +233,17 @@ void contributeHere(CounterLine *L, int32_t k, const char *call, bool checked);
 
 // conv-region-device.cpp. The installed device operations, or null.
 const CmiDeviceOps *deviceOps();
-// Aborts unless device operations are installed, and marks them in use.
+// Aborts unless device operations are installed.
 const CmiDeviceOps *needDeviceOps(const char *call);
-// Adds a copy to this PE's batch on stream, issuing the batch first if it
-// is on another stream, and after it if it holds 256 copies.
-void deviceEnqueue(const DeviceCopy &c, void *stream);
+// Issues the copy on stream (aborts if it fails) and adds c to this PE's
+// batch on stream; a batch on another stream, and one of 256, gets its
+// completion recorded.
+void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
+                 const DeviceCopy &c);
+// conv-region.cpp: a device copy's region and counter at its completion,
+// checked against the target's generations in every build.
+void checkLiveAtCompletion(const CmiTarget &t, CounterLine *L,
+                           const char *call);
 #if CMI_REGION_CHECKS
 // +region_test_completion_delay: spin in operationDone, for tests
 void testCompletionDelay();
