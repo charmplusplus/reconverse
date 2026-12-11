@@ -72,12 +72,17 @@ else()
   add_test(NAME rescale_noop-refuse-replicas
            COMMAND ${CMAKE_COMMAND} ${_prog}
                    "-DARGS=0 1 1 +pe 1 +replicas 2"
-                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+replicas: drop one of the two options"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   # in one process too: +ipc gathers the topology before the start function
   add_test(NAME rescale_noop-refuse-ipc
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1 +ipc"
                    "-DEXPECT=${_rescalable} cannot be combined with \\+ipc: drop one of the two options"
+                   "-DFORBID=${_startup_forbid}" -P ${_expect})
+  # +ipcmode other than off asks for the pool without +ipc
+  add_test(NAME rescale_noop-refuse-ipcmode
+           COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1 +ipcmode shm"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+ipcmode: drop one of the two options, or give \\+ipcmode off"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
   # +ipcmode off asks for no pool: the run is not refused
   rescale_noop_pass(rescale_noop-ipcmode-off "" "4 2000 1 +pe 1 +ipcmode off"
@@ -120,6 +125,7 @@ else()
                        rescale_noop-refuse-partitions-eq
                        rescale_noop-refuse-partitions-hex
                        rescale_noop-refuse-replicas rescale_noop-refuse-ipc
+                       rescale_noop-refuse-ipcmode
                        rescale_noop-refuse-plain-init rescale_noop-wrongreg
                        rescale_noop-skipreg rescale_noop-exit-while-pending
                        rescale_noop-arm-in-thread rescale_noop-arm-in-ccd

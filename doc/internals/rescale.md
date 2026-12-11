@@ -213,10 +213,10 @@ Either way the gather's handlers are registered in the same place as on the firs
 `CmiRescaleRefusal()` in `src/rescale/rescale.cpp` lists the runs that cannot rescale, and returns the first reason that applies, or `NULL`:
 
 - a program not started through `ConverseInitRescalable`;
-- `+ipc`: messages through the shared-memory pool do not pass through the counted send and receive paths. In a run of one process `+ipc` builds no pool, but `converseRunPe` still gathers the CPU topology before the start function, which registers handlers that the survivor pass's handler replay does not find at the same indices, so `+ipc` is refused in a run of any size;
+- `+ipc`, or `+ipcmode` other than `off` or `none` (the reason names the one given): messages through the shared-memory pool do not pass through the counted send and receive paths. In a run of one process `+ipc` builds no pool, but `converseRunPe` still gathers the CPU topology before the start function, which registers handlers that the survivor pass's handler replay does not find at the same indices, so `+ipc` is refused in a run of any size;
 - a shared-memory pool from Charm++'s `--enable-shmem` (`CmiMakeIpcManager`, `coreIpcManager_`), for the same reason as `+ipc`;
 - `+randomized_msgq`: its scheduler moves messages out of the queues into a per-PE pool (`src/scheduler_randomized.cpp`). The survivor pass keeps the queues, and the rescale point does not move messages from that pool back into them;
-- `+partitions`: the survivor pass sets the global numbering for one partition;
+- `+partitions` or `+replicas` (the reason names the one given): the survivor pass sets the global numbering for one partition;
 - a job of more than one process on a backend without allreduce (LCW). The base class's `allreduceSumLong` aborts.
 
 In a build without `RECONVERSE_SHRINK_EXPAND`, `CmiRescaleRefusal()` returns that the option is off.

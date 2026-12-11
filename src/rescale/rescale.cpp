@@ -70,6 +70,10 @@ const long kCounterMask = (1L << 20) - 1;
 // the +ipc pool, and for more than one partition.
 bool g_ipcAsked = false;
 bool g_partitionsAsked = false;
+// The option given was +ipcmode without +ipc, and +replicas, so the reason
+// names it.
+bool g_ipcByMode = false;
+bool g_partitionsByReplicas = false;
 // CmiMakeIpcManager was called in this rescalable run.
 bool g_poolMade = false;
 
@@ -143,8 +147,11 @@ const char *CmiRescaleRefusal(void) {
     return "this run was not started with ConverseInitRescalable (Charm++: "
            "+rescalable)";
   if (g_ipcAsked || CmiIpcRequested())
-    return RESCALABLE_RUN " cannot be combined with +ipc: drop one of the two "
-                          "options";
+    return g_ipcByMode
+               ? RESCALABLE_RUN " cannot be combined with +ipcmode: drop one "
+                                "of the two options, or give +ipcmode off"
+               : RESCALABLE_RUN " cannot be combined with +ipc: drop one of "
+                                "the two options";
   if (g_poolMade || CsvAccess(coreIpcManager_) != nullptr)
     return RESCALABLE_RUN " cannot be combined with a shared-memory pool "
                           "(a Charm++ build with --enable-shmem): use a "
@@ -154,8 +161,11 @@ const char *CmiRescaleRefusal(void) {
     return RESCALABLE_RUN " cannot be combined with +randomized_msgq: drop "
                           "one of the two options";
   if (g_partitionsAsked || _partitionInfo.numPartitions > 1)
-    return RESCALABLE_RUN " cannot be combined with +partitions: drop one of "
-                          "the two options";
+    return g_partitionsByReplicas
+               ? RESCALABLE_RUN " cannot be combined with +replicas: drop one "
+                                "of the two options"
+               : RESCALABLE_RUN " cannot be combined with +partitions: drop "
+                                "one of the two options";
   if (CmiNumNodes() > 1 && !comm_backend::canAllreduce())
     return RESCALABLE_RUN " of more than one process cannot be combined with "
                           "a communication backend without allreduce (LCW): "
@@ -184,12 +194,14 @@ void CmiRescaleStartupRefusal(char **argv) {
   const char *modeArg = mode >= 0 ? argv[mode + 1] : nullptr;
   const bool modeOff = modeArg != nullptr && (strcmp(modeArg, "off") == 0 ||
                                               strcmp(modeArg, "none") == 0);
+  const bool ipcFlag = argIndex(argv, "+ipc") >= 0;
   g_ipcAsked = argIndex(argv, "+noipc") < 0 && !modeOff &&
-               (argIndex(argv, "+ipc") >= 0 || modeArg != nullptr);
+               (ipcFlag || modeArg != nullptr);
+  g_ipcByMode = !ipcFlag;
   // create_partition_map reads +replicas only without +partitions
   int parts = 0;
   if (!peekIntArg(argv, "+partitions", &parts))
-    peekIntArg(argv, "+replicas", &parts);
+    g_partitionsByReplicas = peekIntArg(argv, "+replicas", &parts);
   g_partitionsAsked = parts > 1;
   CmiRescaleRefuseAtStartup();
 }

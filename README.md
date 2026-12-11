@@ -930,9 +930,10 @@ and repeating.
 ### Runs that cannot rescale
 
 A rescalable run refuses, at startup, the options it cannot rescale with:
-`+ipc`, `+randomized_msgq`, `+partitions`, and the LCW backend in a job of
-more than one process. Every process exits with status 1, and process 0
-prints the reason to stderr, for example
+`+ipc` (or `+ipcmode` other than `off` or `none`), `+randomized_msgq`,
+`+partitions` (or `+replicas`), and the LCW backend in a job of more than
+one process. Every process exits with status 1, and process 0 prints the
+reason, naming the option given, to stderr, for example
 
 ```
 Error: a rescalable run (+rescalable, ConverseInitRescalable) cannot be combined with +randomized_msgq: drop one of the two options
