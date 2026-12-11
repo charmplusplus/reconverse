@@ -586,6 +586,7 @@ PersistentHandle CmiRegisterReceivePersistent(PersistentReq req) {
 }
 
 void CmiSendPersistentMsg(PersistentHandle h, int messageSize, void *msg) {
+  CMI_CHECK_NOT_FREED(msg, "CmiSendPersistentMsg: sending a freed message");
   auto *slot = (PersistentSendsTable *)h;
   if (slot == nullptr)
     CmiAbort("CmiSendPersistentMsg: null PersistentHandle\n");

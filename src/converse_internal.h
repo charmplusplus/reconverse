@@ -28,6 +28,32 @@ typedef struct GroupDef_s {
 void CmiStartThreads(char **argv);
 // Installs the fatal-signal stack-trace handlers unless +truecrash is given.
 void CmiInitCrashHandlers(char **argv);
+// Stores up to max return addresses of the calling thread's stack, skipping
+// nSkip innermost frames besides its own; returns how many it stored.
+int CmiCaptureStack(void **frames, int max, int nSkip);
+// Prints frames from CmiCaptureStack to stderr, one per line, as
+// CmiPrintStackTrace does.
+void CmiPrintStack(void *const *frames, int n);
+// Duplicate-free checks, on in error-checking builds
+// (doc/internals/message-free-checks.md; the code is around CmiFree).
+#ifndef CMI_MSG_FREE_CHECKS
+#define CMI_MSG_FREE_CHECKS 0
+#endif
+#if CMI_MSG_FREE_CHECKS
+// The reference count CmiFree leaves in a block it freed: positive and below
+// CMK_PERSISTENT_REFBASE, so neither a nested message nor a persistent buffer.
+#define CMI_FREED_REFCOUNT 0x3F0FF0F0
+// Aborts with "<what> <msg> (freed earlier...)"; blk is msg's enclosing block.
+[[noreturn]] void CmiFreedAbort(void *blk, void *msg, const char *what);
+// Aborts if msg's own header carries the mark. Only for a buffer known to
+// come from CmiAlloc: it reads the header in front of msg.
+#define CMI_CHECK_NOT_FREED(msg, what)                                         \
+  do {                                                                         \
+    if (REFFIELD(msg) == CMI_FREED_REFCOUNT) CmiFreedAbort(msg, msg, what);    \
+  } while (0)
+#else
+#define CMI_CHECK_NOT_FREED(msg, what) ((void)0)
+#endif
 // Registers the Cfuture store handler; runs on every PE (futures.cpp).
 void CfutureModuleInit(void);
 void converseRunPe(int rank, int everReturn);

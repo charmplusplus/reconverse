@@ -205,6 +205,8 @@ extern void CmiHandleImmediateMessage(void *msg);
 
 void CmiDeliverIpcBlockMsg(CmiIpcBlock* block) {
   auto* msg = CmiIpcBlockToMsg(block);
+  // the sender freed the block after sending it
+  CMI_CHECK_NOT_FREED(msg, "IPC arrival: a freed message");
   auto& dest = CMI_DEST_RANK(msg);
   if (CpvInitialized(ipcRecvd_)) CpvAccess(ipcRecvd_)++;
   // The sender put a *rank* (or the node-datagram marker) in the header's

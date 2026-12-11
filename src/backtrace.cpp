@@ -34,6 +34,22 @@
 
 static const int kMaxFrames = 64;
 
+// Not inlined, so that each skips exactly its own frame.
+#ifdef _MSC_VER
+#define CMI_NOINLINE __declspec(noinline)
+#else
+#define CMI_NOINLINE __attribute__((noinline))
+#endif
+
+// CmiCaptureStack and CmiPrintStack are per platform, below.
+CMI_NOINLINE void CmiPrintStackTrace(int nSkip) {
+  void *frames[kMaxFrames];
+  // + 1: this function's own frame
+  const int n = CmiCaptureStack(frames, kMaxFrames, nSkip + 1);
+  fprintf(stderr, "[%d] Stack trace (most recent call first):\n", CmiMyPe());
+  CmiPrintStack(frames, n);
+}
+
 #ifdef _WIN32
 /* Windows: frames come from CaptureStackBackTrace and are named through
  * DbgHelp, which finds function names (and, when the program was linked with
@@ -99,13 +115,16 @@ static void printFrames(void *const *frames, int n, int nExact) {
   fflush(stderr);
 }
 
-void CmiPrintStackTrace(int nSkip) {
-  void *frames[kMaxFrames];
-  // + 1: this function's own frame
-  const int n = CaptureStackBackTrace((DWORD)(nSkip + 1), kMaxFrames, frames, NULL);
-  fprintf(stderr, "[%d] Stack trace (most recent call first):\n", CmiMyPe());
-  printFrames(frames, n, 0);
+CMI_NOINLINE int CmiCaptureStack(void **frames, int max, int nSkip) {
+  // into a local array first, so that the capture is not a tail call
+  void *all[kMaxFrames];
+  const int n = CaptureStackBackTrace((DWORD)(nSkip + 1), kMaxFrames, all, NULL);
+  int k = 0;
+  for (; k < n && k < max; k++) frames[k] = all[k];
+  return k;
 }
+
+void CmiPrintStack(void *const *frames, int n) { printFrames(frames, n, 0); }
 
 // The exception, and the POSIX signal the same fault raises elsewhere, so
 // that a report reads (and greps) the same on every platform.
@@ -193,12 +212,9 @@ void CmiInitCrashHandlers(char **argv) {
 #include <sys/ucontext.h>
 #endif
 
-void CmiPrintStackTrace(int nSkip) {
-  void *frames[kMaxFrames];
-  const int n = backtrace(frames, kMaxFrames);
-  nSkip += 1; // this function's own frame
-  fprintf(stderr, "[%d] Stack trace (most recent call first):\n", CmiMyPe());
-  for (int i = nSkip; i < n; i++) {
+// Frames are return addresses (see the top of this file).
+void CmiPrintStack(void *const *frames, int n) {
+  for (int i = 0; i < n; i++) {
     Dl_info info;
     const char *name = nullptr;
     const char *object = "?";
@@ -215,11 +231,20 @@ void CmiPrintStackTrace(int nSkip) {
         object = slash ? slash + 1 : info.dli_fname;
       }
     }
-    fprintf(stderr, "[%d]   #%-2d %s (%s) [%p]\n", CmiMyPe(), i - nSkip,
+    fprintf(stderr, "[%d]   #%-2d %s (%s) [%p]\n", CmiMyPe(), i,
             name ? name : "??", object, frames[i]);
     free(demangled);
   }
   fflush(stderr);
+}
+
+CMI_NOINLINE int CmiCaptureStack(void **frames, int max, int nSkip) {
+  void *all[kMaxFrames];
+  const int n = backtrace(all, kMaxFrames);
+  nSkip += 1; // this function's own frame
+  int k = 0;
+  for (int i = nSkip; i < n && k < max; i++) frames[k++] = all[i];
+  return k;
 }
 
 static const char *signalName(int sig) {
