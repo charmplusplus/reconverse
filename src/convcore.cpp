@@ -6,6 +6,7 @@
 #include "taskqueue.h"
 #include "scheduler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <conv-rdma.h>
@@ -1584,12 +1585,14 @@ void CmiRescaleKeepHandlers(int n) {
     CmiAbort("CmiRescaleKeepHandlers: PE %d is not in the start function of "
              "a survivor pass (pass %d)\n",
              CmiMyPe(), _Cmi_rescalePass);
-  const int left = Cmi_handlerStartupCount[rank] - next;
-  if (n < 0) n = left > 0 ? left : 0;
+  // next is past the count once the start function has registered more
+  // handlers than the first pass's did
+  const int left = std::max(0, Cmi_handlerStartupCount[rank] - next);
+  if (n < 0) n = left;
   if (n > left)
     CmiAbort("CmiRescaleKeepHandlers(%d): on survivor pass %d, PE %d has "
              "%d registrations of the first pass's start function left\n",
-             n, _Cmi_rescalePass, CmiMyPe(), left > 0 ? left : 0);
+             n, _Cmi_rescalePass, CmiMyPe(), left);
   next += n;
 }
 

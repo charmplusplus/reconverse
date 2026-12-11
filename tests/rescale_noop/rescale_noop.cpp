@@ -61,7 +61,8 @@
 //                      repeating them: one registration made before the
 //                      topology calls, which replay their own, and the rest
 //                      after them. Then it registers one new handler, which
-//                      must be appended
+//                      must be appended, and calls CmiRescaleKeepHandlers(-1)
+//                      and (0), which must keep nothing and not abort
 //   -pointInStart      the rescale point is called from a handler that
 //                      CsdSchedulePoll runs inside the first pass's start
 //                      function
@@ -642,6 +643,11 @@ void startFn(int argc, char **argv) {
   const int extraH = pass > 0 && (mode == kLateReg || mode == kKeep)
                          ? CmiRegisterHandler(extraHandler)
                          : -1;
+  // -keep: nothing remains to keep after the new registration
+  if (kept) {
+    CmiRescaleKeepHandlers(-1);
+    CmiRescaleKeepHandlers(0);
+  }
 
   if (mode == kPointCheck) {
     static const int kinds[] = {CMI_RESCALE_POINT_OPEN, CMI_RESCALE_POINT_PAIR};
