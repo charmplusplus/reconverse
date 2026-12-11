@@ -80,6 +80,29 @@ int argIndex(char **argv, const char *opt) {
   return -1;
 }
 
+// Whether argv holds the integer option opt, matched as CmiGetArgIntDesc
+// matches it ("opt N", "opt=N", "optN", with N read by %i); *value is N, or 0
+// when N is missing or not a number. argv is not changed.
+bool peekIntArg(char **argv, const char *opt, int *value) {
+  const size_t len = strlen(opt);
+  for (int i = 0; argv[i] != nullptr; i++) {
+    if (strncmp(argv[i], opt, len) != 0) continue;
+    const char c = argv[i][len];
+    const char *text;
+    if (c == 0)
+      text = argv[i + 1];
+    else if (c == '=')
+      text = &argv[i][len + 1];
+    else if (c == '-' || c == '+' || (c >= '0' && c <= '9'))
+      text = &argv[i][len];
+    else
+      continue;
+    if (text == nullptr || sscanf(text, "%i", value) < 1) *value = 0;
+    return true;
+  }
+  return false;
+}
+
 #define RESCALABLE_RUN "a rescalable run (+rescalable, ConverseInitRescalable)"
 
 // Whether N values with this sum and sum of squares are all equal: they are
@@ -153,7 +176,8 @@ void CmiRescaleRefuseAtStartup(void) {
 
 // ConverseInit, first pass, before the partitions are created: reads +ipc,
 // +noipc, +ipcmode, +partitions and +replicas without removing them from
-// argv, then refuses as CmiRescaleRefuseAtStartup does.
+// argv, matching each as its parser does, then refuses as
+// CmiRescaleRefuseAtStartup does.
 void CmiRescaleStartupRefusal(char **argv) {
   if (!_Cmi_rescalable) return;
   const int mode = argIndex(argv, "+ipcmode");
@@ -162,10 +186,11 @@ void CmiRescaleStartupRefusal(char **argv) {
                                               strcmp(modeArg, "none") == 0);
   g_ipcAsked = argIndex(argv, "+noipc") < 0 && !modeOff &&
                (argIndex(argv, "+ipc") >= 0 || modeArg != nullptr);
-  int parts = argIndex(argv, "+partitions");
-  if (parts < 0) parts = argIndex(argv, "+replicas");
-  g_partitionsAsked = parts >= 0 && argv[parts + 1] != nullptr &&
-                      atoi(argv[parts + 1]) > 1;
+  // create_partition_map reads +replicas only without +partitions
+  int parts = 0;
+  if (!peekIntArg(argv, "+partitions", &parts))
+    peekIntArg(argv, "+replicas", &parts);
+  g_partitionsAsked = parts > 1;
   CmiRescaleRefuseAtStartup();
 }
 

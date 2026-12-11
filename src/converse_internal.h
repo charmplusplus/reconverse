@@ -123,6 +123,7 @@ void CmiRescaleExitVote(void);
 // Startup refusals of a rescalable run (rescale.cpp); each exits every
 // process with status 1 if CmiRescaleRefusal() gives a reason.
 void CmiRescaleStartupRefusal(char **argv);
+void CmiRescaleRefuseAtStartup(void);
 void CmiRescaleRefusePool(void);
 // The Ccd callbacks running on this PE, nested ones included (conv-conds.cpp).
 int CcdCallbackDepth(void);

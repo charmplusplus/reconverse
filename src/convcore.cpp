@@ -992,6 +992,11 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   _Cmi_numpes_global = Cmi_npes;
   Cmi_nodestartGlobal = _Cmi_mynode_global * Cmi_mynodesize;
   #endif
+#if CMK_SHRINK_EXPAND
+  // again, now that _partitionInfo.numPartitions is set
+  if (_Cmi_rescalable)
+    CmiRescaleRefuseAtStartup();
+#endif
 
   // allocate global arrays
   Cmi_queues = new ConverseQueue<void *> *[Cmi_mynodesize];

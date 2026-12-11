@@ -58,6 +58,22 @@ else()
                    "-DARGS=0 1 1 +pe 1 +partitions 2"
                    "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
                    "-DFORBID=${_startup_forbid}" -P ${_expect})
+  # the forms CmiGetArgIntDesc takes, and +replicas
+  add_test(NAME rescale_noop-refuse-partitions-eq
+           COMMAND ${CMAKE_COMMAND} ${_prog}
+                   "-DARGS=0 1 1 +pe 1 +partitions=2"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
+                   "-DFORBID=${_startup_forbid}" -P ${_expect})
+  add_test(NAME rescale_noop-refuse-partitions-hex
+           COMMAND ${CMAKE_COMMAND} ${_prog}
+                   "-DARGS=0 1 1 +pe 1 +partitions 0x2"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
+                   "-DFORBID=${_startup_forbid}" -P ${_expect})
+  add_test(NAME rescale_noop-refuse-replicas
+           COMMAND ${CMAKE_COMMAND} ${_prog}
+                   "-DARGS=0 1 1 +pe 1 +replicas 2"
+                   "-DEXPECT=${_rescalable} cannot be combined with \\+partitions: drop one of the two options"
+                   "-DFORBID=${_startup_forbid}" -P ${_expect})
   # in one process too: +ipc gathers the topology before the start function
   add_test(NAME rescale_noop-refuse-ipc
            COMMAND ${CMAKE_COMMAND} ${_prog} "-DARGS=0 1 1 +pe 1 +ipc"
@@ -100,7 +116,10 @@ else()
                    -DSTATUS=nonzero -P ${_expect})
   set_tests_properties(rescale_noop-refuse-multipe
                        rescale_noop-refuse-randomized
-                       rescale_noop-refuse-partitions rescale_noop-refuse-ipc
+                       rescale_noop-refuse-partitions
+                       rescale_noop-refuse-partitions-eq
+                       rescale_noop-refuse-partitions-hex
+                       rescale_noop-refuse-replicas rescale_noop-refuse-ipc
                        rescale_noop-refuse-plain-init rescale_noop-wrongreg
                        rescale_noop-skipreg rescale_noop-exit-while-pending
                        rescale_noop-arm-in-thread rescale_noop-arm-in-ccd
