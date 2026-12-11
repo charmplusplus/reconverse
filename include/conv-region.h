@@ -9,8 +9,13 @@
   queues the counter's action on the owner PE. The owner re-arms the counter
   for the next round.
 
-  * Contiguous host memory only: layouts (strided pieces), device memory,
-    streams and variable-size pieces are refused.
+  * Contiguous memory only: layouts (strided pieces) and variable-size
+    pieces are refused.
+  * Device memory (CMI_MEM_DEVICE) and streams within the owner's process
+    only, through device operations the layer above installs
+    (CmiRegionSetDeviceOps, below); a put or get through a device target
+    from another process, or with a stream, returns
+    CMI_REGION_EUNSUPPORTED.
   * Origins on the owner's PE, on other PEs of its process, and in other
     processes. With +ipc, a process on the owner's host decrements the
     counter through shared memory, and copies into a region from
@@ -152,7 +157,8 @@ typedef struct CmiLayout CmiLayout;
 #define CMI_REGION_ECAPACITY (-1)    /* past the end of the target's piece */
 #define CMI_REGION_ENOREGION (-2)    /* a put or get through a counter-only target */
 #define CMI_REGION_ENOCOUNTER (-3)   /* a signal through a target with no counter */
-#define CMI_REGION_EUNSUPPORTED (-4) /* a layout or a stream */
+#define CMI_REGION_EUNSUPPORTED (-4) /* a layout; a device region or a
+                                        stream with another process */
 
 /* A counter's action, run on the owner PE from the scheduler each time a
    round completes: a function, a Converse handler, or nothing (the owner
@@ -256,12 +262,20 @@ _Static_assert(offsetof(CmiTarget, devHandle) == 160 &&
                "CmiTarget's device fields follow its first 160 bytes");
 #endif
 
-/* Regions (owner PE). kind is CMI_MEM_HOST and devId 0; flags is 0.
-   CmiRegionCreate takes the program's memory; CmiRegionAlloc allocates it,
-   page-aligned from the process's shared region arena (+region_arena_bytes)
-   where the process has host peers with +ipc, so that they copy into it
-   directly, and from ordinary memory otherwise, or when the arena is full
-   or (on Linux) /dev/shm cannot hold the region, with a notice. */
+/* Regions (owner PE). flags is 0. kind CMI_MEM_HOST takes devId 0;
+   CMI_MEM_DEVICE takes the device the memory is on, as this process
+   numbers its devices, and needs device operations (CmiRegionSetDeviceOps).
+   CmiRegionCreate takes the program's memory; CmiRegionAlloc allocates it:
+   host memory page-aligned from the process's shared region arena
+   (+region_arena_bytes) where the process has host peers with +ipc, so
+   that they copy into it directly, and from ordinary memory otherwise, or
+   when the arena is full or (on Linux) /dev/shm cannot hold the region,
+   with a notice; device memory with the operations' allocDevice.
+   Where device operations are installed, every build checks the first and
+   the last byte of the memory: it aborts on managed (unified) memory of
+   either kind, on device memory given as CMI_MEM_HOST, and, for
+   CMI_MEM_DEVICE, on memory that is not device memory or is on another
+   device than devId. Device memory must be one allocation. */
 CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
                           int flags);
 /* Allocates the memory too, and returns it; *out receives the region (out
@@ -374,7 +388,8 @@ int64_t CmiCounterLanded(CmiCounter c);
 /* The puts without a counter from other processes that have landed in r
    since it was created: through the network, or from a host peer through
    shared memory. A put without a counter made within r's process is not
-   counted, since its data is in place when CmiPut returns. Owner PE; an
+   counted: a host put's data is in place when CmiPut returns, and a device
+   put's at its completion, which only a detach notice waits for. Owner PE; an
    acquire load, as for CmiCounterLanded. */
 uint64_t CmiRegionLandedUncounted(CmiRegion r);
 
@@ -460,7 +475,8 @@ CmiCounter CmiCounterCreateFrom(const CmiCounterState *s,
    callback and sends its message from there, and the region's destroy,
    called once the owner has every origin's message, completes only after
    every such put has landed (CmiRegionDestroy). Within the owner's process
-   the data is in place when CmiPut returns. When the owner must know
+   the data is in place when CmiPut returns, except for a device put, whose
+   data is in place at its completion; the detach notice waits for it. When the owner must know
    during the run, give the target a counter: one with no action costs the
    same, one atomic decrement where the put lands, and CmiCounterValue
    shows it. */
@@ -522,10 +538,22 @@ void CmiAttachTargets(const CmiTarget *t, int n, CmiAttachment *out);
 void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
 
 /* Writes bytes from src at offset within the target's piece, and decrements
-   the target's counter, if it has one. srcLayout and stream must be NULL.
-   Returns CMI_REGION_OK, or an error code and does nothing. Within the
-   owner's process and from a host peer through shared memory, the data are
-   in place and the counter decremented when CmiPut returns.
+   the target's counter, if it has one. srcLayout must be NULL. Returns
+   CMI_REGION_OK, or an error code and does nothing. Within the owner's
+   process and from a host peer through shared memory, the data are in
+   place and the counter decremented when CmiPut returns, except for a
+   device put.
+   A device put: into a device region, or with a stream (NULL is the
+   default stream for a device region). src may be device or host memory.
+   The copy is issued on stream before CmiPut returns, after the work
+   already queued there and before any queued later; the counter, and
+   local, are decremented from this PE's scheduler once the copy and the
+   work queued on stream until this PE's next scheduler iteration have
+   completed (see "Device memory" below). stream must not be destroyed
+   before that iteration. Error-checking builds abort on
+   device memory as src of a put that is not a device put. Within the owner's
+   process only: through a device target from another process, or with a
+   stream there, CmiPut returns CMI_REGION_EUNSUPPORTED.
    When src may be reused: local, if not NULL, is a counter of this process
    decremented once src may be overwritten; a completion that comes before
    the local counter's re-arm is not an error, and counts toward its next
@@ -542,8 +570,11 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
                                   void *stream);
 /* Reads bytes at offset within the target's piece into dst; decrements local
    once they are in place (within the owner's process, from a host peer
-   through shared memory, and for 0 bytes, before CmiGet returns). The
-   target's counter is not touched. */
+   through shared memory, and for 0 bytes, before CmiGet returns, except for
+   a device get). The target's counter is not touched. A device get (from a
+   device region, or with a stream) copies on stream and decrements local
+   once the copy has completed, as a device put does. Error-checking builds
+   abort on device memory as dst of a get that is not a device get. */
 CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                                   const CmiLayout *dstLayout, CmiAttachment a,
                                   size_t offset, CmiCounter local,
@@ -561,7 +592,8 @@ CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a);
    any transfer through libfabric's shared-memory provider, which LCI's ofi
    backend uses between two processes of one node). The count is a's
    own: transfers through other attachments of the process, to the same
-   region or not, do not change it. Any PE of the process; an acquire load,
+   region or not, do not change it. A device put or get is counted from the
+   call until its copy has completed. Any PE of the process; an acquire load,
    so once it returns 0, every transfer through a has completed locally and
    has decremented its local counter. For a runtime that migrates the
    object that issued the transfers (Charm++ will not pack an origin object
@@ -592,7 +624,9 @@ size_t CmiRegionPutMessageMaxBytes(void);
    action had not started. Within a process, and from a host peer through
    shared memory (+ipc), a contribution with no round and a get are not
    counted: they have landed when the call returns; a contribution into a
-   counter with an action is counted as above. The two balance,
+   counter with an action is counted as above. A device put or get is
+   also created when issued and processed when its copy has completed. The
+   two balance,
    summed over the processes, once nothing is in flight and every fired
    round's action has started or been dropped. fn runs on any PE thread of
    the process, from the scheduler and from completion callbacks at poll
@@ -601,6 +635,69 @@ size_t CmiRegionPutMessageMaxBytes(void);
    removes it. */
 typedef void (*CmiRegionQdFn)(int created, int processed);
 void CmiRegionSetQdHook(CmiRegionQdFn fn);
+
+/* Device memory. Reconverse does not call CUDA or HIP itself for regions:
+   the layer above installs a table of device operations once per process,
+   before the first device region or device put (Charm++ builds one on
+   HAPI). Reconverse has two of its own: CmiDeviceOpsNative, on the CUDA or
+   HIP runtime in a build with RECONVERSE_ENABLE_CUDA or _HIP (NULL
+   otherwise), and CmiDeviceOpsMock, in which device memory is host memory
+   on two devices and a copy completes one scheduler iteration after it is
+   issued, for tests without a GPU.
+   CmiPut and CmiGet issue a device copy with copyAsync on the caller's
+   stream before they return, and abort if it fails. The completions are
+   batched: a PE's device puts and gets on one stream of one device (the
+   device copyAsync returns; the NULL stream is a different stream on each
+   device) share one onComplete, recorded when a put or get on another
+   stream or device comes, at 256 of them, and at the end of each scheduler
+   iteration (after each handler). The
+   batch's completion decrements each counter once, by the number of the
+   batch's puts it received. The completion is recorded on the stream after
+   whatever the handler queued there after its puts, and so also waits for
+   that work: a program that wants the decrement when the copies land, while
+   it computes, puts on a stream of its own (ordered after the producer with
+   an event), not on the stream of the computation. A stream with copies
+   in an open batch must not be destroyed before the PE's next scheduler
+   iteration; a handle reused by a new stream meanwhile would carry the
+   completion on the new stream. Within the owner's process, a device put
+   lands at its completion; only a detach notice, and the destroy that
+   waits for it, wait for a device put without a counter. */
+#define CMI_DEVICE_NONE (-1)    /* pointerDevice: not device memory */
+#define CMI_DEVICE_MANAGED (-2) /* pointerDevice: managed (unified) memory */
+typedef struct CmiDeviceOps {
+  /* the device p is on, CMI_DEVICE_NONE or CMI_DEVICE_MANAGED */
+  int (*pointerDevice)(const void *p);
+  /* n bytes from src to dst on stream, after its queued work; either may be
+     host or device memory, of any device. n may be 0: nothing is copied.
+     Returns the stream's device, or a negative value if the copy could not
+     be issued */
+  int (*copyAsync)(void *dst, const void *src, size_t n, void *stream);
+  /* fn(arg) runs on the calling PE, from its scheduler, once the work queued
+     on stream before this call has completed; dev is the stream's device,
+     as copyAsync returned it for that work */
+  void (*onComplete)(void *stream, int dev, void (*fn)(void *), void *arg);
+  void *(*allocDevice)(size_t n, int devId); /* NULL on failure */
+  void (*freeDevice)(void *p);
+  /* runs the completions that are ready on the calling PE; called at
+     scheduler iterations while this PE has device copies outstanding;
+     returns how many ran (may be NULL where onComplete's own polling runs
+     them, as HAPI's does) */
+  int (*poll)(void);
+} CmiDeviceOps;
+/* Installs ops for the process, from any PE; the table must outlive the
+   run. Installing the same table again is allowed; another one aborts.
+   Aborts if any member but poll is NULL. */
+void CmiRegionSetDeviceOps(const CmiDeviceOps *ops);
+/* CmiDeviceOpsNative's copyAsync returns the stream's device:
+   cudaStreamGetDevice (CUDA 12.8 and later) or hipStreamGetDevice; for the
+   NULL stream, and with CUDA before 12.8, the device current at the CmiPut
+   or CmiGet call, which must then be the stream's. Each completion's event
+   is recorded on that device. */
+const CmiDeviceOps *CmiDeviceOpsNative(void);
+const CmiDeviceOps *CmiDeviceOpsMock(void);
+/* The calling PE's current device under the mock, 0 or 1 (0 at start); the
+   mock's copyAsync returns it as the device of every stream. */
+void CmiDeviceOpsMockSetDevice(int dev);
 
 #ifdef __cplusplus
 }

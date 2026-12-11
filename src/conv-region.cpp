@@ -92,11 +92,35 @@ void checkFlags(int flags, int known, const char *call) {
     CmiAbort("%s: unknown flags 0x%x\n", call, (unsigned)(flags & ~known));
 }
 
-void checkHostMemory(CmiMemKind kind, int devId, const char *call) {
-  if (kind != CMI_MEM_HOST)
-    CmiAbort("%s: device regions are not implemented yet\n", call);
-  if (devId != 0)
+// The kind and device of a region's memory, checked through the device
+// operations at both ends of [base, base + bytes) (design 8, P12: managed
+// memory is refused for both kinds).
+void checkMemory(const void *base, size_t bytes, CmiMemKind kind, int devId,
+                 const char *call) {
+  if (kind != CMI_MEM_HOST && kind != CMI_MEM_DEVICE)
+    CmiAbort("%s: unknown memory kind %d\n", call, (int)kind);
+  if (kind == CMI_MEM_HOST && devId != 0)
     CmiAbort("%s: device %d given for host memory; pass 0\n", call, devId);
+  const CmiDeviceOps *ops =
+      kind == CMI_MEM_DEVICE ? needDeviceOps(call) : deviceOps();
+  if (ops == nullptr || base == nullptr || bytes == 0) return;
+  const void *ends[2] = {base, (const char *)base + bytes - 1};
+  for (const void *p : ends) {
+    int dev = ops->pointerDevice(p);
+    if (dev == CMI_DEVICE_MANAGED) {
+      CmiAbort("%s: %p is managed (unified) memory, which regions refuse; "
+               "use device or host memory\n", call, p);
+    } else if (kind == CMI_MEM_HOST) {
+      if (dev >= 0)
+        CmiAbort("%s: %p is memory of device %d; pass CMI_MEM_DEVICE\n",
+                 call, p, dev);
+    } else if (dev < 0) {
+      CmiAbort("%s: %p is not device memory; pass CMI_MEM_HOST\n", call, p);
+    } else if (dev != devId) {
+      CmiAbort("%s: %p is memory of device %d, not of device %d\n", call, p,
+               dev, devId);
+    }
+  }
 }
 
 void checkOwner(int ownerPe, const char *call, const char *what) {
@@ -305,6 +329,15 @@ inline void contributeLocal(CmiCounter local, const char *call) {
   contribute(local->line, 1, call, false);
 }
 
+} // namespace
+
+void cmi_region::contributeHere(CounterLine *L, int32_t k, const char *call,
+                                bool checked) {
+  contribute(L, k, call, checked);
+}
+
+namespace {
+
 void rearmInternal(CmiCounterRec *c, int32_t n) {
   CounterLine *L = c->line;
   c->roundsArmed++;
@@ -456,7 +489,8 @@ void completeRegion(CmiRegionRec *r) {
   ps->freeRegions.push_back(r->slot);
   if (r->mr != comm_backend::MR_NULL) comm_backend::deregisterMemory(r->mr);
   if (r->runtimeAllocated) {
-    if (r->inArena) arenaFree(r->base, r->bytes);
+    if (r->kind == CMI_MEM_DEVICE) deviceOps()->freeDevice(r->base);
+    else if (r->inArena) arenaFree(r->base, r->bytes);
     else alignedFree(r->base);
   }
   postDone(r->done, r->doneArg);
@@ -1322,11 +1356,11 @@ void CmiCounterDestroy(CmiCounter c, int flags, CmiDoneFn done, void *arg) {
 
 CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
                           int flags) {
-  checkHostMemory(kind, devId, "CmiRegionCreate");
   checkFlags(flags, 0, "CmiRegionCreate");
   if (base == nullptr || bytes == 0)
     CmiAbort("CmiRegionCreate: a region needs memory (base %p, %zu bytes)\n",
              base, bytes);
+  checkMemory(base, bytes, kind, devId, "CmiRegionCreate");
   PeState *ps = peState();
   // the region slots, with the landed counts of puts without a counter, are
   // in the area (5.1)
@@ -1359,8 +1393,9 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   r->generation = ps->regionGen[slot];
   r->mr = comm_backend::MR_NULL;
   memset(r->rkey, 0, sizeof(r->rkey));
-  if (g_useRma && CmiNumNodes() > 1) {
-    // registered once, on this PE's network device (design 6)
+  if (g_useRma && CmiNumNodes() > 1 && kind == CMI_MEM_HOST) {
+    // registered once, on this PE's network device (design 6); device
+    // regions are reached within their process only
     r->mr = comm_backend::registerMemory(base, bytes);
     comm_backend::getRMR(r->mr, r->rkey, sizeof(r->rkey));
   }
@@ -1376,12 +1411,22 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
 
 void *CmiRegionAlloc(size_t bytes, CmiMemKind kind, int devId, int flags,
                      CmiRegion *out) {
-  checkHostMemory(kind, devId, "CmiRegionAlloc");
   checkFlags(flags, 0, "CmiRegionAlloc");
   if (out == nullptr)
     CmiAbort("CmiRegionAlloc: out is NULL, so the region would have no "
              "handle to destroy it with\n");
   if (bytes == 0) CmiAbort("CmiRegionAlloc: a region of 0 bytes\n");
+  if (kind == CMI_MEM_DEVICE) {
+    void *base = needDeviceOps("CmiRegionAlloc")->allocDevice(bytes, devId);
+    if (base == nullptr)
+      CmiAbort("CmiRegionAlloc: could not allocate %zu bytes on device %d\n",
+               bytes, devId);
+    CmiRegion r = CmiRegionCreate(base, bytes, kind, devId, flags);
+    r->runtimeAllocated = true;
+    *out = r;
+    return base;
+  }
+  checkMemory(nullptr, 0, kind, devId, "CmiRegionAlloc");
   // where the process has host peers, from the region arena, which they
   // map: they copy into it directly (design 6). Ordinary memory otherwise,
   // or when the arena is full or its memory could not be reserved.
@@ -1549,7 +1594,8 @@ void checkLocalState(CmiAttachmentRec *a, const char *call) {
 // issuing anything. So no transfer is counted after the notice is sent, and
 // only one completion can see the notice waiting. The caller ends the
 // transfer with operationDone: at its local completion, or right after the
-// send for one that a message carries.
+// send for one that a message carries. A device copy within the process is
+// counted the same way, until its completion (deviceTransfer).
 CmiAttachRec *beginRemote(CmiAttachmentRec *a, const char *call) {
   CmiAttachRec *rec = a->rec;
   rec->outstanding.fetch_add(1, std::memory_order_seq_cst);
@@ -1571,14 +1617,19 @@ uint64_t counted(CmiAttachmentRec *a) {
 // of the owner's area, checked against the target's generation in every
 // build: the check reads the line the contribution writes next. k is this
 // contribution's number through the attachment.
-CounterLine *checkLine(CounterLine *L, const CmiTarget &t, uint64_t k,
-                       const char *call) {
+void checkLineLive(const CounterLine *L, const CmiTarget &t,
+                   const char *call) {
   if (L == nullptr ||
       !(L->flags.load(std::memory_order_acquire) & kLineLive) ||
       L->generation.load(std::memory_order_relaxed) != t.counterGen)
     CmiAbort("%s: counter %u (generation %u) of PE %d was destroyed; this "
              "target is stale. %s\n", call, t.counterIndex, t.counterGen,
              t.ownerPe, kReadinessAdvice);
+}
+
+CounterLine *checkLine(CounterLine *L, const CmiTarget &t, uint64_t k,
+                       const char *call) {
+  checkLineLive(L, t, call);
 #if CMI_REGION_CHECKS
   // the k-th contribution through one attachment needs round k armed
   if (L->flags.load(std::memory_order_relaxed) & kLineCheckRounds) {
@@ -1619,6 +1670,16 @@ void checkRegionSlot(const RegionSlot *rs, const CmiTarget &t,
 void liveRegionHere(const CmiTarget &t, const char *call) {
   checkRegionSlot(regionSlotOf(CmiRankOf(t.ownerPe), t.regionSlot), t, call);
 }
+
+} // namespace
+
+void cmi_region::checkLiveAtCompletion(const CmiTarget &t, CounterLine *L,
+                                       const char *call) {
+  liveRegionHere(t, call);
+  if (L != nullptr) checkLineLive(L, t, call);
+}
+
+namespace {
 
 // QD (design 4.8), created when issued: a contribution to a counter with an
 // action is processed with its round; one to another process, into a
@@ -1745,6 +1806,40 @@ void putSameHost(CmiAttachmentRec *a, size_t offset, const void *src,
   if (local != nullptr) contributeLocal(local, "CmiPut");
 }
 
+// A device put or get within the owner's process (design 8.2): checked as
+// one within the process is, then issued on stream; its counter and local
+// are decremented at its batch's completion (conv-region-device.cpp). Until
+// then it is in flight on the handle and on the registration, so that a
+// detach notice waits for it, and created for QD.
+void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
+                    size_t bytes, bool put, CmiCounter local, void *stream,
+                    const char *call) {
+  const CmiTarget &t = a->target;
+  needDeviceOps(call);
+  CmiAttachRec *rec = beginRemote(a, call);
+  liveRegionHere(t, call);
+  bool hasCounter = put && (t.flags & kTargetHasCounter) != 0;
+  CounterLine *L = hasCounter ? liveLine(a, counted(a), call) : nullptr;
+  qdIssued(t, hasCounter, local);
+  qdCount(1, 0);
+  a->inFlight.fetch_add(1, std::memory_order_relaxed);
+  deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put});
+}
+
+#if CMI_REGION_CHECKS
+// The host paths' memory (design 8, Q65): device memory there needs a
+// device put or get.
+void checkHostPointer(const void *p, size_t bytes, const char *call,
+                      const char *what) {
+  const CmiDeviceOps *ops = deviceOps();
+  if (ops == nullptr || bytes == 0) return;
+  int dev = ops->pointerDevice(p);
+  if (dev >= 0)
+    CmiAbort("%s: %s %p is memory of device %d; with a host region, device "
+             "memory needs a stream\n", call, what, p, dev);
+}
+#endif
+
 // Whether a host peer reaches the target's piece through shared memory: the
 // piece and the region's slot mapped.
 bool sameHostData(const CmiAttachmentRec *a) {
@@ -1769,9 +1864,19 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   checkHandle(a, "CmiPut");
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
-  if (srcLayout != nullptr || stream != nullptr) return CMI_REGION_EUNSUPPORTED;
+  bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
+  if (srcLayout != nullptr || (device && !isLocal(tg)))
+    return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
+  if (device) {
+    deviceTransfer(a, (char *)(uintptr_t)tg.pieceAddr + offset, src, bytes,
+                   true, local, stream, "CmiPut");
+    return CMI_REGION_OK;
+  }
+#if CMI_REGION_CHECKS
+  checkHostPointer(src, bytes, "CmiPut", "src");
+#endif
   bool hasCounter = (tg.flags & kTargetHasCounter) != 0;
   if (!isLocal(tg) && sameHostPut(a)) {
     putSameHost(a, offset, src, bytes, local);
@@ -1801,9 +1906,19 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   checkHandle(a, "CmiGet");
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
-  if (dstLayout != nullptr || stream != nullptr) return CMI_REGION_EUNSUPPORTED;
+  bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
+  if (dstLayout != nullptr || (device && !isLocal(tg)))
+    return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
+  if (device) {
+    deviceTransfer(a, dst, (const char *)(uintptr_t)tg.pieceAddr + offset,
+                   bytes, false, local, stream, "CmiGet");
+    return CMI_REGION_OK;
+  }
+#if CMI_REGION_CHECKS
+  checkHostPointer(dst, bytes, "CmiGet", "dst");
+#endif
   if (isLocal(tg)) {
     checkLocalState(a, "CmiGet");
     liveRegionHere(tg, "CmiGet");

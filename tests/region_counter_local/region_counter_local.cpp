@@ -1152,7 +1152,6 @@ void start() {
   check(CmiPut(ap, 33, b, 0, nullptr, nullptr, nullptr), CMI_REGION_ECAPACITY, "an offset past the end");
   check(CmiPut(ap, 16, b, 16, nullptr, nullptr, nullptr), CMI_REGION_OK, "a put of the last 16 bytes");
   check(CmiPut(ap, 0, b, 8, layout, nullptr, nullptr), CMI_REGION_EUNSUPPORTED, "a put with a layout");
-  check(CmiPut(ap, 0, b, 8, nullptr, nullptr, (void *)b), CMI_REGION_EUNSUPPORTED, "a put with a stream");
   check(CmiPut(ac, 0, b, 8, nullptr, nullptr, nullptr), CMI_REGION_ENOREGION, "a put through a counter-only target");
   check(CmiGet(b, 8, nullptr, ac, 0, nullptr, nullptr), CMI_REGION_ENOREGION, "a get through a counter-only target");
   check(CmiGet(b, 33, nullptr, ap, 0, nullptr, nullptr), CMI_REGION_ECAPACITY, "a 33-byte get from 32");

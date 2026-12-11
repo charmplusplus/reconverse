@@ -6,6 +6,7 @@ target_sources(reconverse PRIVATE conv-conds.cpp convcore.cpp random.cpp
                 conv-rdma.cpp conv-topology.cpp msgmgr.cpp queueing.cpp cmishmem.cpp
                 conv-taskq.cpp persist-comm.cpp backtrace.cpp futures.cpp memory_usage.cpp
                 conv-region.cpp conv-region-attach.cpp conv-region-shm.cpp
+                conv-region-device.cpp conv-region-device-native.cpp
                 ccs/conv-ccs.cpp ccs/middle-ccs.cpp ccs/ccs-server.cpp
                 ccs/ccs-auth.cpp ccs/sockRoutines.cpp rescale/rescale.cpp)
 

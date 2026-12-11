@@ -717,8 +717,9 @@ void attachSameHost(CmiAttachmentRec *a) {
         a->peerData = kDataArena;
       }
     }
-  } else if (a->peerSlot != nullptr && CmiIpcUsesXpmem()) {
-    // user memory, in xpmem mode: this handle's own attachment of the
+  } else if (a->peerSlot != nullptr && CmiIpcUsesXpmem() &&
+             t.memKind == CMI_MEM_HOST) {
+    // user host memory, in xpmem mode: this handle's own attachment of the
     // piece's pages of the owner's address space, which the pool's xpmem
     // segment exports whole (design 6); only where the region's slot is
     // mapped too, since a copy checks its generation first

@@ -177,6 +177,17 @@ struct DoneMsg {
   void *arg;
 };
 
+// A device put or get in a PE's batch (conv-region-device.cpp): what its
+// completion checks, decrements and ends. The handle's target holds the
+// generations checked; the handle is not reused while the copy is in flight.
+struct DeviceCopy {
+  CounterLine *line;  // the target's counter, for a put that has one
+  CmiCounter local;   // or null
+  CmiAttachmentRec *handle;
+  CmiAttachRec *rec;
+  bool put;           // CmiPut, else CmiGet
+};
+
 // Per-PE state, touched only by its PE.
 struct PeState {
   int rank;
@@ -216,6 +227,23 @@ int detachRequestHandlerIdx();
 void postDone(CmiDoneFn fn, void *arg);
 void postDoneOn(int rank, CmiDoneFn fn, void *arg);
 void qdCount(int created, int processed);
+// A contribution of weight k within the owner's process (contribute in
+// conv-region.cpp); checked: count-checked as a target's counter.
+void contributeHere(CounterLine *L, int32_t k, const char *call, bool checked);
+
+// conv-region-device.cpp. The installed device operations, or null.
+const CmiDeviceOps *deviceOps();
+// Aborts unless device operations are installed.
+const CmiDeviceOps *needDeviceOps(const char *call);
+// Issues the copy on stream (aborts if it fails) and adds c to this PE's
+// batch on stream and the stream's device; a batch on another stream or
+// device, and one of 256, gets its completion recorded.
+void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
+                 const DeviceCopy &c);
+// conv-region.cpp: a device copy's region and counter at its completion,
+// checked against the target's generations in every build.
+void checkLiveAtCompletion(const CmiTarget &t, CounterLine *L,
+                           const char *call);
 #if CMI_REGION_CHECKS
 // +region_test_completion_delay: spin in operationDone, for tests
 void testCompletionDelay();
