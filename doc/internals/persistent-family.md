@@ -561,6 +561,18 @@ processes the batch's copies. The completion runs once the copies have
 completed on the device, so the data is in place before the decrement that
 the owner's firing acquires.
 
+The completion is recorded on the stream when the batch closes, so it also
+covers the work the handler queued on that stream after its puts: a put on
+the stream of a computation is decremented when the computation ends. One
+event per copy, recorded inside `CmiPut`, would avoid that at the cost of an
+event record per put; the batch keeps one per batch, and a program that wants
+the decrement while it computes puts on a stream used only for its copies,
+ordered after the producer with an event (Q71, reconverse#378). For the same
+reason the stream must exist until the batch closes, at the latest the PE's
+next scheduler iteration: a destroyed stream makes the event record fail
+(abort), and a handle reused by a stream created meanwhile would carry the
+event on the new stream, which can complete before the copies.
+
 What this gives the rest of the layer: a destroy waits for device puts with
 a counter as for any contribution (its counter's landed count rises at the
 completion); a detach notice, and with it a destroy (which waits for every

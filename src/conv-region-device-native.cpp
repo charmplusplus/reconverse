@@ -119,7 +119,9 @@ void nativeOnComplete(void *stream, int dev, void (*fn)(void *), void *arg) {
   }
   if (GPU(EventRecord)(e, (GpuStream)stream) != GPU(Success))
     CmiAbort("regions: could not record a device event on stream %p of "
-             "device %d\n", stream, dev);
+             "device %d; was the stream destroyed before this PE's next "
+             "scheduler iteration after a device CmiPut or CmiGet on it?\n",
+             stream, dev);
   if (cur != dev) (void)GPU(SetDevice)(cur);
   for (StreamQueue &s : t_queues)
     if (s.stream == stream && s.dev == dev) {

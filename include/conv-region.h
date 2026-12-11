@@ -547,8 +547,10 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    default stream for a device region). src may be device or host memory.
    The copy is issued on stream before CmiPut returns, after the work
    already queued there and before any queued later; the counter, and
-   local, are decremented once the copy has completed, from this PE's
-   scheduler (see "Device memory" below). Error-checking builds abort on
+   local, are decremented from this PE's scheduler once the copy and the
+   work queued on stream until this PE's next scheduler iteration have
+   completed (see "Device memory" below). stream must not be destroyed
+   before that iteration. Error-checking builds abort on
    device memory as src of a put that is not a device put. Within the owner's
    process only: through a device target from another process, or with a
    stream there, CmiPut returns CMI_REGION_EUNSUPPORTED.
@@ -650,7 +652,14 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    stream or device comes, at 256 of them, and at the end of each scheduler
    iteration (after each handler). The
    batch's completion decrements each counter once, by the number of the
-   batch's puts it received. Within the owner's process, a device put
+   batch's puts it received. The completion is recorded on the stream after
+   whatever the handler queued there after its puts, and so also waits for
+   that work: a program that wants the decrement when the copies land, while
+   it computes, puts on a stream of its own (ordered after the producer with
+   an event), not on the stream of the computation. A stream with copies
+   in an open batch must not be destroyed before the PE's next scheduler
+   iteration; a handle reused by a new stream meanwhile would carry the
+   completion on the new stream. Within the owner's process, a device put
    lands at its completion; only a detach notice, and the destroy that
    waits for it, wait for a device put without a counter. */
 #define CMI_DEVICE_NONE (-1)    /* pointerDevice: not device memory */
