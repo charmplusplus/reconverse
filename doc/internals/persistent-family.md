@@ -39,7 +39,7 @@ targets have room for the device handle that device regions will need.
 | host peer, `+ipc` shm mode, user region | the network, as below | at the owner, where the network is polled | `CmiPushPE` there |
 | host peer without `+ipc`, or another host | the network | same | same |
 | `CmiSignal` from a host peer, `+ipc` | none | the origin's thread, through the counter area | push onto the fired list |
-| device put or get, owner's process | an asynchronous copy on the stream, batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
+| device put or get, owner's process | an asynchronous copy on the stream, its completion batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
 
 A host peer uses the shared memory only when every piece it needs is there:
 a put or get through shared memory needs the piece (arena or xpmem) and the
@@ -327,7 +327,8 @@ destroy uses): the contributions that have reached the word by any path.
 count covers the puts without a counter that landed from other processes:
 through the network (`regionSignalHandler`, `putDataHandler`) and from host
 peers through the area (`putSameHost`). A put without a counter within the
-process is not counted, since it has landed when `CmiPut` returns. Both
+process is not counted: a host put has landed when `CmiPut` returns, and a
+device put at its completion, which the detach notice waits for. Both
 calls read with acquire, and each update they read follows the data it
 counts with release (acq_rel for the word), so the data of every
 contribution counted is in place. Both run on the owner PE, since the
@@ -460,16 +461,34 @@ later milestones), and device regions are not registered with the network.
 
 **Device operations.** Reconverse does not call CUDA or HIP for regions. It
 calls a table of function pointers, `CmiDeviceOps`, installed once per
-process with `CmiRegionSetDeviceOps` before the first device region; Charm++
-will install one built on HAPI. A different table is refused once one has
-been used. Two tables come with reconverse:
+process with `CmiRegionSetDeviceOps` before the first device region. The
+install is a compare-exchange from null: installing the same table again is
+allowed, another table aborts, whether or not the first has been used, so
+that no device region or copy ever runs on two tables. The table has the
+members G1 uses (`pointerDevice`, `copyAsync`, `onComplete`, `allocDevice`,
+`freeDevice`, optional `poll`); the IPC, allocation-base and remote-write
+members come with the milestones that use them. Charm++ will install a
+table built on HAPI. Two tables come with reconverse:
 
 - `CmiDeviceOpsNative` (`conv-region-device-native.cpp`), in a build with
   `RECONVERSE_ENABLE_CUDA` or `RECONVERSE_ENABLE_HIP`: `cudaMemcpyAsync` or
-  `hipMemcpyAsync` with the default direction, `cudaMemcpyBatchAsync` where
-  CUDA 12.8 or later has it (not on stream 0), and a completion that is an
-  event recorded on the stream, kept in the PE's list and queried at its
-  poll. It fills no IPC, allocation-base or flush operation yet.
+  `hipMemcpyAsync` with the default direction, and a completion that is an
+  event recorded on the stream. Events come from a per-PE pool per device
+  (created once, recorded many times). Each PE keeps a FIFO of pending
+  completions per stream, and the poll queries only the oldest event of
+  each stream, since events on one stream complete in order.
+  An event must be recorded on its stream's device (design Q66), and the
+  completion is recorded later than the copy, at the batch's end, when
+  another device may be current. So `copyAsync` notes the stream's device
+  when it issues a copy: `cudaStreamGetDevice` (CUDA 12.8 and later) or
+  `hipStreamGetDevice`; for the NULL stream, and with CUDA 12.0 to 12.7, the
+  device current at the call, which the program must have made the
+  stream's (as a kernel launch on the stream needs). `onComplete` makes that
+  device current around `cudaEventRecord` and restores the previous one. A
+  batch of only 0-byte copies issues no copy, and its stream's device is
+  taken at `onComplete`. The driver API (`cuStreamGetCtx`) would answer for
+  any stream on CUDA 12.0 to 12.7, at the price of linking `libcuda`; the
+  rule above avoids it.
 - `CmiDeviceOpsMock` (`conv-region-device.cpp`), for tests without a GPU:
   device memory is host memory from `malloc`, recorded with its device (two
   devices) so that `pointerDevice` answers for any address inside an
@@ -481,12 +500,21 @@ been used. Two tables come with reconverse:
   old bytes.
 
 **Checks.** `CmiRegionCreate` asks `pointerDevice` about the first and the
-last byte: device memory must be on `devId`, managed memory is refused
-(`CMI_DEVICE_MANAGED`; design P12), host memory given as
-`CMI_MEM_DEVICE` and device memory given as `CMI_MEM_HOST` are refused.
-`CmiRegionAlloc` takes device memory from `allocDevice` and the destroy gives
-it back with `freeDevice`. A put larger than its piece returns
-`CMI_REGION_ECAPACITY` before anything is issued, as for host memory.
+last byte: managed memory is refused for both kinds (`CMI_DEVICE_MANAGED`;
+design P12: a NIC registration or an xpmem attachment of managed memory
+does not work, and a host region may become either), device memory must be
+on `devId`, host memory given as `CMI_MEM_DEVICE` and device memory given as
+`CMI_MEM_HOST` are refused. The memory must be one allocation: only the two
+ends are checked. `CmiRegionAlloc` takes device memory from `allocDevice` and
+the destroy gives it back with `freeDevice`. A put larger than its piece
+returns `CMI_REGION_ECAPACITY` before anything is issued, as for host memory.
+In error-checking builds (design Q65), `CmiPut` and `CmiGet` check, at
+their entry, the source of a host put and the destination of a host get
+with `pointerDevice`, and abort on device memory: every host path (the
+`memcpy` within the process or from a host peer, the put message, the
+put-with-signal source, the get reply's destination, the RMA get's
+destination) would otherwise read or write device memory as host memory.
+Production builds do not check.
 
 **Issue.** `CmiPut` and `CmiGet` (`deviceTransfer`) make the checks of a
 transfer within the process (the registration's state, the region's and the
@@ -494,34 +522,49 @@ counter's generations, the round check), count the contribution on the
 attachment for its detach notice, report created(1) to QD for the copy on
 top of what a put within the process reports, and raise the attachment's
 in-flight count and the registration's `outstanding` count, as a transfer to
-another process does. The copy then goes into the PE's batch.
+another process does. `deviceIssue` then issues the copy with `copyAsync` on
+the caller's stream before the call returns (design P2), and aborts if it
+fails, so that work the caller queues on the stream after the call runs
+after the copy, and adds the copy's entry to the PE's open batch.
 
-**The batch.** `PeState::deviceBatch` holds a PE's copies on one stream,
-`deviceStream`. A copy on another stream issues the open batch first; the
-256th copy issues it at once; the scheduler issues it at every iteration
-(`CmiRegionDevicePoll`, called from `CmiSchedulerPollIpc`, which every loop
-calls once per iteration), and `CmiRegionDeviceFlush` issues it on request
-(Charm++ will call it when an entry method returns, design A.4.6). Issuing
-is one `copyBatchAsync` for two or more copies, or one `copyAsync` per copy
-where the table has none or it fails, then one `onComplete` on the stream.
-The copy runs on the producer's stream (design P2): later work on that
-stream waits for it.
+**The batch** holds only completions. Each PE (thread-local state in
+`conv-region-device.cpp`) has at most one open batch, on one stream, of
+entries {counter line, local counter, handle, registration, put or get}.
+A copy on another stream records the open batch's completion first; the
+256th entry records it at once; and the scheduler records it at every
+iteration (`CmiRegionDevicePoll`, called from `CmiSchedulerPollIpc`, which
+every loop calls once per iteration, so after each handler). Recording is
+one `onComplete` on the batch's stream. Batches are reused, so the steady
+state allocates nothing. A per-PE count of the open batch and the recorded
+batches whose completion has not run lets `CmiRegionDevicePoll` return
+after one thread-local load on a PE with no device copies outstanding; the
+table's `poll` is called only otherwise.
 
 **Completion** (`batchDone`, on the issuing PE, from its scheduler): each
-counter that received k of the batch's puts is decremented once by k, with
-the count check of a target's counter; then each local counter by its k;
-then each copy lowers its attachment's in-flight count and ends on its
-registration (`operationDone`, which sends a detach notice waiting for it);
-then QD processes the batch's copies. The completion runs once the copies
-have completed on the device, so the data is in place before the decrement
-that the owner's firing acquires.
+entry's region and counter are checked against its target's generations,
+with the stale-target message of `checkLine` and `liveRegionHere`, in every
+build, as the arrival from another process is checked; the handle's target
+holds the generations, and the handle is not reused while a copy is in
+flight on it. Then each counter that received k of the batch's puts is
+decremented once by k (the entries sorted by line), with the count check of
+a target's counter; then each local counter by its k; then each copy lowers
+its attachment's in-flight count and ends on its registration
+(`operationDone`, which sends a detach notice waiting for it); then QD
+processes the batch's copies. The completion runs once the copies have
+completed on the device, so the data is in place before the decrement that
+the owner's firing acquires.
 
 What this gives the rest of the layer: a destroy waits for device puts with
 a counter as for any contribution (its counter's landed count rises at the
-completion); a detach notice, and with it a destroy on a message from a
-detach's done callback, waits for every device copy of the registration; and
-`CmiAttachmentInFlight` counts a device copy until its completion, so a
-runtime does not migrate the object that issued it before then.
+completion); a detach notice, and with it a destroy (which waits for every
+attached process's notice), waits for every device copy of the
+registration, including a put without a counter, which no landed count
+records within the process; and `CmiAttachmentInFlight` counts a device copy
+until its completion, so a runtime does not migrate the object that issued
+it before then. Charm++'s layer above (G5) assumes in `countItOf` and
+`regionLanded` that a put within the process has landed when `CmiPut`
+returns; device puts break that assumption and G5 has to count them at
+their completion.
 
 ## The region arena
 
@@ -1022,9 +1065,11 @@ into a counter with no action, counts created when issued and processed
 where it lands (the polling PE, or the owner PE for a message); a get to
 another process, created when issued and processed at its completion. Within
 a process, and from a host peer through shared memory, a contribution into
-a counter with no action is not counted, nor is a put without a counter or a
-get, whose data is in place when the call returns; a contribution into a
-counter with an action counts as created when issued, as within a process.
+a counter with no action is not counted, nor is a host put without a
+counter or a host get, whose data is in place when the call returns (a
+device put or get is counted from issue to completion, as above); a
+contribution into a counter with an action counts as created when issued,
+as within a process.
 The hook is called from the scheduler and from completion callbacks at poll
 time, on any PE of the process; it must be installed before the first
 contribution, or created and processed never balance.
