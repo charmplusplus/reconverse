@@ -652,7 +652,11 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    stream or device comes, at 256 of them, and at the end of each scheduler
    iteration (after each handler). The
    batch's completion decrements each counter once, by the number of the
-   batch's puts it received. The completion is recorded on the stream after
+   batch's puts it received, once the batch's last copy has completed (copies
+   on one stream complete in order). The stream is always the caller's:
+   regions create none, and the choice of streams, one for computation and
+   copies or one used only for copies, is the program's. The completion is
+   recorded on the stream after
    whatever the handler queued there after its puts, and so also waits for
    that work: a program that wants the decrement when the copies land, while
    it computes, puts on a stream of its own (ordered after the producer with
