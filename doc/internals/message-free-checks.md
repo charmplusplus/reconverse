@@ -39,12 +39,14 @@ the mark. It is used only where the buffer is known to come from
 or not be mapped:
 
 - `CmiSyncSendAndFree` (in `CmiSyncSendAndFreeNoPersistent`),
-  `CmiSyncNodeSendAndFree`, `CmiInterSyncSendAndFree` and
-  `CmiSendPersistentMsg`, at entry: a freed message being sent.
-- `CommRemoteHandler` (a network arrival; the backend allocates receive
-  buffers with `CmiAlloc`) and `CmiDeliverIpcBlockMsg` (an IPC pool block):
-  before the message is queued for its handler. The IPC check catches a
-  sender that freed a pool block after sending it.
+  `CmiSyncNodeSendAndFree`, `CmiInterSyncSendAndFree`,
+  `CmiInterSyncNodeSendAndFree` and `CmiSendPersistentMsg`, at entry: a freed
+  message being sent.
+- `CmiDeliverIpcBlockMsg` (an IPC pool block), before the message is queued
+  for its handler: an IPC block carries the sender's header, so this catches
+  a sender that freed a pool block after sending it. A network arrival is not
+  checked: its buffer was just allocated by the receiving backend, and the
+  sender's header does not travel.
 - `CmiReference`, on the enclosing block.
 
 These read the message's own header, so a freed nested message passes the
@@ -77,13 +79,16 @@ An ordinary block (from `comm_backend::malloc`) is not returned to the
 allocator at once. Each thread keeps a FIFO ring of the blocks it freed
 (`t_freed`, thread-local, so no lock): by default the last 64. A block
 larger than 64 KiB (`kFreedMaxBlock`) is returned at once, which bounds
-the held memory at 4 MiB per PE. When the ring is full, the oldest block
+the held memory at 4 MiB per PE by default (N x 64 KiB with
+`+msg_free_history N`). When the ring is full, the oldest block
 goes back to the allocator. The ring belongs to the thread that drops the
 last reference, which need not be the PE that allocated the block; the
 backend's free already handles a block of another PE's pool.
 
-Blocks of the shared-memory IPC pool (`CmiIsIpcBlock`) and persistent
-receive buffers are marked but never held: the IPC pool is a fixed arena
+Blocks of the shared-memory IPC pool (`CmiIsIpcBlock`) are marked but never
+held, and persistent receive buffers are neither marked nor held (an idle
+persistent buffer's count is `CMK_PERSISTENT_REFBASE`, which the check
+uses): the IPC pool is a fixed arena
 shared with other processes, and a persistent buffer belongs to its channel.
 The IPC block is marked before `CmiFreeIpcBlock` returns it, since another
 process may allocate it right after. An IPC block freed twice with a peer's

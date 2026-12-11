@@ -301,7 +301,6 @@ void CmiRescaleSubtractAmCounts(long sent, long arrived) {
 
 void CommRemoteHandler(comm_backend::Status status) {
   CmiMessageHeader *header = (CmiMessageHeader *)status.local_buf;
-  CMI_CHECK_NOT_FREED(header, "message arrival: a freed message");
 #if CMK_SHRINK_EXPAND
   if (_Cmi_rescalable)
     Cmi_amArrived.fetch_add(1, std::memory_order_relaxed);
@@ -1876,6 +1875,7 @@ void CmiInterSyncNodeSend(int destNode, int partition, int messageSize,
 
 void CmiInterSyncNodeSendAndFree(int destNode, int partition, int messageSize,
                                  void *msg) {
+  CMI_CHECK_NOT_FREED(msg, "CmiInterSyncNodeSendAndFree: sending a freed message");
   CmiMessageHeader *header = static_cast<CmiMessageHeader *>(msg);
 
   if (partition < 0 || partition >= CmiNumPartitions()) {
