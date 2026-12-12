@@ -38,6 +38,9 @@
         Tear down one channel, freeing the buffers on the destination PE.
   * void CmiDestroyAllPersistent():
         Tear down every channel this PE takes part in.
+  * int CmiPersistentHandleCount():
+        The number of live channel ends on this PE (send ends and receive
+        ends), for a layer that must know whether any channel exists.
 
   Ownership of a received message
   -------------------------------
@@ -118,6 +121,15 @@ void CmiPersistentOneSend(void);
 
 void CmiDestroyPersistent(PersistentHandle h);
 void CmiDestroyAllPersistent(void);
+
+/* The number of live persistent channels this PE takes part in: the send ends
+   it holds (CmiCreatePersistent, CmiRegisterReceivePersistent, same-node
+   channels included) plus the receive ends whose buffers it holds. A channel
+   between two PEs of different processes counts once on each. A destroyed
+   send end stops counting at once; its receive end stops counting when the
+   destroy message has been handled on the receiving PE. 0 before
+   CmiPersistentInit. */
+int CmiPersistentHandleCount(void);
 
 /* Send a message on a specific channel, bypassing the handle array installed
    by CmiUsePersistentHandle(). Takes ownership of msg, as CmiSyncSendAndFree

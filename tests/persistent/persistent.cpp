@@ -20,6 +20,11 @@
  *      sends are checked to still work, then CmiDestroyAllPersistent cleans up
  *      what is left.
  *
+ * CmiPersistentHandleCount() is checked on every PE: 0 before the setup, the
+ * exact number of channel ends at the start of phase 4, two fewer right after
+ * this PE destroys its send ends of channels A and B, and 0 after
+ * CmiDestroyAllPersistent.
+ *
  * Every message carries a checkable byte pattern, and every phase checks that
  * it received exactly the messages it expected, exactly once each.
  */
@@ -120,6 +125,26 @@ static void checkPayload(const char *payload, int len, int srcPE, int iter,
   }
 }
 
+/* The channel ends this PE holds once phase 3 is done. Send ends: A, B and
+   one multicast handle per PE. Receive ends: B's, which this PE made, and one
+   for each channel from a PE of another process (A from prevPeA, and the
+   multicast handles); a channel within the process has no receive end. */
+static int expectedHandleCount(void) {
+  int remote = 0;
+  for (int pe = 0; pe < CmiNumPes(); pe++)
+    if (CmiNodeOf(pe) != CmiMyNode())
+      remote++;
+  const int remoteA = CmiNodeOf(prevPeA()) != CmiMyNode();
+  return 2 + CmiNumPes() + 1 + remoteA + remote;
+}
+
+static void checkHandleCount(int expected, const char *when) {
+  const int n = CmiPersistentHandleCount();
+  if (n != expected)
+    CmiAbort("[%d] CmiPersistentHandleCount() is %d %s, expected %d\n",
+             CmiMyPe(), n, when, expected);
+}
+
 /* ----------------------------- phase barrier ----------------------------- */
 
 static void reportPhaseDone(void) {
@@ -157,6 +182,7 @@ static void phaseDoneHandler(void *env) {
 /* The sender-initiated channel needs nothing beyond the call; the
    receiver-initiated one needs the request to reach the sender first. */
 static void setupChannels(void) {
+  checkHandleCount(0, "before any channel was set up");
   CpvAccess(handleA) = CmiCreatePersistent(nextPeA(), MAX_BYTES);
 
   PersistentReq req = CmiCreateReceiverPersistent(MAX_BYTES);
@@ -336,8 +362,11 @@ static void plainHandler(void *env) {
 }
 
 static void destroyAndSendPlain(void) {
+  const int before = expectedHandleCount();
+  checkHandleCount(before, "at the start of the teardown");
   CmiDestroyPersistent(CpvAccess(handleA));
   CmiDestroyPersistent(CpvAccess(handleB));
+  checkHandleCount(before - 2, "after destroying the send ends of A and B");
   CpvAccess(handleA) = NULL;
   CpvAccess(handleB) = NULL;
 
@@ -393,6 +422,7 @@ static void runPhase(int phase) {
                CpvAccess(recvCountMC), CpvAccess(nMcastIters) * CmiNumPes());
 
     CmiDestroyAllPersistent();
+    checkHandleCount(0, "after CmiDestroyAllPersistent");
     free(CpvAccess(handleMC));
     free(CpvAccess(allPes));
 
