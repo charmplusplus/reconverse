@@ -23,9 +23,9 @@
               done callback checks every byte
     reuse     the other processes put and signal without waiting and
               detach at once; the owner destroys the counter as soon as
-              they say they are done, and the destroy must wait for every
-              contribution to land: a new counter in the same index then
-              sees no late one
+              they say they are done (from their detach callbacks), and
+              the destroy must wait for every contribution to land: a new
+              counter in the same index then sees no late one
     zero      every PE puts 0 bytes through a target with a counter and
               one without, and gets 0 bytes, whose local counter must have
               fired when CmiGet returns; the round fires once every PE's
@@ -73,11 +73,11 @@
               not have run, the next counter created must get the old index
               back with the next generation, and neither later counter may
               be decremented or fire
-  nocounter and reuse destroy on the origins' acknowledgements sent right
-  after their detaches, which is safe only if each origin's registration,
-  sent before its first put, has arrived by then (CmiRegionDestroy's rule):
-  they test the destroy's accounting, not that rule. detach_done is the
-  safe form.
+  nocounter and reuse destroy on the origins' messages sent from their
+  detaches' done callbacks, as CmiRegionDestroy's rule requires for puts
+  without a counter and for a counter destroyed before its last round
+  fired: a message sent right after the detach could overtake the
+  origin's registration, and the destroy would then not wait for it.
   Every case that passes first checks quiescence detection's counts: each
   process installs a QD hook, and the owner adds up created and processed
   over the processes, which must balance once the case is done.
@@ -675,7 +675,7 @@ void destroyAll(void *, double) {
     CmiRegionDestroy(g.r, 0, regionDone, &g);
   }
 }
-void putAll(int slot, const CmiTarget &t, int origin) {
+CmiAttachment putAll(const CmiTarget &t, int origin) {
   CmiAttachment a = CmiAttachTarget(&t);
   // the sources stay untouched until the end: a put with no local counter
   // may still be reading its source after CmiPut returns
@@ -686,14 +686,20 @@ void putAll(int slot, const CmiTarget &t, int origin) {
                nullptr, nullptr) != CMI_REGION_OK)
       fail("CmiPut");
   }
-  CmiDetachTarget(a, nullptr, nullptr);
-  (void)slot;
+  return a;
 }
+// Puts without a counter: the owner may destroy only on a message sent from
+// the detach's done callback (CmiRegionDestroy, point 2). A message sent
+// right after the detach can overtake this process's registration, and the
+// destroy then completes without waiting for these puts.
+void detached(void *) { ack0(OP_GO); }
 void onCtl(Ctl *m) {
   if (m->op != OP_GO) return;
-  putAll(m->slot, m->t, m->slot);
-  if (m->arg) putAll(m->slot, m->t2, m->slot);
-  ack0(OP_GO);
+  CmiAttachment a[2];
+  int n = 0;
+  a[n++] = putAll(m->t, m->slot);
+  if (m->arg) a[n++] = putAll(m->t2, m->slot);
+  CmiDetachTargets(a, n, detached, nullptr);
 }
 void onAck(Ctl *) {
   if (++acks == npes()) destroyAll(nullptr, 0);
@@ -752,6 +758,7 @@ void bothDone() {
 }
 void regionDone(void *) { bothDone(); }
 void counterDone(void *) { bothDone(); }
+void detached(void *) { ack0(OP_GO); }
 void onCtl(Ctl *m) {
   if (m->op != OP_GO) return;
   // m->t: a piece of the first region, and with m->arg m->t3 one of the
@@ -768,10 +775,12 @@ void onCtl(Ctl *m) {
       fail("CmiPut");
     if (CmiSignal(as) != CMI_REGION_OK) fail("CmiSignal");
   }
-  CmiDetachTarget(ar[0], nullptr, nullptr);
-  if (ar[1] != nullptr) CmiDetachTarget(ar[1], nullptr, nullptr);
-  CmiDetachTarget(as, nullptr, nullptr);
-  ack0(OP_GO);
+  // the counter is destroyed before its last round fired: the owner may
+  // destroy only on a message sent from the detach's done callback
+  // (CmiRegionDestroy, point 2); the contributions may still be in flight
+  // then, and the destroys must wait for them
+  CmiAttachment v[3] = {ar[0], as, ar[1]};
+  CmiDetachTargets(v, ar[1] != nullptr ? 3 : 2, detached, nullptr);
 }
 void onAck(Ctl *) {
   if (++acks < origins) return;
