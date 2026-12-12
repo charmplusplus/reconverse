@@ -66,7 +66,8 @@
 //                      hook repoints the kept slot of the first registration
 //                      with CmiNumberHandler; a message the survivor pass
 //                      sends to that slot must run the new function, which
-//                      points the slot back
+//                      points the slot back. A PE's arm action waits until
+//                      that message has run
 //   -pointInStart      the rescale point is called from a handler that
 //                      CsdSchedulePoll runs inside the first pass's start
 //                      function
@@ -173,6 +174,8 @@ struct PeState {
   int timerRuns = 0;
   int lateH = -1; // -latereg: the index the first pass's late handler got
   int repointRuns = 0; // -keep: messages to g_keptH that ran repointHandler
+  int keptRuns = 0;    // -keep: messages to g_keptH that ran either function
+  bool armDeferred = false; // -keep: an arm waits for this pass's message
   long crossedTokens = 0;
   long runs[kKinds] = {0};
   long afterPoint[kKinds] = {0};
@@ -320,12 +323,23 @@ struct KeptMsg {
   CmiMessageHeader header;
   int pass;
 };
+void armAction(void *);
+// -keep: counts a message to g_keptH and runs an arm action deferred until it
+void keptRan(PeState *s) {
+  s->keptRuns++;
+  if (s->armDeferred) {
+    s->armDeferred = false;
+    armAction(NULL);
+  }
+}
 void keptHandler(void *vmsg) {
   KeptMsg *m = (KeptMsg *)vmsg;
-  fail(CpvAccess(st), "-keep: the kept slot ran its first function, not the "
-                      "resume hook's repoint",
+  PeState *s = CpvAccess(st);
+  fail(s, "-keep: the kept slot ran its first function, not the "
+          "resume hook's repoint",
        m->pass, CmiRescalePass());
   CmiFree(vmsg);
+  keptRan(s);
 }
 void repointHandler(void *vmsg) {
   KeptMsg *m = (KeptMsg *)vmsg;
@@ -336,10 +350,17 @@ void repointHandler(void *vmsg) {
   s->repointRuns++;
   CmiNumberHandler(g_keptH, keptHandler);
   CmiFree(vmsg);
+  keptRan(s);
 }
 
 void armAction(void *) {
   PeState *s = CpvAccess(st);
+  // -keep: this pass's message to g_keptH has not run yet; keptRan runs the
+  // arm action after it
+  if (s->mode == kKeep && s->keptRuns < CmiRescalePass()) {
+    s->armDeferred = true;
+    return;
+  }
   if (s->mode == kLateReg && CmiRescalePass() == 0)
     s->lateH = CmiRegisterHandler(lateHandler);
   s->armTime = CmiWallTimer();
