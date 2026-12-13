@@ -111,13 +111,15 @@ if(RECONVERSE_REGION_CHECKS)
 endif()
 
 # A destroy that waits says what for, once, after +region_destroy_report_s.
+# A try whose destroy completed before the origin's registration arrived
+# (allowed) is repeated with a new region, so slot and generation vary.
 foreach(_pes 1 4)
   add_test(NAME region_counter_local_destroy_wait_pe${_pes}
            COMMAND region_counter_local destroy_wait +pe ${_pes}
                    +region_destroy_report_s 0.2)
   set_tests_properties(region_counter_local_destroy_wait_pe${_pes} PROPERTIES
     PASS_REGULAR_EXPRESSION
-    "CmiRegionDestroy of region slot 0 \\(generation 0\\) of PE 0 has waited 0.2 s: 1 processes have not detached \\(process 0 first, registered, no notice yet\\).*destroy_wait PASS"
+    "CmiRegionDestroy of region slot [0-9]+ \\(generation [0-9]+\\) of PE 0 has waited 0.2 s: 1 processes have not detached \\(process 0 first, registered, no notice yet\\).*destroy_wait PASS"
     TIMEOUT 60)
 endforeach()
 

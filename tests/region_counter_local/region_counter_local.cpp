@@ -62,7 +62,10 @@
                The case counts how often it happened, and passes either way
     destroy_wait  a region's destroy waits for an origin that detaches only
                after a while; with +region_destroy_report_s 0.2 the destroy
-               says what it waits for first
+               says what it waits for first. The owner destroys on a plain
+               acknowledgement of the attach, which may overtake the
+               registration; such a destroy completes at once, and the case
+               tries again with a new region
     done_order_old, done_order_new  the destroy_order case with the origin
                detached, under +region_test_registration_delay d
                (error-checking builds): each round an origin on another PE
@@ -1723,21 +1726,52 @@ void start() {
 
 // ----------------------------------------------------------- destroy_wait
 namespace destroyWait {
+// The owner destroys on the origin's acknowledgement of its attach, which
+// can overtake the origin's registration (CmiRegionDestroy's rule): the
+// destroy then completes at once, as the rule allows, and the case tries
+// again with a new region and a new attachment, up to kTries times. A
+// destroy whose done runs before the origin was told to detach is such a
+// try; one that found the registration waits for the detach.
+const int kTries = 50;
 CmiRegion r;
-int origin;
-void done(void *) { pass("the destroy completed once the origin detached"); }
-void detachLater(void *, double) { sendOp(origin, OP_DETACH, 0, nullptr, 0); }
+int origin, slot, earlyTries;
+bool detachSent; // this try's OP_DETACH
+void attach();
+void done(void *) {
+  if (detachSent) {
+    char what[160];
+    snprintf(what, sizeof(what),
+             "the destroy completed once the origin detached (%d earlier "
+             "tries completed before its registration arrived)", earlyTries);
+    pass(what);
+  }
+  earlyTries++;
+  if (++slot == kTries)
+    fail("in all %d tries the destroy completed before the origin's "
+         "registration arrived", kTries);
+  attach();
+}
+void detachLater(void *arg, double) {
+  int s = (int)(intptr_t)arg;
+  if (s == slot) detachSent = true;
+  sendOp(origin, OP_DETACH, s, nullptr, 0);
+}
 void onAck(Ctl *m) {
-  if (m->tag != OP_ATTACH) return;
+  if (m->tag != OP_ATTACH || m->slot != slot) return;
+  int s = slot; // done may run inside the destroy and start the next try
   CmiRegionDestroy(r, 0, done, nullptr);
-  CcdCallFnAfter(detachLater, nullptr, 600.0);
+  CcdCallFnAfter(detachLater, (void *)(intptr_t)s, 600.0);
+}
+void attach() {
+  detachSent = false;
+  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &r);
+  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, nullptr);
+  sendOp(origin, OP_ATTACH, slot, &t, 1);
 }
 void start() {
   g_onAck = onAck;
   origin = npes() - 1;
-  CmiRegionAlloc(64, CMI_MEM_HOST, 0, 0, &r);
-  CmiTarget t = CmiTargetMake(r, CMI_PIECE_ALL, nullptr);
-  sendOp(origin, OP_ATTACH, 0, &t, 1);
+  attach();
 }
 } // namespace destroyWait
 
