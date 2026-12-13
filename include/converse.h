@@ -397,10 +397,14 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
    which is CmiNumNodes(). */
 void CmiRescaleRequest(const char *availVector, int numOldNodes,
                        int targetNumNodes);
+/* NULL when this run can reach a rescale point; otherwise why it cannot (not
+   started with ConverseInitRescalable, a build without
+   RECONVERSE_SHRINK_EXPAND, or an option that a rescalable run refuses at
+   startup). */
+const char *CmiRescaleRefusal(void);
 /* 1 marks the next ConverseCleanup as a rescale; 0 withdraws the request.
-   Call on every process. Aborts if this run cannot rescale (+ipc, a
-   shared-memory pool, +randomized_msgq, +partitions, a backend without
-   allreduce). */
+   Call on every process. Aborts with CmiRescaleRefusal()'s reason if it is
+   not NULL. */
 void CmiSetRescalePending(int pending);
 int CmiRescalePending(void);
 /* The rescale point. Call on every PE, from a handler on the PE's main

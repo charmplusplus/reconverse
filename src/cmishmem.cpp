@@ -666,6 +666,9 @@ bool CmiIpcTrySendAndFree(int destNode, int destRank, int messageSize,
 }
 
 CmiIpcManager* CmiMakeIpcManager(CthThread th) {
+#if CMK_SHRINK_EXPAND
+  CmiRescaleRefusePool();
+#endif
 #ifdef _WIN32
   // Only a Charm++ build with --enable-shmem gets here. Reconverse's own +ipc
   // stops in CmiIpcStartup, since a Windows job is always a single process.
