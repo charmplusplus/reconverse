@@ -38,6 +38,10 @@
         Tear down one channel, freeing the buffers on the destination PE.
   * void CmiDestroyAllPersistent():
         Tear down every channel this PE takes part in.
+  * int CmiPersistentHandleCount():
+        The number of live channel ends on this PE (send ends and receive
+        ends), for a layer that must know whether any channel exists. Every
+        live channel counts on at least one PE.
 
   Ownership of a received message
   -------------------------------
@@ -118,6 +122,25 @@ void CmiPersistentOneSend(void);
 
 void CmiDestroyPersistent(PersistentHandle h);
 void CmiDestroyAllPersistent(void);
+
+/* The number of persistent channel ends this PE holds: one per send end
+   (CmiCreatePersistent, CmiRegisterReceivePersistent, same-node channels
+   included) plus one per receive end, that is, per channel whose receive
+   buffers this PE holds.
+   - A channel from CmiCreatePersistent to a PE of the caller's own node has
+     no receive buffers, so it counts on the sender only. Any other channel
+     counts once on its sender and once on its receiver. "Node" is CmiNodeOf,
+     one process: the rule is the same with +ipc and in the shmem build.
+   - A receiver-initiated channel counts on the receiver from
+     CmiCreateReceiverPersistent, before the sender has registered it.
+   - A destroyed send end stops counting at once. Its receive end stops
+     counting when the destroy message has been handled on the receiving PE,
+     so while other PEs are destroying channels the count on this PE can drop
+     whenever a message is handled.
+   Every live channel counts on at least one PE, so a sum or maximum of the
+   counts over all PEs is above 0 while any channel exists. 0 before
+   CmiPersistentInit. */
+int CmiPersistentHandleCount(void);
 
 /* Send a message on a specific channel, bypassing the handle array installed
    by CmiUsePersistentHandle(). Takes ownership of msg, as CmiSyncSendAndFree

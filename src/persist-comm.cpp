@@ -720,3 +720,10 @@ void CmiDestroyAllPersistent(void) {
 
   CmiUsePersistentHandle(nullptr, 0);
 }
+
+int CmiPersistentHandleCount(void) {
+  if (!CpvInitialized(persistentInited) || !CpvAccess(persistentInited))
+    return 0;
+  return (int)(CpvAccess(persistentSendsTable)->size() +
+               CpvAccess(persistentReceivesTable)->size());
+}

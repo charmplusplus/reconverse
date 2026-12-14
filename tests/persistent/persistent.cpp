@@ -20,6 +20,14 @@
  *      sends are checked to still work, then CmiDestroyAllPersistent cleans up
  *      what is left.
  *
+ * CmiPersistentHandleCount() is checked on every PE: 0 before the setup, the
+ * exact number of channel ends when the PE has received all of phase 3, two
+ * fewer right after this PE destroys its send ends of channels A and B in
+ * phase 4, and 0 after CmiDestroyAllPersistent. The exact count is taken in
+ * phase 3 because in phase 4 other PEs may already have destroyed their send
+ * ends of A and B, and the destroy messages may have reached this PE before
+ * its own phase 4 starts.
+ *
  * Every message carries a checkable byte pattern, and every phase checks that
  * it received exactly the messages it expected, exactly once each.
  */
@@ -120,6 +128,32 @@ static void checkPayload(const char *payload, int len, int srcPE, int iter,
   }
 }
 
+/* The receive ends on this PE of channels A and B: B's, which this PE made
+   with CmiCreateReceiverPersistent, and A's if A comes from a PE of another
+   node (CmiCreatePersistent to a PE of the same node makes no receive end).
+   Their senders destroy them in phase 4. */
+static int receiveEndsAB(void) {
+  return 1 + (CmiNodeOf(prevPeA()) != CmiMyNode());
+}
+
+/* The channel ends this PE holds once it has received all of phase 3. Send
+   ends: A, B and one multicast handle per PE. Receive ends: those of A and B,
+   and one for each multicast handle from a PE of another node. */
+static int expectedHandleCount(void) {
+  int remote = 0;
+  for (int pe = 0; pe < CmiNumPes(); pe++)
+    if (CmiNodeOf(pe) != CmiMyNode())
+      remote++;
+  return 2 + CmiNumPes() + receiveEndsAB() + remote;
+}
+
+static void checkHandleCount(int expected, const char *when) {
+  const int n = CmiPersistentHandleCount();
+  if (n != expected)
+    CmiAbort("[%d] CmiPersistentHandleCount() is %d %s, expected %d\n",
+             CmiMyPe(), n, when, expected);
+}
+
 /* ----------------------------- phase barrier ----------------------------- */
 
 static void reportPhaseDone(void) {
@@ -157,6 +191,7 @@ static void phaseDoneHandler(void *env) {
 /* The sender-initiated channel needs nothing beyond the call; the
    receiver-initiated one needs the request to reach the sender first. */
 static void setupChannels(void) {
+  checkHandleCount(0, "before any channel was set up");
   CpvAccess(handleA) = CmiCreatePersistent(nextPeA(), MAX_BYTES);
 
   PersistentReq req = CmiCreateReceiverPersistent(MAX_BYTES);
@@ -323,8 +358,12 @@ static void mcastHandler(void *env) {
                msg->iter, "multicast");
   CmiFree(msg);
 
-  if (++CpvAccess(recvCountMC) == CpvAccess(nMcastIters) * CmiNumPes())
+  /* Every multicast channel to this PE has delivered, so its receive end
+     exists, and no PE destroys a channel before every PE has reported. */
+  if (++CpvAccess(recvCountMC) == CpvAccess(nMcastIters) * CmiNumPes()) {
+    checkHandleCount(expectedHandleCount(), "at the end of the multicasts");
     reportPhaseDone();
+  }
 }
 
 /* --------------------------- phase 4: teardown --------------------------- */
@@ -336,8 +375,17 @@ static void plainHandler(void *env) {
 }
 
 static void destroyAndSendPlain(void) {
+  /* The senders of A and B into this PE may have destroyed their ends
+     already, so the count may be short by up to the receive ends of A and B. */
+  const int full = expectedHandleCount();
+  const int before = CmiPersistentHandleCount();
+  if (before > full || before < full - receiveEndsAB())
+    CmiAbort("[%d] CmiPersistentHandleCount() is %d at the start of the "
+             "teardown, expected %d to %d\n",
+             CmiMyPe(), before, full - receiveEndsAB(), full);
   CmiDestroyPersistent(CpvAccess(handleA));
   CmiDestroyPersistent(CpvAccess(handleB));
+  checkHandleCount(before - 2, "after destroying the send ends of A and B");
   CpvAccess(handleA) = NULL;
   CpvAccess(handleB) = NULL;
 
@@ -393,6 +441,7 @@ static void runPhase(int phase) {
                CpvAccess(recvCountMC), CpvAccess(nMcastIters) * CmiNumPes());
 
     CmiDestroyAllPersistent();
+    checkHandleCount(0, "after CmiDestroyAllPersistent");
     free(CpvAccess(handleMC));
     free(CpvAccess(allPes));
 

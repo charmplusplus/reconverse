@@ -905,7 +905,12 @@ Code above Converse must:
 - not reach the rescale point while the topology gather of
   `CmiInitCPUTopology`, a one-sided transfer, or a send on a persistent
   channel (`CmiUsePersistentHandle`) is in progress. The rescale point does
-  not detect these.
+  not detect these. `CmiPersistentHandleCount()` (`persistent.h`) returns
+  the number of persistent channel ends on the calling PE: its send ends, and
+  the receive ends whose buffers it holds (a channel from
+  `CmiCreatePersistent` to a PE of the same node has none). Every live
+  channel counts on at least one PE, so a layer above can refuse a rescale
+  while the counts summed over all PEs are above 0.
 
 A survivor's start function may keep registrations instead of repeating
 them:
