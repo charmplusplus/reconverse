@@ -28,6 +28,25 @@ how to code. Charm++ has a matching file at the top of its repository.
   against the pull request's tree and runs its test tier, as an advisory
   check.
 
+## Feature combinations
+
+Rules and the matrix of feature pairs are in the Charm++ repository,
+`doc/internals/feature-combinations.md`
+(<https://github.com/charmplusplus/charm/blob/recharm/doc/internals/feature-combinations.md>).
+They apply to a pull request that changes `src/`.
+
+- Before review, the description gives a status word for every matrix cell
+  the change touches. A change to a cell is made in Charm++'s matrix by a
+  pull request there, named in the description.
+- A review finding is classified first. In a supported cell: fix it, with a
+  test that fails without the fix. Outside: one refusal and an issue.
+- A refusal is an abort at the earliest point where both features are known
+  (at startup when both are options). Its message names both features, the
+  remedy and the cell id, and a `ctest` entry checks the message.
+- A set of refusal reasons is one function that every site calls
+  (`refusal()` in `src/rescale/rescale.cpp`).
+- No timer decides protocol state, and no test orders events by a delay.
+
 ## Conventions
 
 - Comments describe the code as it is: what it does, or what a field
