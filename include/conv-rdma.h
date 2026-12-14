@@ -219,13 +219,11 @@ enum class CmiNcpyStatus : char { incomplete, complete };
 // Represents the remote handler tag that should be invoked
 // ncpyHandlerIdx::EM_ACK tag is used to remotely invoke CkRdmaEMAckHandler
 // ncpyHandlerIdx::BCAST_ACK tag is used to remotely invoke
-// CkRdmaEMBcastAckHandler ncpyHandlerIdx::BCAST_POST_ACK is used to remotely
-// invoke CkRdmaEMBcastPostAckHandler ncpyHandlerIdx::CMA_DEREG_ACK is used to
+// CkRdmaEMBcastAckHandler ncpyHandlerIdx::CMA_DEREG_ACK is used to
 // remotely invoke CkRdmaEMDeregAndAckHandler
 enum class ncpyHandlerIdx : char {
   EM_ACK,
   BCAST_ACK,
-  BCAST_POST_ACK,
   CMA_DEREG_ACK,
   CMA_DEREG_ACK_DIRECT,
   CMA_DEREG_ACK_ZC_PUP,

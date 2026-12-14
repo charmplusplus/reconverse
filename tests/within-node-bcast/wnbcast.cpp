@@ -10,18 +10,13 @@
 //            PE sees a distinct buffer;
 //   phase 1: a message flagged nokeep is shared, so every PE sees the same
 //            buffer, holding one reference each;
-//   phase 2: a zerocopy broadcast receive message (CMK_ZC_BCAST_RECV_MSG) is
-//            delivered to the calling PE only; the zerocopy protocol forwards
-//            it to the peers itself, later;
-//   phase 3: an ordinary message telling every PE to exit. It is sent after
-//            phase 2 by the same PE, so a phase-2 copy wrongly forwarded to a
-//            peer is queued ahead of it and is caught before that PE exits.
+//   phase 2: an ordinary message telling every PE to exit.
 // Rank 0 of each node starts phase 0; the last PE to receive a phase starts
 // the next one. No PE frees a message before the phase it belongs to has
 // been verified: a freed buffer's address can be handed out again for a
 // later copy, which would make "distinct" and "identical" checks
 // meaningless. Phase-0 copies are freed by their receiving PEs during phase
-// 3; the phase-1 buffer's references are all dropped by the verifying PE.
+// 2; the phase-1 buffer's references are all dropped by the verifying PE.
 // With one PE per node the checks are trivially true, so run with +pe >= 2.
 
 static const int kMaxNodeSize = 1024;
@@ -32,17 +27,14 @@ struct Message {
 };
 
 CpvDeclare(int, handlerId);
-static std::atomic<int> arrivals[4];
+static std::atomic<int> arrivals[2];
 static std::atomic<uintptr_t> seen[2][kMaxNodeSize];
-static std::atomic<int> zcSender{-1};
 
-static Message *make(int phase, bool nokeep, bool zcRecv) {
+static Message *make(int phase, bool nokeep) {
   Message *msg = (Message *)CmiAlloc(sizeof(Message));
   msg->header.handlerId = CpvAccess(handlerId);
   msg->header.messageSize = sizeof(Message);
   msg->header.nokeep = nokeep;
-  if (zcRecv)
-    msg->header.zcMsgType = CMK_ZC_BCAST_RECV_MSG;
   msg->phase = phase;
   return msg;
 }
@@ -94,33 +86,15 @@ static void handler(void *vmsg) {
     if (before == CmiMyNodeSize() - 1) {
       check(phase);
       if (phase == 0) {
-        Message *next = make(1, true, false);
+        Message *next = make(1, true);
         CmiWithinNodeBroadcast(next->header.messageSize, next);
       } else {
-        zcSender.store(CmiMyRank());
-        Message *next = make(2, false, true);
+        Message *next = make(2, false);
         CmiWithinNodeBroadcast(next->header.messageSize, next);
       }
     }
     break;
   case 2:
-    if (CmiMyRank() != zcSender.load())
-      CmiAbort("within-node-bcast: zerocopy receive broadcast from rank %d "
-               "was delivered to rank %d; it must reach the caller only",
-               zcSender.load(), CmiMyRank());
-    if (arrivals[2].fetch_add(1) != 0)
-      CmiAbort("within-node-bcast: zerocopy receive broadcast delivered "
-               "more than once to rank %d",
-               CmiMyRank());
-    CmiFree(vmsg);
-    CmiPrintf("[%d] phase 2 (zerocopy receive, caller only) verified\n",
-              CmiMyPe());
-    {
-      Message *next = make(3, false, false);
-      CmiWithinNodeBroadcast(next->header.messageSize, next);
-    }
-    break;
-  case 3:
     CmiFree(vmsg);
     // Phase 0 was verified long ago; release this PE's own copy from it.
     CmiFree((void *)seen[0][CmiMyRank()].load());
@@ -138,7 +112,7 @@ CmiStartFn mymain(int argc, char **argv) {
     CmiAbort("within-node-bcast: node size %d exceeds test limit %d",
              CmiMyNodeSize(), kMaxNodeSize);
   if (CmiMyRank() == 0) {
-    Message *msg = make(0, false, false);
+    Message *msg = make(0, false);
     CmiWithinNodeBroadcast(msg->header.messageSize, msg);
   }
   return 0;

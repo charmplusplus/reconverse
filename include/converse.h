@@ -1482,9 +1482,6 @@ enum cmiZCMsgType {
   CMK_ZC_SEND_DONE_MSG =
       3, // USED for both ZC_BCAST_SEND_DONE_MSG & ZC_P2P_SEND_DONE_MSG
   CMK_ZC_BCAST_SEND_MSG = 4,
-  CMK_ZC_BCAST_RECV_MSG = 5,
-  CMK_ZC_BCAST_RECV_DONE_MSG = 6,
-  CMK_ZC_BCAST_RECV_ALL_DONE_MSG = 7,
   CMK_ZC_DEVICE_MSG = 8
 };
 
@@ -1499,12 +1496,8 @@ enum ncpyFreeNcpyOpInfoMode {
 #define CMI_IS_ZC_P2P(msg)                                                     \
   (CMI_ZC_MSGTYPE(msg) == CMK_ZC_P2P_SEND_MSG ||                               \
    CMI_ZC_MSGTYPE(msg) == CMK_ZC_P2P_RECV_MSG)
-#define CMI_IS_ZC_BCAST(msg)                                                   \
-  (CMI_ZC_MSGTYPE(msg) == CMK_ZC_BCAST_SEND_MSG ||                             \
-   CMI_ZC_MSGTYPE(msg) == CMK_ZC_BCAST_RECV_MSG)
-#define CMI_IS_ZC_RECV(msg)                                                    \
-  (CMI_ZC_MSGTYPE(msg) == CMK_ZC_P2P_RECV_MSG ||                               \
-   CMI_ZC_MSGTYPE(msg) == CMK_ZC_BCAST_RECV_MSG)
+#define CMI_IS_ZC_BCAST(msg) (CMI_ZC_MSGTYPE(msg) == CMK_ZC_BCAST_SEND_MSG)
+#define CMI_IS_ZC_RECV(msg) (CMI_ZC_MSGTYPE(msg) == CMK_ZC_P2P_RECV_MSG)
 #define CMI_IS_ZC(msg) (CMI_IS_ZC_P2P(msg) || CMI_IS_ZC_BCAST(msg))
 #define CMI_IS_ZC_DEVICE(msg) (CMI_ZC_MSGTYPE(msg) == CMK_ZC_DEVICE_MSG)
 
