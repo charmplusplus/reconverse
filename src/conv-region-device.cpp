@@ -449,6 +449,19 @@ uint64_t mockDeviceKey(int dev) {
 
 int mockNumDevices(void) { return kMockDevices; }
 
+// The mock's device memory is host memory: nothing to flush. Tests count
+// the calls through a table that forwards to this one.
+void mockFlushRemoteWrites(int) {}
+
+// The allocation's serial number (an opened IPC range: the owner's).
+int mockAllocationId(const void *p, uint64_t *id) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = mockFind(p);
+  if (it == g_mockAllocs.end()) return -1;
+  *id = it->second.serial;
+  return 0;
+}
+
 CmiDeviceOps makeMockOps() {
   CmiDeviceOps o{};
   o.pointerDevice = mockPointerDevice;
@@ -463,6 +476,8 @@ CmiDeviceOps makeMockOps() {
   o.ipcClose = mockIpcClose;
   o.deviceKey = mockDeviceKey;
   o.numDevices = mockNumDevices;
+  o.flushRemoteWrites = mockFlushRemoteWrites;
+  o.allocationId = mockAllocationId;
   return o;
 }
 const CmiDeviceOps g_mockOps = makeMockOps();

@@ -728,6 +728,18 @@ typedef struct CmiDeviceOps {
      is visible to it; without them it tries the open. */
   uint64_t (*deviceKey)(int dev);
   int (*numDevices)(void); /* devices visible to this process */
+  /* The network members (optional). */
+  /* makes the writes the network has completed into device dev's memory
+     visible to device work issued after this call; called on the owner PE
+     before a counter's action runs (see "Device memory" above). NULL where
+     no flush is needed */
+  void (*flushRemoteWrites)(int dev);
+  /* *id receives a number naming the allocation that holds p, never reused
+     for another allocation of this process; 0 on success. With
+     allocationBase, it lets the network registration of a device source
+     or destination be kept between transfers; without either, each
+     transfer registers its own */
+  int (*allocationId)(const void *p, uint64_t *id);
 } CmiDeviceOps;
 /* Installs ops for the process, from any PE; the table must outlive the
    run. Installing the same table again is allowed; another one aborts.
