@@ -73,7 +73,8 @@ void contributePeerRuns(std::vector<std::pair<CounterLine *, CmiAttachmentRec *>
   }
 }
 
-// The completion of one batch, on the PE that issued it: each copy's
+// The completion of one batch, on the PE that issued it: each network
+// entry issues its transfer, which its own completion ends; each copy's
 // region and counter are checked against its target's generations (a host
 // peer's through the owner's area); each counter is decremented once by the
 // number of the batch's puts it received (design 5.3 (a) and (b) with weight
@@ -86,6 +87,10 @@ void batchDone(void *arg) {
   std::vector<std::pair<CounterLine *, CmiAttachmentRec *>> peerLines;
   std::vector<RegionSlot *> peerSlots;
   for (const DeviceCopy &c : b->copies) {
+    if (c.kind != kDeviceCopy) {
+      issueDeviceNetwork(c);
+      continue;
+    }
     checkLiveAtCompletion(c.handle->target, c.line,
                           c.peer ? c.handle->peerSlot : nullptr,
                           c.put ? "CmiPut" : "CmiGet");
@@ -108,6 +113,7 @@ void batchDone(void *arg) {
   }
   contributeRuns(locals, false);
   for (const DeviceCopy &c : b->copies) {
+    if (c.kind != kDeviceCopy) continue; // ended by its network completion
     c.handle->inFlight.fetch_sub(1, std::memory_order_release);
     operationDone(c.rec);
   }

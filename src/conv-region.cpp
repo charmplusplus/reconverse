@@ -57,6 +57,8 @@ enum Path {
   kPathGetXpmem,
   kPathPutDeviceIpc, // a host peer's device copy through an IPC mapping
   kPathGetDeviceIpc,
+  kPathPutDeviceSignal, // a device put with signal through the network
+  kPathGetDeviceRdma,   // a device get through the network
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
@@ -937,10 +939,17 @@ struct PutCtx {
   CmiAttachRec *rec;
   CmiCounter local;
   CmiAttachmentRec *handle; // its in-flight count
+  // a device put through the network (issueDeviceNetwork): its source's
+  // registration, or null; and what the batch's completion issues
+  SourceReg *reg;
+  comm_backend::mr_t mr;
+  const void *src;
+  size_t bytes, offset;
 };
 
 void putLocalDone(comm_backend::Status status) {
   auto *ctx = static_cast<PutCtx *>(status.user_context);
+  sourceRelease(ctx->reg);
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiPut");
   ctx->handle->inFlight.fetch_sub(1, std::memory_order_release); // as getDone
   operationDone(ctx->rec);
@@ -1801,6 +1810,16 @@ void showPath(Path path, size_t bytes, const CmiTarget &t) {
     CmiPrintf("Reconverse> regions: a %zu-byte device CmiGet from process %d "
               "copies through a CUDA or HIP IPC mapping\n", bytes, t.ownerNode);
     break;
+  case kPathPutDeviceSignal:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiPut to process %d "
+              "travels as a put with signal into device memory, issued once "
+              "the stream's work has completed\n", bytes, t.ownerNode);
+    break;
+  case kPathGetDeviceRdma:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiGet from process %d "
+              "reads device memory through the network, issued once the "
+              "stream's work has completed\n", bytes, t.ownerNode);
+    break;
   default:
     break;
   }
@@ -1818,7 +1837,7 @@ void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
         CmiNodeToGlobal(t.ownerNode), src, bytes, comm_backend::MR_NULL,
         (uintptr_t)(t.pieceDisp + offset), const_cast<uint8_t *>(t.rkey),
         CmiRankOf(t.ownerPe), g_putKinds[t.sigKind], t.sigValue, putLocalDone,
-        new PutCtx{rec, local, a});
+        new PutCtx{rec, local, a, nullptr, comm_backend::MR_NULL, nullptr, 0, 0});
     return;
   }
   if (bytes > (size_t)INT_MAX - sizeof(PutDataMsg))
@@ -1902,6 +1921,38 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
   deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put, peer});
 }
 
+// A device put to another process through the network (design 8.2 (c)):
+// counted, checked and created for QD as a put with signal is (CmiPut's
+// host path), then deferred as a batch entry on stream, so that the write
+// starts after the work queued there; the batch's completion issues it
+// (issueDeviceNetwork), and its local completion ends it (putLocalDone). A
+// 0-byte put has nothing to wait for: it is the put message at the call.
+void putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
+                      size_t bytes, CmiCounter local, void *stream) {
+  const CmiTarget &t = a->target;
+  needDeviceOps("CmiPut");
+  CmiAttachRec *rec = beginRemote(a, "CmiPut");
+  counted(a);
+  qdIssued(t, true, local);
+  if (bytes == 0) {
+    putRemote(a, rec, offset, src, 0, local);
+    return;
+  }
+  showPath(kPathPutDeviceSignal, bytes, t);
+  qdCount(1, 0); // the batch entry, processed at the batch's completion
+  a->inFlight.fetch_add(1, std::memory_order_relaxed);
+  comm_backend::mr_t mr;
+  SourceReg *reg = sourceAcquire(src, bytes, &mr);
+  DeviceCopy c{};
+  c.local = local;
+  c.handle = a;
+  c.rec = rec;
+  c.put = true;
+  c.kind = kNetPut;
+  c.net = new PutCtx{rec, local, a, reg, mr, src, bytes, offset};
+  deviceIssue(nullptr, nullptr, 0, stream, c);
+}
+
 #if CMI_REGION_CHECKS
 // The host paths' memory (design 8, Q65): device memory there needs a
 // device put or get.
@@ -1951,10 +2002,16 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
-  if (srcLayout != nullptr || (peer && !sameHostDevice(a)))
+  // another process without the IPC path: the network, for a device region
+  bool net = peer && !sameHostDevice(a);
+  if (srcLayout != nullptr || (net && !deviceNetworkPath(tg)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
+  if (net) {
+    putDeviceNetwork(a, offset, src, bytes, local, stream);
+    return CMI_REGION_OK;
+  }
   if (device) {
     char *dst = peer ? a->peerPiece : (char *)(uintptr_t)tg.pieceAddr;
     deviceTransfer(a, dst + offset, src, bytes, true, local, stream, "CmiPut",
@@ -2166,4 +2223,24 @@ int CmiRegionTakeFired(void) {
     }
   }
   return n;
+}
+
+// A network entry of a device batch: its stream's work has completed.
+void cmi_region::issueDeviceNetwork(const DeviceCopy &c) {
+  const CmiTarget &t = c.handle->target;
+  if (c.kind == kNetPut) {
+    auto *ctx = static_cast<PutCtx *>(c.net);
+    comm_backend::issueRputSignal(
+        CmiNodeToGlobal(t.ownerNode), ctx->src, ctx->bytes, ctx->mr,
+        (uintptr_t)(t.pieceDisp + ctx->offset), const_cast<uint8_t *>(t.rkey),
+        CmiRankOf(t.ownerPe), g_putKinds[t.sigKind], t.sigValue, putLocalDone,
+        ctx);
+    return;
+  }
+  CmiAbort("regions: a device batch entry of unknown kind %d\n", (int)c.kind);
+}
+
+bool cmi_region::deviceNetworkPath(const CmiTarget &t) {
+  return t.memKind == CMI_MEM_DEVICE && (t.flags & kTargetHasRkey) &&
+         g_usePutSignal;
 }

@@ -201,7 +201,14 @@ struct DeviceCopy {
   // the piece is a host peer's, reached through shared memory: line is the
   // handle's peerLine, and the region's slot its peerSlot
   bool peer;
+  uint8_t kind; // DeviceCopyKind
+  // kNetPut, kNetGet: the transfer's context (conv-region.cpp), which the
+  // completion issues and its network completion ends
+  void *net;
 };
+// What a batch entry's completion does: count a copy that has completed,
+// or issue a network transfer that waited for the stream (design 8.2 (c)).
+enum DeviceCopyKind : uint8_t { kDeviceCopy = 0, kNetPut = 1, kNetGet = 2 };
 
 // Per-PE state, touched only by its PE.
 struct PeState {
@@ -255,6 +262,11 @@ const CmiDeviceOps *needDeviceOps(const char *call);
 // device, and one of 256, gets its completion recorded.
 void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c);
+// conv-region.cpp: issues a kNetPut or kNetGet entry's network transfer.
+void issueDeviceNetwork(const DeviceCopy &c);
+// Whether device puts to t's region from another process can go through
+// the network (a device region registered with it, and puts with signal).
+bool deviceNetworkPath(const CmiTarget &t);
 // conv-region.cpp: a device copy's region and counter at its completion,
 // checked against the target's generations in every build; peerSlot is the
 // region's slot in a host peer's area for a peer copy, else null.

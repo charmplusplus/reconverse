@@ -709,13 +709,25 @@ std::atomic<uint32_t> *firedHeadOf(int rank) {
 namespace {
 
 // A device target of another process that this attachment cannot reach
-// through an IPC mapping: its device puts and gets return
-// CMI_REGION_EUNSUPPORTED (the network path for device memory is not built).
+// through an IPC mapping: its device puts and gets go through the network,
+// or, where the target has no network path, return CMI_REGION_EUNSUPPORTED.
 void deviceFallback(const CmiTarget &t, const char *why) {
-  warn(g_deviceWarned,
-       "device puts and gets from process %d to a device region of process "
-       "%d return CMI_REGION_EUNSUPPORTED: %s", CmiMyNode(), t.ownerNode,
-       why);
+  if (deviceNetworkPath(t))
+    warn(g_deviceWarned,
+         "device puts and gets from process %d to a device region of process "
+         "%d go through the network: %s", CmiMyNode(), t.ownerNode, why);
+  else
+    warn(g_deviceWarned,
+         "device puts and gets from process %d to a device region of process "
+         "%d return CMI_REGION_EUNSUPPORTED: %s", CmiMyNode(), t.ownerNode,
+         why);
+}
+
+// Whether the target's owner runs on this host; true where the topology is
+// not known.
+bool ownerOnThisHost(const CmiTarget &t) {
+  return !CmiCpuTopologyEnabled() ||
+         CmiPeOnSamePhysicalNode(CmiMyPe(), t.ownerPe);
 }
 
 // Whether the owner's device is one this process sees; true where the
@@ -756,6 +768,10 @@ IpcMapping *openDevice(const CmiTarget &t, const char **why) {
 void attachDevice(CmiAttachmentRec *a) {
   const CmiTarget &t = a->target;
   CmiAttachRec *rec = a->rec;
+  if (!deviceIpcOn()) {
+    deviceFallback(t, "+region_device_ipc off");
+    return;
+  }
   if (a->peerSlot == nullptr ||
       ((t.flags & kTargetHasCounter) && a->peerLine == nullptr)) {
     deviceFallback(t, "the region's slot or the counter is not in the "
@@ -789,7 +805,8 @@ void attachSameHost(CmiAttachmentRec *a) {
   if (t.ownerNode == CmiMyNode()) return;
   bool device = t.memKind == CMI_MEM_DEVICE && (t.flags & kTargetHasRegion);
   if (t.ownerPid == 0 || !CmiIpcReaches(t.ownerNode)) {
-    if (device)
+    // another host: the network is the device path, with no notice
+    if (device && !(deviceNetworkPath(t) && !ownerOnThisHost(t)))
       deviceFallback(t, CmiIpcEnabled()
                             ? "the owner is on another host, or runs "
                               "without +ipc"
