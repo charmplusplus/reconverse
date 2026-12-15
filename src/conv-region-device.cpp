@@ -1,7 +1,8 @@
-// Device regions within the owner's process: the device operations, each
-// PE's batches of device copy completions, and the mock operations. See
-// doc/internals/persistent-family.md, "Device memory"; design references are
-// to charm's doc/persistent-family-design.md (section 8).
+// Device regions: the device operations, each PE's batches of device copy
+// completions, the process's IPC mappings of host peers' device memory, and
+// the mock operations. See doc/internals/persistent-family.md, "Device
+// memory"; design references are to charm's doc/persistent-family-design.md
+// (section 8).
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +12,10 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "conv-region-internal.h"
 
@@ -151,13 +156,18 @@ bool CmiRegionDevicePoll(void) {
 }
 
 // ---------------------------------------------------------------------------
-// The mock operations: device memory is host memory from malloc, recorded
-// with its device (two devices, 0 and 1). Each PE has a current device (0 at
-// start; CmiDeviceOpsMockSetDevice), which copyAsync returns as the device
-// of every stream, as CUDA before 12.8 does. Each PE keeps one queue of copies
-// and completions, whatever their stream, in issue order; its poll runs
-// those that were queued before its previous poll, so a copy lands, and its
-// completion runs, one scheduler iteration after it was issued. No IPC.
+// The mock operations: device memory is host memory, recorded with its
+// device (two devices, 0 and 1). Each PE has a current device (0 at start;
+// CmiDeviceOpsMockSetDevice), which copyAsync returns as the device of every
+// stream, as CUDA before 12.8 does. Each PE keeps one queue of copies and
+// completions, whatever their stream, in issue order; its poll runs those
+// that were queued before its previous poll, so a copy lands, and its
+// completion runs, one scheduler iteration after it was issued.
+// IPC, over the region arena: where the process has host peers (+ipc), device
+// memory comes from its region arena; a handle names an arena range, and an
+// open maps the owner's arena (conv-region-shm.cpp) and records the range as
+// device memory here. Memory outside the arena has no handle, as VMM memory
+// has no legacy CUDA handle.
 
 namespace {
 
@@ -166,9 +176,24 @@ constexpr int kMockDevices = 2;
 struct MockAlloc {
   size_t bytes;
   int dev;
+  bool inArena;
+  uint64_t serial; // names the allocation in its handle
+  int opens;       // above 0: a range of a host peer's arena, opened here
 };
 std::mutex g_mockLock;
 std::map<uintptr_t, MockAlloc> g_mockAllocs; // by base
+uint64_t g_mockSerial = 0;
+
+constexpr uint32_t kMockIpcMagic = 0x4350494du; // "MIPC"
+struct MockIpcHandle {
+  uint32_t magic;
+  int32_t ownerNode;
+  uint32_t ownerPid;
+  int32_t dev;
+  uint64_t offset, bytes, serial; // offset in the owner's region arena
+};
+static_assert(sizeof(MockIpcHandle) <= CMI_TARGET_DEVHANDLE_BYTES,
+              "a mock IPC handle fits a target's devHandle");
 
 struct MockOp {
   void *dst;
@@ -183,13 +208,19 @@ struct MockPe {
 thread_local MockPe t_mock;
 thread_local int t_mockDev = 0;
 
-int mockPointerDevice(const void *p) {
+// The allocation holding p, or end. Under g_mockLock.
+std::map<uintptr_t, MockAlloc>::iterator mockFind(const void *p) {
   uintptr_t a = (uintptr_t)p;
-  std::lock_guard<std::mutex> g(g_mockLock);
   auto it = g_mockAllocs.upper_bound(a);
-  if (it == g_mockAllocs.begin()) return CMI_DEVICE_NONE;
+  if (it == g_mockAllocs.begin()) return g_mockAllocs.end();
   --it;
-  return a < it->first + it->second.bytes ? it->second.dev : CMI_DEVICE_NONE;
+  return a < it->first + it->second.bytes ? it : g_mockAllocs.end();
+}
+
+int mockPointerDevice(const void *p) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = mockFind(p);
+  return it == g_mockAllocs.end() ? CMI_DEVICE_NONE : it->second.dev;
 }
 
 int mockCopyAsync(void *dst, const void *src, size_t n, void *) {
@@ -203,19 +234,29 @@ void mockOnComplete(void *, int, void (*fn)(void *), void *arg) {
 
 void *mockAllocDevice(size_t n, int dev) {
   if (dev < 0 || dev >= kMockDevices || n == 0) return nullptr;
-  void *p = malloc(n);
+  void *p = hostPeers() ? arenaAlloc(n) : nullptr;
+  bool inArena = p != nullptr;
+  if (p == nullptr) p = malloc(n);
   if (p == nullptr) return nullptr;
   std::lock_guard<std::mutex> g(g_mockLock);
-  g_mockAllocs[(uintptr_t)p] = MockAlloc{n, dev};
+  g_mockAllocs[(uintptr_t)p] = MockAlloc{n, dev, inArena, ++g_mockSerial, 0};
   return p;
 }
 
 void mockFreeDevice(void *p) {
+  size_t bytes = 0;
+  bool inArena = false;
   {
     std::lock_guard<std::mutex> g(g_mockLock);
-    g_mockAllocs.erase((uintptr_t)p);
+    auto it = g_mockAllocs.find((uintptr_t)p);
+    if (it != g_mockAllocs.end()) {
+      bytes = it->second.bytes;
+      inArena = it->second.inArena;
+      g_mockAllocs.erase(it);
+    }
   }
-  free(p);
+  if (inArena) arenaFree(p, bytes);
+  else free(p);
 }
 
 int mockPoll(void) {
@@ -235,6 +276,66 @@ int mockPoll(void) {
   return n;
 }
 
+int mockAllocationBase(const void *p, uintptr_t *base) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = mockFind(p);
+  if (it == g_mockAllocs.end()) return -1;
+  *base = it->first;
+  return 0;
+}
+
+int mockIpcGetHandle(void *handle64, const void *allocBase) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = g_mockAllocs.find((uintptr_t)allocBase);
+  uint64_t off = 0;
+  if (it == g_mockAllocs.end() || !it->second.inArena ||
+      !arenaOffset(allocBase, &off))
+    return -1;
+  MockIpcHandle h{kMockIpcMagic, CmiMyNode(), processId(), it->second.dev,
+                  off, it->second.bytes, it->second.serial};
+  memcpy(handle64, &h, sizeof(h));
+  return 0;
+}
+
+void *mockIpcOpen(const void *handle64) {
+  MockIpcHandle h;
+  memcpy(&h, handle64, sizeof(h));
+  if (h.magic != kMockIpcMagic || h.dev < 0 || h.dev >= kMockDevices)
+    return nullptr;
+  char *p = peerArenaAt(h.ownerNode, h.ownerPid, h.offset, h.bytes);
+  if (p == nullptr) return nullptr;
+  std::lock_guard<std::mutex> g(g_mockLock);
+  // an allocation freed and allocated again at the same place in the owner
+  // maps to the same range of the arena here
+  MockAlloc &m = g_mockAllocs[(uintptr_t)p];
+  if (m.opens == 0) m = MockAlloc{(size_t)h.bytes, h.dev, false, h.serial, 0};
+  m.opens++;
+  return p;
+}
+
+void mockIpcClose(void *mapped) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = g_mockAllocs.find((uintptr_t)mapped);
+  if (it != g_mockAllocs.end() && it->second.opens > 0 &&
+      --it->second.opens == 0)
+    g_mockAllocs.erase(it);
+}
+
+// FNV-1a of the host's name and the device number: both processes of a
+// host see the same two devices.
+uint64_t mockDeviceKey(int dev) {
+  char host[256] = "";
+#ifndef _WIN32
+  gethostname(host, sizeof(host) - 1);
+#endif
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (const char *c = host; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ull;
+  h = (h ^ (unsigned)dev) * 0x100000001b3ull;
+  return h != 0 ? h : 1;
+}
+
+int mockNumDevices(void) { return kMockDevices; }
+
 CmiDeviceOps makeMockOps() {
   CmiDeviceOps o{};
   o.pointerDevice = mockPointerDevice;
@@ -243,6 +344,12 @@ CmiDeviceOps makeMockOps() {
   o.allocDevice = mockAllocDevice;
   o.freeDevice = mockFreeDevice;
   o.poll = mockPoll;
+  o.allocationBase = mockAllocationBase;
+  o.ipcGetHandle = mockIpcGetHandle;
+  o.ipcOpen = mockIpcOpen;
+  o.ipcClose = mockIpcClose;
+  o.deviceKey = mockDeviceKey;
+  o.numDevices = mockNumDevices;
   return o;
 }
 const CmiDeviceOps g_mockOps = makeMockOps();

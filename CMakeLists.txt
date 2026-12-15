@@ -270,7 +270,8 @@ if(RECONVERSE_ENABLE_XPMEM)
 endif()
 
 if(RECONVERSE_ENABLE_CUDA)
-  target_link_libraries(reconverse PUBLIC CUDA::cudart)
+  # the driver API too: cuMemGetAddressRange (conv-region-device-native.cpp)
+  target_link_libraries(reconverse PUBLIC CUDA::cudart CUDA::cuda_driver)
 endif()
 
 if(RECONVERSE_ENABLE_HIP)

@@ -289,6 +289,12 @@ bool inCounterArea(const void *p);
 // arenaFree returns it.
 void *arenaAlloc(size_t bytes);
 void arenaFree(void *p, size_t bytes);
+// p's offset in this process's region arena; false if p is not in it
+bool arenaOffset(const void *p, uint64_t *off);
+// [off, off + bytes) of process node's region arena (pid is its pid) through
+// this process's mapping of it, mapped on first use; null if it cannot be
+// mapped or the range is not in its data (the mock's IPC open)
+char *peerArenaAt(int node, uint32_t pid, uint64_t off, uint64_t bytes);
 // The head of a rank's fired list in this process's area (design 5.3): the
 // index + 1 of the line a host peer pushed last, 0 when empty.
 std::atomic<uint32_t> *firedHeadOf(int rank);

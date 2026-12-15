@@ -11,10 +11,11 @@
 
   * Contiguous memory only: layouts (strided pieces) and variable-size
     pieces are refused.
-  * Device memory (CMI_MEM_DEVICE) and streams within the owner's process
-    only, through device operations the layer above installs
-    (CmiRegionSetDeviceOps, below); a put or get through a device target
-    from another process, or with a stream, returns
+  * Device memory (CMI_MEM_DEVICE) and streams, through device operations
+    the layer above installs (CmiRegionSetDeviceOps, below): within the
+    owner's process, and from a host peer through a CUDA or HIP IPC mapping
+    of the owner's allocation (with +ipc). Every other device put or get to
+    another process, and one whose IPC open failed, returns
     CMI_REGION_EUNSUPPORTED.
   * Origins on the owner's PE, on other PEs of its process, and in other
     processes. With +ipc, a process on the owner's host decrements the
@@ -157,8 +158,9 @@ typedef struct CmiLayout CmiLayout;
 #define CMI_REGION_ECAPACITY (-1)    /* past the end of the target's piece */
 #define CMI_REGION_ENOREGION (-2)    /* a put or get through a counter-only target */
 #define CMI_REGION_ENOCOUNTER (-3)   /* a signal through a target with no counter */
-#define CMI_REGION_EUNSUPPORTED (-4) /* a layout; a device region or a
-                                        stream with another process */
+#define CMI_REGION_EUNSUPPORTED (-4) /* a layout; a device put or get to
+                                        another process with no same-host
+                                        device path */
 
 /* A counter's action, run on the owner PE from the scheduler each time a
    round completes: a function, a Converse handler, or nothing (the owner
@@ -552,8 +554,10 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    completed (see "Device memory" below). stream must not be destroyed
    before that iteration. Error-checking builds abort on
    device memory as src of a put that is not a device put. Within the owner's
-   process only: through a device target from another process, or with a
-   stream there, CmiPut returns CMI_REGION_EUNSUPPORTED.
+   process, and from a host peer that reaches the piece through shared
+   memory: a device region through its IPC mapping (see "Device memory"
+   below), a host region from the region arena with a stream. Every other
+   device put to another process returns CMI_REGION_EUNSUPPORTED.
    When src may be reused: local, if not NULL, is a counter of this process
    decremented once src may be overwritten; a completion that comes before
    the local counter's re-arm is not an error, and counts toward its next
@@ -573,7 +577,8 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
    through shared memory, and for 0 bytes, before CmiGet returns, except for
    a device get). The target's counter is not touched. A device get (from a
    device region, or with a stream) copies on stream and decrements local
-   once the copy has completed, as a device put does. Error-checking builds
+   once the copy has completed, as a device put does, and returns
+   CMI_REGION_EUNSUPPORTED where a device put would. Error-checking builds
    abort on device memory as dst of a get that is not a device get. */
 CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                                   const CmiLayout *dstLayout, CmiAttachment a,
@@ -643,7 +648,20 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    HIP runtime in a build with RECONVERSE_ENABLE_CUDA or _HIP (NULL
    otherwise), and CmiDeviceOpsMock, in which device memory is host memory
    on two devices and a copy completes one scheduler iteration after it is
-   issued, for tests without a GPU.
+   issued, for tests without a GPU. The mock's same-host members model
+   CUDA IPC over the region arena: with +ipc and a host peer, its device
+   memory comes from the region arena, an IPC handle names an arena range,
+   and an open maps the owner's arena (memory outside the arena has no
+   handle).
+   A device put or get from a host peer (+ipc in both processes) is a copy
+   through this process's IPC mapping of the owner's allocation, opened at
+   the first attachment of a registration and closed when its detach
+   notice is sent; the copy is issued and completed as within the owner's
+   process, and its completion decrements the counter through the shared
+   counter area. Without +ipc, from another host, when the owner's device
+   is not visible here, or when the open fails, the attachment takes no
+   device path: its device puts and gets return CMI_REGION_EUNSUPPORTED,
+   with one notice per process (+region_device_ipc off forces this).
    CmiPut and CmiGet issue a device copy with copyAsync on the caller's
    stream before they return, and abort if it fails. The completions are
    batched: a PE's device puts and gets on one stream of one device (the
@@ -683,11 +701,36 @@ typedef struct CmiDeviceOps {
      returns how many ran (may be NULL where onComplete's own polling runs
      them, as HAPI's does) */
   int (*poll)(void);
+  /* The same-host members (optional; a table without allocationBase,
+     ipcGetHandle, ipcOpen or ipcClose has no same-host device path, and
+     its transfers to another process return CMI_REGION_EUNSUPPORTED).
+     Each leaves no error pending in the device runtime when it fails. */
+  /* *base receives the first address of the allocation holding p; 0 on
+     success */
+  int (*allocationBase)(const void *p, uintptr_t *base);
+  /* writes the IPC handle (at most 64 bytes) of the allocation at
+     allocBase, which is always an allocation's base; 0 on success */
+  int (*ipcGetHandle)(void *handle64, const void *allocBase);
+  /* maps the allocation of handle64, exported by another process, on the
+     calling PE's current device; its base in this process, or NULL */
+  void *(*ipcOpen)(const void *handle64);
+  void (*ipcClose)(void *mappedBase);
+  /* a 64-bit key of device dev, equal in every process that sees the
+     device (a hash of its UUID), and unequal between devices; 0 if
+     unknown. With numDevices, an origin finds whether the owner's device
+     is visible to it; without them it tries the open. */
+  uint64_t (*deviceKey)(int dev);
+  int (*numDevices)(void); /* devices visible to this process */
 } CmiDeviceOps;
 /* Installs ops for the process, from any PE; the table must outlive the
    run. Installing the same table again is allowed; another one aborts.
-   Aborts if any member but poll is NULL. */
+   Aborts if pointerDevice, copyAsync, onComplete, allocDevice or
+   freeDevice is NULL. */
 void CmiRegionSetDeviceOps(const CmiDeviceOps *ops);
+/* The IPC mappings of other processes' device allocations that this
+   process holds: one per allocation an attachment reaches, closed once the
+   last registration using it has sent its detach notice. */
+int CmiRegionDeviceIpcMappings(void);
 /* CmiDeviceOpsNative's copyAsync returns the stream's device:
    cudaStreamGetDevice (CUDA 12.8 and later) or hipStreamGetDevice; for the
    NULL stream, and with CUDA before 12.8, the device current at the CmiPut

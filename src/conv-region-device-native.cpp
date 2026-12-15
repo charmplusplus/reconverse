@@ -2,20 +2,24 @@
 // Converse programs and reconverse's tests (Charm++ installs its own, on
 // HAPI). A completion is an event, from a per-PE pool per device, recorded
 // on the stream's device and queued in the calling PE's FIFO for that stream
-// and device; the poll queries the oldest event of each FIFO. See
-// doc/internals/persistent-family.md, "Device memory".
+// and device; the poll queries the oldest event of each FIFO. The same-host
+// members are the legacy IPC calls. See doc/internals/persistent-family.md,
+// "Device memory".
 
 #include "converse_internal.h"
 #include "conv-region.h"
 
 #if CMK_CUDA || CMK_HIP
 
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <utility>
 #include <vector>
 
 #if CMK_CUDA
+#include <cuda.h>
 #include <cuda_runtime.h>
 #define GPU(x) cuda##x
 typedef cudaStream_t GpuStream;
@@ -176,6 +180,135 @@ void *nativeAllocDevice(size_t n, int dev) {
 
 void nativeFreeDevice(void *p) { (void)GPU(Free)(p); }
 
+#if CMK_CUDA
+static_assert(sizeof(cudaIpcMemHandle_t) <= CMI_TARGET_DEVHANDLE_BYTES,
+              "an IPC handle fits a target's devHandle");
+#else
+static_assert(sizeof(hipIpcMemHandle_t) <= CMI_TARGET_DEVHANDLE_BYTES,
+              "an IPC handle fits a target's devHandle");
+#endif
+
+int nativeAllocationBase(const void *p, uintptr_t *base) {
+#if CMK_CUDA
+  // the driver API, which the runtime has no call for, needs a current
+  // context: cudaSetDevice makes the pointer's device's primary one current
+  cudaPointerAttributes a;
+  int prev = 0;
+  if (cudaPointerGetAttributes(&a, p) != cudaSuccess ||
+      a.type != cudaMemoryTypeDevice || cudaGetDevice(&prev) != cudaSuccess ||
+      cudaSetDevice(a.device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return -1;
+  }
+  CUdeviceptr b = 0;
+  size_t n = 0;
+  CUresult r = cuMemGetAddressRange(&b, &n, (CUdeviceptr)(uintptr_t)p);
+  (void)cudaSetDevice(prev);
+  if (r != CUDA_SUCCESS) return -1;
+  *base = (uintptr_t)b;
+#else
+  hipDeviceptr_t b = nullptr;
+  size_t n = 0;
+  if (hipMemGetAddressRange(&b, &n, (hipDeviceptr_t)p) != hipSuccess) {
+    (void)hipGetLastError();
+    return -1;
+  }
+  *base = (uintptr_t)b;
+#endif
+  return 0;
+}
+
+// The handle of the allocation at allocBase. HIP is given the base, never an
+// interior pointer (doc/internals/persistent-family.md, "Device memory").
+int nativeIpcGetHandle(void *handle64, const void *allocBase) {
+#if CMK_CUDA
+  cudaIpcMemHandle_t h;
+  if (cudaIpcGetMemHandle(&h, const_cast<void *>(allocBase)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return -1;
+  }
+#else
+  hipIpcMemHandle_t h;
+  if (hipIpcGetMemHandle(&h, const_cast<void *>(allocBase)) != hipSuccess) {
+    (void)hipGetLastError();
+    return -1;
+  }
+#endif
+  memcpy(handle64, &h, sizeof(h));
+  return 0;
+}
+
+void *nativeIpcOpen(const void *handle64) {
+  void *p = nullptr;
+#if CMK_CUDA
+  cudaIpcMemHandle_t h;
+  memcpy(&h, handle64, sizeof(h));
+  if (cudaIpcOpenMemHandle(&p, h, cudaIpcMemLazyEnablePeerAccess) !=
+      cudaSuccess) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+#else
+  hipIpcMemHandle_t h;
+  memcpy(&h, handle64, sizeof(h));
+  if (hipIpcOpenMemHandle(&p, h, hipIpcMemLazyEnablePeerAccess) !=
+      hipSuccess) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
+#endif
+  return p;
+}
+
+void nativeIpcClose(void *mapped) {
+  if (GPU(IpcCloseMemHandle)(mapped) != GPU(Success))
+    (void)GPU(GetLastError)();
+}
+
+// 64-bit FNV-1a of the device's UUID, kept per device: the properties call
+// costs about a millisecond.
+constexpr int kKeyCache = 64;
+std::atomic<uint64_t> g_keys[kKeyCache];
+
+uint64_t nativeDeviceKey(int dev) {
+  if (dev < 0) return 0;
+  if (dev < kKeyCache) {
+    uint64_t k = g_keys[dev].load(std::memory_order_relaxed);
+    if (k != 0) return k;
+  }
+  unsigned char uuid[16];
+#if CMK_CUDA
+  cudaDeviceProp prop;
+  if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  memcpy(uuid, prop.uuid.bytes, sizeof(uuid));
+#else
+  hipDevice_t d;
+  hipUUID u;
+  if (hipDeviceGet(&d, dev) != hipSuccess || hipDeviceGetUuid(&u, d) != hipSuccess) {
+    (void)hipGetLastError();
+    return 0;
+  }
+  memcpy(uuid, u.bytes, sizeof(uuid));
+#endif
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (unsigned char b : uuid) h = (h ^ b) * 0x100000001b3ull;
+  if (h == 0) h = 1;
+  if (dev < kKeyCache) g_keys[dev].store(h, std::memory_order_relaxed);
+  return h;
+}
+
+int nativeNumDevices(void) {
+  int n = 0;
+  if (GPU(GetDeviceCount)(&n) != GPU(Success)) {
+    (void)GPU(GetLastError)();
+    return 0;
+  }
+  return n;
+}
+
 CmiDeviceOps makeNativeOps() {
   CmiDeviceOps o{};
   o.pointerDevice = nativePointerDevice;
@@ -184,6 +317,12 @@ CmiDeviceOps makeNativeOps() {
   o.allocDevice = nativeAllocDevice;
   o.freeDevice = nativeFreeDevice;
   o.poll = nativePoll;
+  o.allocationBase = nativeAllocationBase;
+  o.ipcGetHandle = nativeIpcGetHandle;
+  o.ipcOpen = nativeIpcOpen;
+  o.ipcClose = nativeIpcClose;
+  o.deviceKey = nativeDeviceKey;
+  o.numDevices = nativeNumDevices;
   return o;
 }
 const CmiDeviceOps g_nativeOps = makeNativeOps();

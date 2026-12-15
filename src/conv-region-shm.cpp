@@ -574,6 +574,27 @@ void arenaFree(void *p, size_t bytes) {
   CmiUnlock(g_lock);
 }
 
+bool arenaOffset(const void *p, uint64_t *off) {
+  const char *a = g_arena.load(std::memory_order_acquire);
+  if (a == nullptr || (const char *)p < a || (const char *)p >= a + g_arenaBytes)
+    return false;
+  *off = (uint64_t)((const char *)p - a);
+  return true;
+}
+
+char *peerArenaAt(int node, uint32_t pid, uint64_t off, uint64_t bytes) {
+  if (node < 0 || node >= CmiNumNodes()) return nullptr;
+  char *p = nullptr;
+  CmiLock(g_lock);
+  if (PeerArea *pa = peerArena(node, pid)) {
+    if (off >= pa->arena()->dataOffset && off <= pa->bytes &&
+        bytes <= pa->bytes - off)
+      p = pa->base + off;
+  }
+  CmiUnlock(g_lock);
+  return p;
+}
+
 bool hostPeers() { return CmiIpcEnabled() && CmiIpcNumPeers() > 1; }
 
 bool ensureCounterArea() {
