@@ -42,6 +42,7 @@ enum TargetFlags : uint16_t {
   // shared counter area, which its host peers map (design 5.1)
   kTargetCountShared = 16,
   kTargetInArena = 32, // the region is in the owner process's region arena
+  kTargetHasDevHandle = 64, // devHandle and devOffset name the allocation
 };
 
 // CmiTarget::sigKind: what a put with signal's 16-bit signal names.
@@ -327,6 +328,7 @@ struct CmiRegionRec {
   void *base;
   size_t bytes;
   CmiMemKind kind;
+  int devId;
   bool runtimeAllocated;
   bool inArena; // from the region arena (CmiRegionAlloc with host peers)
   int32_t ownerPe;
@@ -337,6 +339,13 @@ struct CmiRegionRec {
   comm_backend::mr_t mr; // MR_NULL when not registered
   uint8_t rkey[CMI_TARGET_RKEY_BYTES];
   uint64_t expectedUncounted; // puts without a counter, from the notices
+  // A device region's IPC handle, made at its first CmiTargetMake where host
+  // peers may use it: devHandleState 0 not tried, 1 made, -1 none
+  // (the operations cannot export the memory)
+  int8_t devHandleState;
+  uint8_t devHandle[CMI_TARGET_DEVHANDLE_BYTES];
+  uint64_t devOffset; // base minus the allocation's base
+  uint64_t devKey;
   ObjState state;
   int destroyFlags;
   bool recheck; // a timer will check the destroy again

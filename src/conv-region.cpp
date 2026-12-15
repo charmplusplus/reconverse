@@ -1386,6 +1386,7 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   r->base = base;
   r->bytes = bytes;
   r->kind = kind;
+  r->devId = devId;
   r->runtimeAllocated = false;
   r->inArena = false;
   r->ownerPe = CmiMyPe();
@@ -1400,6 +1401,10 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
     comm_backend::getRMR(r->mr, r->rkey, sizeof(r->rkey));
   }
   r->expectedUncounted = 0;
+  r->devHandleState = 0;
+  memset(r->devHandle, 0, sizeof(r->devHandle));
+  r->devOffset = 0;
+  r->devKey = 0;
   r->state = ObjState::Live;
   r->destroyFlags = 0;
   r->recheck = false;
@@ -1497,6 +1502,29 @@ void CmiRegionDestroy(CmiRegion r, int flags, CmiDoneFn done, void *arg) {
 // ---------------------------------------------------------------------------
 // Targets
 
+namespace {
+
+// A device region's IPC handle, for host peers: made once, of
+// the allocation's base, never of an interior pointer (HIP). A failure is no
+// error: the region's targets carry no handle, and host peers take no device
+// path to it.
+void exportDeviceHandle(CmiRegionRec *r) {
+  const CmiDeviceOps *ops = deviceOps();
+  uintptr_t base = 0;
+  r->devHandleState = -1;
+  if (ops->deviceKey != nullptr) r->devKey = ops->deviceKey(r->devId);
+  if (ops->allocationBase == nullptr || ops->ipcGetHandle == nullptr ||
+      ops->ipcOpen == nullptr || ops->ipcClose == nullptr ||
+      ops->allocationBase(r->base, &base) != 0 ||
+      base > (uintptr_t)r->base ||
+      ops->ipcGetHandle(r->devHandle, (const void *)base) != 0)
+    return;
+  r->devOffset = (uint64_t)((uintptr_t)r->base - base);
+  r->devHandleState = 1;
+}
+
+} // namespace
+
 CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
   if (r == nullptr && c == nullptr)
     CmiAbort("CmiTargetMake: a target needs a region, a counter or both\n");
@@ -1549,6 +1577,18 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
   if ((r == nullptr || inCounterArea(regionSlotOf(peState()->rank, r->slot))) &&
       (c == nullptr || inCounterArea(c->line)))
     t.flags |= kTargetCountShared;
+  // a device region's handle, only where host peers can use it: they need
+  // the shared counter area (+ipc)
+  if (r != nullptr && r->kind == CMI_MEM_DEVICE &&
+      (t.flags & kTargetCountShared)) {
+    if (r->devHandleState == 0) exportDeviceHandle(r);
+    t.devKey = r->devKey;
+    if (r->devHandleState == 1) {
+      t.flags |= kTargetHasDevHandle;
+      memcpy(t.devHandle, r->devHandle, sizeof(t.devHandle));
+      t.devOffset = r->devOffset;
+    }
+  }
   if (r != nullptr && c != nullptr &&
       std::find(r->pairedCounters.begin(), r->pairedCounters.end(), c) ==
           r->pairedCounters.end()) {

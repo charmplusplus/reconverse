@@ -215,15 +215,15 @@ typedef void (*CmiDoneFn)(void *arg);
 /* A target: plain data of a fixed size, 256 bytes, made by the owner and
    copied into any message. Its fields belong to the runtime. A target
    travels once per origin at setup (and, in Charm++, again when its owner
-   migrates), so its size costs nothing per put. The device fields are
-   reserved for device regions (phase 6 of the design), which need the
-   CUDA or HIP IPC handle (64 bytes) beside the network key and the layout;
-   CmiTargetMake zeroes them, as it zeroes every field it does not set. */
+   migrates), so its size costs nothing per put. The device fields carry,
+   for a device region, the CUDA or HIP IPC handle (64 bytes) of its
+   allocation and the key of its device, for host peers; CmiTargetMake
+   zeroes them otherwise, as it zeroes every field it does not set. */
 #define CMI_TARGET_MAGIC 0x54524d43u /* "CMRT" */
 #define CMI_TARGET_RKEY_BYTES 32
 #define CMI_TARGET_LAYOUT_BYTES 64
 #define CMI_TARGET_DEVHANDLE_BYTES 64
-#define CMI_TARGET_RESERVED_BYTES 24
+#define CMI_TARGET_RESERVED_BYTES 16
 typedef struct CmiTarget {
   uint32_t magic;
   uint16_t flags;
@@ -240,12 +240,16 @@ typedef struct CmiTarget {
   uint64_t pieceBytes; /* the piece's capacity */
   uint8_t rkey[CMI_TARGET_RKEY_BYTES];       /* the region's remote key */
   uint8_t layout[CMI_TARGET_LAYOUT_BYTES];   /* reserved for strided pieces */
-  /* reserved for device regions: the CUDA or HIP IPC handle of the
-     region's allocation; zero for host memory */
+  /* for a device region: the CUDA or HIP IPC handle of the region's
+     allocation, where the device operations could export it; zero
+     otherwise */
   uint8_t devHandle[CMI_TARGET_DEVHANDLE_BYTES];
-  /* reserved for device regions: the region's base minus the base of the
-     allocation that devHandle maps; zero for host memory */
+  /* the region's base minus the base of the allocation that devHandle
+     maps; zero without a handle */
   uint64_t devOffset;
+  /* the key of the region's device (CmiDeviceOps deviceKey); zero for
+     host memory and where unknown */
+  uint64_t devKey;
   uint8_t reserved[CMI_TARGET_RESERVED_BYTES]; /* zero */
 } CmiTarget;
 /* The size and the places of the fields added after the first 160 bytes
@@ -254,13 +258,15 @@ typedef struct CmiTarget {
 static_assert(sizeof(CmiTarget) == 256, "CmiTarget is 256 bytes");
 static_assert(offsetof(CmiTarget, devHandle) == 160 &&
                   offsetof(CmiTarget, devOffset) == 224 &&
-                  offsetof(CmiTarget, reserved) == 232,
+                  offsetof(CmiTarget, devKey) == 232 &&
+                  offsetof(CmiTarget, reserved) == 240,
               "CmiTarget's device fields follow its first 160 bytes");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(CmiTarget) == 256, "CmiTarget is 256 bytes");
 _Static_assert(offsetof(CmiTarget, devHandle) == 160 &&
                    offsetof(CmiTarget, devOffset) == 224 &&
-                   offsetof(CmiTarget, reserved) == 232,
+                   offsetof(CmiTarget, devKey) == 232 &&
+                   offsetof(CmiTarget, reserved) == 240,
                "CmiTarget's device fields follow its first 160 bytes");
 #endif
 
