@@ -881,6 +881,12 @@ struct GetCtx {
   CmiCounter local;
   void *dst;
   CmiAttachmentRec *handle; // its in-flight count
+  // a device get through the network (issueDeviceNetwork): its
+  // destination's registration, or null; and what the batch issues
+  SourceReg *reg;
+  comm_backend::mr_t mr;
+  uint64_t src;
+  size_t bytes;
 };
 struct GetRequestMsg {
   char core[CmiMsgHeaderSizeBytes];
@@ -916,6 +922,7 @@ void getRequestHandler(void *vmsg) {
 // handle's count goes down after the local counter's decrement, so a PE
 // that reads it 0 sees that decrement too. The handle is never freed.
 void getDone(GetCtx *ctx) {
+  sourceRelease(ctx->reg);
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiGet");
   qdCount(0, 1);
   ctx->handle->inFlight.fetch_sub(1, std::memory_order_release);
@@ -1953,6 +1960,39 @@ void putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
   deviceIssue(nullptr, nullptr, 0, stream, c);
 }
 
+// A device get from another process through the network: counted as
+// CmiGet's RMA get is (created at the call, processed at its completion),
+// plus the batch entry, and deferred on stream as putDeviceNetwork defers a
+// put, so that the read starts after the work queued there. A 0-byte get
+// completes at the call, as a host one does.
+void getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
+                      size_t offset, CmiCounter local, void *stream) {
+  const CmiTarget &t = a->target;
+  needDeviceOps("CmiGet");
+  if (bytes == 0) {
+    checkLocalState(a, "CmiGet");
+    qdIssued(t, false, local);
+    if (local != nullptr) contributeLocal(local, "CmiGet");
+    return;
+  }
+  CmiAttachRec *rec = beginRemote(a, "CmiGet");
+  showPath(kPathGetDeviceRdma, bytes, t);
+  qdCount(1, 0); // the get
+  qdIssued(t, false, local);
+  qdCount(1, 0); // the batch entry
+  a->inFlight.fetch_add(1, std::memory_order_relaxed);
+  comm_backend::mr_t mr;
+  SourceReg *reg = sourceAcquire(dst, bytes, &mr);
+  DeviceCopy c{};
+  c.local = local;
+  c.handle = a;
+  c.rec = rec;
+  c.put = false;
+  c.kind = kNetGet;
+  c.net = new GetCtx{rec, local, dst, a, reg, mr, t.pieceAddr + offset, bytes};
+  deviceIssue(nullptr, nullptr, 0, stream, c);
+}
+
 #if CMI_REGION_CHECKS
 // The host paths' memory (design 8, Q65): device memory there needs a
 // device put or get.
@@ -2004,7 +2044,7 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   bool peer = device && !isLocal(tg);
   // another process without the IPC path: the network, for a device region
   bool net = peer && !sameHostDevice(a);
-  if (srcLayout != nullptr || (net && !deviceNetworkPath(tg)))
+  if (srcLayout != nullptr || (net && !deviceNetworkPath(tg, true)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
@@ -2052,10 +2092,15 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
-  if (dstLayout != nullptr || (peer && !sameHostDevice(a)))
+  bool net = peer && !sameHostDevice(a); // as in CmiPut
+  if (dstLayout != nullptr || (net && !deviceNetworkPath(tg, false)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
+  if (net) {
+    getDeviceNetwork(dst, bytes, a, offset, local, stream);
+    return CMI_REGION_OK;
+  }
   if (device) {
     const char *src = peer ? a->peerPiece : (const char *)(uintptr_t)tg.pieceAddr;
     deviceTransfer(a, dst, src + offset, bytes, false, local, stream, "CmiGet",
@@ -2237,10 +2282,17 @@ void cmi_region::issueDeviceNetwork(const DeviceCopy &c) {
         ctx);
     return;
   }
+  if (c.kind == kNetGet) {
+    auto *ctx = static_cast<GetCtx *>(c.net);
+    comm_backend::issueRget(CmiNodeToGlobal(t.ownerNode), ctx->dst,
+                            ctx->bytes, ctx->mr, (void *)(uintptr_t)ctx->src,
+                            const_cast<uint8_t *>(t.rkey), getLocalDone, ctx);
+    return;
+  }
   CmiAbort("regions: a device batch entry of unknown kind %d\n", (int)c.kind);
 }
 
-bool cmi_region::deviceNetworkPath(const CmiTarget &t) {
+bool cmi_region::deviceNetworkPath(const CmiTarget &t, bool put) {
   return t.memKind == CMI_MEM_DEVICE && (t.flags & kTargetHasRkey) &&
-         g_usePutSignal;
+         (put ? g_usePutSignal : g_useRma);
 }

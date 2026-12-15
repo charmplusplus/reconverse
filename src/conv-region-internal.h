@@ -264,9 +264,10 @@ void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c);
 // conv-region.cpp: issues a kNetPut or kNetGet entry's network transfer.
 void issueDeviceNetwork(const DeviceCopy &c);
-// Whether device puts to t's region from another process can go through
-// the network (a device region registered with it, and puts with signal).
-bool deviceNetworkPath(const CmiTarget &t);
+// Whether device puts (gets) to t's region from another process can go
+// through the network: a device region registered with it, and puts with
+// signal (one-sided gets). The attach notice asks about puts.
+bool deviceNetworkPath(const CmiTarget &t, bool put = true);
 // conv-region.cpp: a device copy's region and counter at its completion,
 // checked against the target's generations in every build; peerSlot is the
 // region's slot in a host peer's area for a peer copy, else null.
