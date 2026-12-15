@@ -740,8 +740,6 @@ IpcMapping *openDevice(const CmiTarget &t, const char **why) {
     *why = "this process has no device operations (CmiRegionSetDeviceOps)";
   } else if (ops->ipcOpen == nullptr || ops->ipcClose == nullptr) {
     *why = "this process's device operations have no IPC open";
-  } else if (!deviceIpcEnabled()) {
-    *why = "+region_device_ipc off";
   } else if (!deviceVisible(ops, t.devKey)) {
     *why = "the owner's device is not visible to this process; launch so "
            "that each process sees every GPU of the node (check "

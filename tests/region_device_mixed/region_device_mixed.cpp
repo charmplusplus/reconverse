@@ -9,9 +9,10 @@
   Runs under the mock device operations (CmiDeviceOpsMock), or, with the
   argument `native`, under CmiDeviceOpsNative in a CUDA or HIP build. The
   test installs a table that forwards to one of them; it counts IPC opens,
-  can make the open fail (open_fail), the export fail (no_export), or each
+  can make the open fail (open_fail), the export fail (no_export), each
   process's device keys differ (hide_device: the owner's device is not
-  visible), and can hold completions back. PE p uses device
+  visible), or the other processes' tables have no IPC members
+  (no_ipc_ops), and can hold completions back. PE p uses device
   (process + rank) % devices, and a stream of its own (PE 0 the NULL
   stream). The argument names the case; it prints "<case> PASS" or aborts.
   Every passing case ends with the QD hook's counts, summed over the
@@ -20,7 +21,7 @@
   Whether origins in other processes take the IPC path: expect=ipc,
   expect=fallback, expect=any (either, per process; for two hosts), or by
   default ipc where the run has +ipc and none of open_fail, no_export,
-  hide_device and +region_device_ipc off is given, else fallback. An origin
+  hide_device and no_ipc_ops is given, else fallback. An origin
   that falls back checks that a put and a get return
   CMI_REGION_EUNSUPPORTED, that nothing is in flight, and that its process
   holds no IPC mapping.
@@ -91,7 +92,7 @@ static bool g_native = false;
 static int g_rounds = -1;
 static bool g_hostRegion = false;
 static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
-static bool g_ipcOff = false;
+static bool g_noIpcOps = false;
 enum Expect { EXPECT_DEFAULT, EXPECT_IPC, EXPECT_FALLBACK, EXPECT_ANY };
 static Expect g_expect = EXPECT_DEFAULT;
 static const size_t kPiece = 65536;
@@ -444,7 +445,8 @@ int detachedReports;
 int expectedOpens() {
   int regions = 2;
   if (g_expect == EXPECT_IPC) return regions;
-  if (g_openFail && CmiIpcEnabled() && !g_ipcOff && !g_hideDevice && !g_noExport)
+  if (g_openFail && CmiIpcEnabled() && !g_noIpcOps && !g_hideDevice &&
+      !g_noExport)
     return regions;
   return g_expect == EXPECT_ANY ? -1 : 0;
 }
@@ -1057,10 +1059,16 @@ static CmiStartFn mymain(int argc, char **argv) {
     CmiPrintf("region_device_mixed: process %d sees %d devices\n", CmiMyNode(),
               g_devices);
     CmiRegionSetQdHook(qdHook);
+    if (g_noIpcOps && CmiMyNode() != 0) {
+      g_ops.allocationBase = nullptr;
+      g_ops.ipcGetHandle = nullptr;
+      g_ops.ipcOpen = nullptr;
+      g_ops.ipcClose = nullptr;
+    }
     CmiRegionSetDeviceOps(&g_ops);
     if (g_expect == EXPECT_DEFAULT)
       g_expect = CmiIpcEnabled() && !g_openFail && !g_noExport &&
-                         !g_hideDevice && !g_ipcOff
+                         !g_hideDevice && !g_noIpcOps
                      ? EXPECT_IPC
                      : EXPECT_FALLBACK;
   }
@@ -1105,9 +1113,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "expect=ipc") == 0) g_expect = EXPECT_IPC;
     if (strcmp(argv[i], "expect=fallback") == 0) g_expect = EXPECT_FALLBACK;
     if (strcmp(argv[i], "expect=any") == 0) g_expect = EXPECT_ANY;
-    if (strcmp(argv[i], "+region_device_ipc") == 0 && i + 1 < argc &&
-        strcmp(argv[i + 1], "off") == 0)
-      g_ipcOff = true;
+    if (strcmp(argv[i], "no_ipc_ops") == 0) g_noIpcOps = true;
     for (const Case &c : kCases)
       if (g_start == nullptr && strcmp(argv[i], c.name) == 0) {
         g_mode = c.name;

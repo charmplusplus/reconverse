@@ -668,7 +668,7 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    counter area. Without +ipc, from another host, when the owner's device
    is not visible here, or when the open fails, the attachment takes no
    device path: its device puts and gets return CMI_REGION_EUNSUPPORTED,
-   with one notice per process (+region_device_ipc off forces this).
+   with one notice per process.
    CmiPut and CmiGet issue a device copy with copyAsync on the caller's
    stream before they return, and abort if it fails. The completions are
    batched: a PE's device puts and gets on one stream of one device (the

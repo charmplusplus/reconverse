@@ -655,7 +655,7 @@ handles reuse its decision. A handle takes the IPC path
 pieceDisp`) only if all hold: the owner is a host peer (`CmiIpcReaches`);
 the region's slot and, for a target with a counter, its line are mapped in
 the owner's area; the target carries a handle; this process has device
-operations with the IPC members; `+region_device_ipc` is not `off`; the
+operations with the IPC members; the
 owner's device is visible here (its key is 0, or equals `deviceKey(d)` of
 some device d below `numDevices()`); and the open succeeds. The key check
 skips the open where it cannot succeed: G0's E3 found that an IPC open
@@ -677,7 +677,7 @@ counted or in flight. The first such handle in a process prints one notice
 (every build; every time under `+region_verbose`) naming the first reason:
 no `+ipc` here, the owner on another host or without `+ipc`, the slot or
 line not in the area, no handle, no operations or no IPC members, the
-option, the device not visible, or the failed open. The staging path and
+device not visible, or the failed open. The staging path and
 the network's write with signal come with G3.
 
 **The mapping table** (`conv-region-device.cpp`): one `IpcMapping` per

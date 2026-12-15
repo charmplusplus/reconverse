@@ -58,8 +58,8 @@ endfunction()
 if(NOT WIN32)
   region_device_fallback_test(mixed_noipc_2proc mixed
     "this process runs without \\+ipc")
-  region_device_fallback_test(mixed_ipc_off_2proc mixed
-    "\\+region_device_ipc off" +ipc +region_device_ipc off)
+  region_device_fallback_test(mixed_no_ipc_ops_2proc mixed
+    "this process's device operations have no IPC open" +ipc no_ipc_ops)
   region_device_fallback_test(mixed_open_fail_2proc mixed
     "the IPC open of the owner's allocation failed" +ipc open_fail)
   region_device_fallback_test(mixed_no_export_2proc mixed

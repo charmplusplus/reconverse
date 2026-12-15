@@ -264,8 +264,6 @@ void checkLiveAtCompletion(const CmiTarget &t, CounterLine *L,
 // area (contributePeer in conv-region.cpp).
 void contributePeerK(CounterLine *L, int32_t k, std::atomic<uint32_t> *fired,
                      const CmiTarget &t, const char *call);
-// +region_device_ipc: whether host peers' device paths are allowed
-bool deviceIpcEnabled();
 // The IPC mapping of the allocation t's device region lies in, opened on
 // the calling PE's current device or found open, its reference count
 // raised; null, with *why set, if the open fails now or failed before for
