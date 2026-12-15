@@ -510,9 +510,17 @@ host that cannot use the IPC mapping says once why it uses the network. A
 counter whose round received such a write into device memory flushes the
 device's GPUDirect writes before its action runs (where the GPU does not
 order them itself); a counter with no action is flushed when its owner PE's
-`CmiCounterValue` finds the round complete. Where the network has no
-one-sided transfers (`+nordma`), and for a host region with a stream, a
-device put or get to another process returns `CMI_REGION_EUNSUPPORTED`.
+`CmiCounterValue` finds the round complete; `CmiCounterMove` and the
+destroy of a device region flush as well. Work queued on the stream after
+such a put or get runs before the transfer: do not change a put's source
+before its `local` fires, and do not read a get's destination before then.
+In a run of several processes with one-sided transfers every device region
+is registered with the network when it is created, whichever path its
+transfers take; only `+nordma` avoids it. Where the network has no
+one-sided transfers (`+nordma`), for a host region with a stream, where the
+device operations lack `allocationBase` or `allocationId`, and for device
+memory the network cannot register (one notice), a device put or get to
+another process without the IPC path returns `CMI_REGION_EUNSUPPORTED`.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`
