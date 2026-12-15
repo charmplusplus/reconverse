@@ -32,7 +32,8 @@
                device region (attached, not written) makes a second
                registration: with IPC, two mappings per process, both
                closed when the detach callbacks run; with open_fail, one
-               open attempt per process (the failure is kept per device).
+               open attempt per device region and process (a failed open
+               is not remembered).
                region=host: the region is host memory from CmiRegionAlloc
                (the region arena with +ipc), the source device memory on a
                stream
@@ -432,7 +433,7 @@ int expectedOpens() {
   int regions = (g_hostRegion ? 0 : 1) + 1;
   if (g_expect == EXPECT_IPC) return regions;
   if (g_openFail && CmiIpcEnabled() && !g_ipcOff && !g_hideDevice && !g_noExport)
-    return 1;
+    return regions;
   return g_expect == EXPECT_ANY ? -1 : 0;
 }
 void detachedCb(void *) {

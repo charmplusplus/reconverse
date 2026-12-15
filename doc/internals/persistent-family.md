@@ -687,9 +687,9 @@ counted by the registrations that use it. The handle is part of the key: an
 allocation freed and allocated again at the same address has another
 handle, and an open mapping of the old one would reach the old memory
 without any error (G0's E5). Two regions in one allocation share one
-mapping. A device whose open failed is remembered by key, and no later
-attach in the process tries it again (CkChannel keeps this per handle; per
-device is enough, since E3's failures go by launch shape). Every call runs
+mapping. A failed open is not remembered: each registration tries its
+own open once (`ipcTried`), and the launch-shape cause of E3 is caught
+before any open by comparing device keys. Every call runs
 under the attach table lock, which also keeps two PEs from opening one
 handle at once (CUDA does not promise that two opens of one handle in one
 process work); an attach that opens holds the lock for the open, 0.1 to 2.7

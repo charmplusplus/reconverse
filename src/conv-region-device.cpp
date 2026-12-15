@@ -194,19 +194,9 @@ bool CmiRegionDevicePoll(void) {
 // and allocated again at the same address has another handle, and an open
 // mapping of the old one would still reach the old memory (G0's E5). All
 // calls are made under the attach table lock (conv-region-attach.cpp), which
-// also keeps two PEs from opening one handle at once. A device whose open
-// failed is not tried again in this process.
+// also keeps two PEs from opening one handle at once.
 
 namespace cmi_region {
-
-struct IpcMapping {
-  char *mapped;
-  int refs;
-};
-
-} // namespace cmi_region
-
-namespace {
 
 struct IpcKey {
   int32_t ownerNode;
@@ -220,9 +210,17 @@ struct IpcKey {
 static_assert(sizeof(IpcKey) == 16 + CMI_TARGET_DEVHANDLE_BYTES,
               "no padding in IpcKey, which memcmp compares");
 
-std::map<IpcKey, IpcMapping *> *g_ipcTable = nullptr;
-std::map<IpcMapping *, IpcKey> *g_ipcKeys = nullptr;
-std::vector<uint64_t> *g_ipcFailed = nullptr; // device keys
+struct IpcMapping {
+  char *mapped;
+  int refs;
+  IpcKey key; // its entry in g_ipcTable
+};
+
+} // namespace cmi_region
+
+namespace {
+
+std::map<cmi_region::IpcKey, cmi_region::IpcMapping *> *g_ipcTable = nullptr;
 std::atomic<int> g_ipcMappings{0};
 
 } // namespace
@@ -230,11 +228,7 @@ std::atomic<int> g_ipcMappings{0};
 namespace cmi_region {
 
 IpcMapping *ipcAcquire(const CmiTarget &t, const char **why) {
-  if (g_ipcTable == nullptr) {
-    g_ipcTable = new std::map<IpcKey, IpcMapping *>();
-    g_ipcKeys = new std::map<IpcMapping *, IpcKey>();
-    g_ipcFailed = new std::vector<uint64_t>();
-  }
+  if (g_ipcTable == nullptr) g_ipcTable = new std::map<IpcKey, IpcMapping *>();
   IpcKey k;
   memset(&k, 0, sizeof(k));
   k.ownerNode = t.ownerNode;
@@ -246,30 +240,20 @@ IpcMapping *ipcAcquire(const CmiTarget &t, const char **why) {
     it->second->refs++;
     return it->second;
   }
-  if (std::find(g_ipcFailed->begin(), g_ipcFailed->end(), t.devKey) !=
-      g_ipcFailed->end()) {
-    *why = "an IPC open of memory of the owner's device failed earlier in "
-           "this process";
-    return nullptr;
-  }
   void *p = deviceOps()->ipcOpen(t.devHandle);
   if (p == nullptr) {
-    g_ipcFailed->push_back(t.devKey);
     *why = "the IPC open of the owner's allocation failed";
     return nullptr;
   }
-  auto *m = new IpcMapping{static_cast<char *>(p), 1};
+  auto *m = new IpcMapping{static_cast<char *>(p), 1, k};
   (*g_ipcTable)[k] = m;
-  (*g_ipcKeys)[m] = k;
   g_ipcMappings.fetch_add(1, std::memory_order_relaxed);
   return m;
 }
 
 void ipcRelease(IpcMapping *m) {
   if (--m->refs > 0) return;
-  auto it = g_ipcKeys->find(m);
-  g_ipcTable->erase(it->second);
-  g_ipcKeys->erase(it);
+  g_ipcTable->erase(m->key);
   deviceOps()->ipcClose(m->mapped);
   delete m;
   g_ipcMappings.fetch_sub(1, std::memory_order_relaxed);
