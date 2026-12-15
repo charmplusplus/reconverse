@@ -74,7 +74,17 @@ struct alignas(CMI_CACHE_LINE_SIZE) CounterLine {
   std::atomic<void *> fireMsg;
   // the next line on the owner PE's fired list, as index + 1; 0 ends it
   std::atomic<uint32_t> firedNext;
+  // The GPUDirect flush (doc/internals/persistent-family.md): devMask holds
+  // a bit per device of the device regions in targets naming this counter
+  // (devBit), set by the owner PE; devPending the bits of the network
+  // writes that have arrived and not been flushed. Both 0 for a new counter.
+  std::atomic<uint32_t> devMask;
+  std::atomic<uint32_t> devPending;
 };
+// A device's bit in devMask and devPending; bit 31 means every device.
+inline uint32_t devBit(int dev) {
+  return dev >= 0 && dev < 31 ? 1u << dev : 1u << 31;
+}
 // address-free, so that two mappings of one page work (design 5.2)
 static_assert(std::atomic<int32_t>::is_always_lock_free,
               "the counter word must be lock-free");

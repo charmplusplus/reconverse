@@ -378,6 +378,23 @@ void runAction(CmiCounterRec *c, const CmiCounterAction &a, uint32_t round) {
   }
 }
 
+// The GPUDirect flush, on the owner PE: once per device whose network
+// writes into this counter's device regions arrived since the last flush.
+// The round's decrements ordered the bits before this exchange.
+void flushPending(CounterLine *L) {
+  uint32_t p = L->devPending.exchange(0, std::memory_order_acquire);
+  if (p == 0) return;
+  const CmiDeviceOps *ops = deviceOps();
+  if (ops == nullptr || ops->flushRemoteWrites == nullptr) return;
+  if (p & devBit(-1)) {
+    int n = ops->numDevices != nullptr ? ops->numDevices() : 32;
+    for (int d = 0; d < n; d++) ops->flushRemoteWrites(d);
+    return;
+  }
+  for (int d = 0; d < 31; d++)
+    if (p & (1u << d)) ops->flushRemoteWrites(d);
+}
+
 // The counter's message: runs its action on the owner PE (design 5.3). A
 // message whose counter was destroyed while it waited gives its index back;
 // one whose counter's destroy was called but has not completed consumes the
@@ -399,6 +416,7 @@ void fireHandler(void *vmsg) {
   c->sumStarted += (uint64_t)c->curN;
   qdCount(0, c->curN);
   if (c->state != ObjState::Live) return;
+  flushPending(c->line);
   uint32_t round = c->roundsStarted;
   CmiCounterAction a = c->action;
   // may queue m again, so m is not touched after this
@@ -778,9 +796,13 @@ void contributeArrived(CounterLine *L, const char *call) {
   if (!hasAction) qdCount(0, 1);
 }
 
-// Put with signal, kind kSignalCounter: the data is in place.
+// Put with signal, kind kSignalCounter: the data is in place. A counter
+// named with device regions records their devices for the flush first.
 void counterSignalHandler(void *, int destRank, uint16_t signal, int, size_t) {
-  contributeArrived(arrivedLine(destRank, signal, nullptr, "CmiPut"), "CmiPut");
+  CounterLine *L = arrivedLine(destRank, signal, nullptr, "CmiPut");
+  uint32_t m = L->devMask.load(std::memory_order_relaxed);
+  if (m != 0) L->devPending.fetch_or(m, std::memory_order_relaxed);
+  contributeArrived(L, "CmiPut");
 }
 
 // Put with signal, kind kSignalRegion: a put without a counter landed.
@@ -887,6 +909,7 @@ struct GetCtx {
   comm_backend::mr_t mr;
   uint64_t src;
   size_t bytes;
+  uint32_t flushBits; // devBit of a device dst, for local's flush; or 0
 };
 struct GetRequestMsg {
   char core[CmiMsgHeaderSizeBytes];
@@ -923,6 +946,10 @@ void getRequestHandler(void *vmsg) {
 // that reads it 0 sees that decrement too. The handle is never freed.
 void getDone(GetCtx *ctx) {
   sourceRelease(ctx->reg);
+  // the network wrote dst: local's firing flushes its device
+  if (ctx->flushBits != 0 && ctx->local != nullptr)
+    ctx->local->line->devPending.fetch_or(ctx->flushBits,
+                                          std::memory_order_relaxed);
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiGet");
   qdCount(0, 1);
   ctx->handle->inFlight.fetch_sub(1, std::memory_order_release);
@@ -1182,6 +1209,8 @@ CmiCounterRec *newCounter(CmiCounterAction action, int flags, int32_t word,
     fire->generation = c->generation;
   }
   L->word.store(word, std::memory_order_relaxed);
+  L->devMask.store(0, std::memory_order_relaxed);
+  L->devPending.store(0, std::memory_order_relaxed);
   L->armedRounds.store(roundsArmed, std::memory_order_relaxed);
   L->fireMsg.store(fire, std::memory_order_relaxed);
   uint32_t lineFlags = kLineLive;
@@ -1327,8 +1356,14 @@ void CmiCounterRearm(CmiCounter c, int32_t n) {
   rearmInternal(c, n);
 }
 
+// A counter with no action fed by network writes into device memory is
+// flushed when its owner PE reads the round complete.
 int32_t CmiCounterValue(CmiCounter c) {
-  return c->line->word.load(std::memory_order_acquire);
+  int32_t v = c->line->word.load(std::memory_order_acquire);
+  if (v <= 0 && c->action.kind == CMI_ACTION_NONE &&
+      c->line->devPending.load(std::memory_order_relaxed) != 0)
+    flushPending(c->line);
+  return v;
 }
 
 // A contribution the owner PE makes itself (Charm++: a put it staged in a
@@ -1596,6 +1631,10 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
   }
   if (c != nullptr) {
     c->inTarget = true;
+    // network writes into this device region flush at the counter's firing
+    if (r != nullptr && r->kind == CMI_MEM_DEVICE && deviceFlushOn() &&
+        deviceOps()->flushRemoteWrites != nullptr)
+      c->line->devMask.fetch_or(devBit(r->devId), std::memory_order_relaxed);
     t.flags |= kTargetHasCounter;
     if (c->action.kind != CMI_ACTION_NONE) t.flags |= kTargetQdCounted;
     t.counterIndex = c->index;
@@ -1989,7 +2028,14 @@ void getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
   c.rec = rec;
   c.put = false;
   c.kind = kNetGet;
-  c.net = new GetCtx{rec, local, dst, a, reg, mr, t.pieceAddr + offset, bytes};
+  const CmiDeviceOps *ops = deviceOps();
+  uint32_t flushBits = 0;
+  if (local != nullptr && deviceFlushOn() && ops->flushRemoteWrites != nullptr) {
+    int d = ops->pointerDevice(dst);
+    if (d >= 0) flushBits = devBit(d);
+  }
+  c.net = new GetCtx{rec, local, dst, a, reg, mr, t.pieceAddr + offset, bytes,
+                     flushBits};
   deviceIssue(nullptr, nullptr, 0, stream, c);
 }
 
