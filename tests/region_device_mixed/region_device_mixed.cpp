@@ -21,9 +21,9 @@
   processes, balanced.
 
   The path origins in other processes take: expect=ipc, expect=network,
-  expect=fallback, expect=mixed_paths (IPC, except the process named by
-  open_fail=N, whose opens fail: network), expect=any (any path, per
-  process); by default ipc where the run has +ipc and none of open_fail,
+  expect=fallback, expect=mixed_paths (IPC on the owner's host, except
+  the process named by open_fail=N, whose opens fail; the network from
+  other hosts and from that process), expect=any (any path, per process); by default ipc where the run has +ipc and none of open_fail,
   no_export, past_alloc, hide_device, no_ipc_ops and +region_device_ipc off
   is given, fallback under +nordma, else network. Each origin checks the
   path it took (network: its process holds no IPC mapping). An origin that
@@ -223,8 +223,11 @@ static int expectedPath(int node) {
   case EXPECT_IPC: return PATH_IPC;
   case EXPECT_NETWORK: return PATH_NET;
   case EXPECT_FALLBACK: return PATH_NONE;
-  case EXPECT_MIXED_PATHS:
-    return g_openFailNode == node ? PATH_NET : PATH_IPC;
+  case EXPECT_MIXED_PATHS: // IPC on the owner's host, unless its opens fail
+    return g_openFailNode == node ||
+                   !CmiPeOnSamePhysicalNode(CmiNodeFirst(node), 0)
+               ? PATH_NET
+               : PATH_IPC;
   default: return -1;
   }
 }
