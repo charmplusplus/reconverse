@@ -1404,9 +1404,9 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   r->generation = ps->regionGen[slot];
   r->mr = comm_backend::MR_NULL;
   memset(r->rkey, 0, sizeof(r->rkey));
-  if (g_useRma && CmiNumNodes() > 1 && kind == CMI_MEM_HOST) {
-    // registered once, on this PE's network device (design 6); device
-    // regions are reached within their process only
+  if (g_useRma && CmiNumNodes() > 1) {
+    // registered once, on this PE's network device (design 6); the backend
+    // registers device memory by the pointer's kind (GPUDirect)
     r->mr = comm_backend::registerMemory(base, bytes);
     comm_backend::getRMR(r->mr, r->rkey, sizeof(r->rkey));
   }
