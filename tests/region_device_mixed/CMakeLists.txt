@@ -145,6 +145,10 @@ if(NOT WIN32)
     "${_refused}this process runs without \\+ipc" fallback +nordma)
   region_device_notice_test(detach_all_nordma_2proc detach_all
     "${_refused}this process runs without \\+ipc" fallback +nordma)
+  # gets only: the network has no put with signal
+  region_device_notice_test(get_no_put_signal_2proc get
+    "device gets from process 1 to a device region of process 0 go through the network, and device puts return CMI_REGION_EUNSUPPORTED \\(the network has no put with signal\\): this process runs without \\+ipc"
+    network +lci_no_put_signal)
   # a table without allocationBase and allocationId has no network path for
   # device memory
   region_device_notice_test(mixed_no_reg_ops_2proc mixed

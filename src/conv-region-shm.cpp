@@ -710,13 +710,20 @@ namespace {
 
 // A device target of another process that this attachment cannot reach
 // through an IPC mapping: its device puts and gets go through the network,
-// or, where the target has no network path, return CMI_REGION_EUNSUPPORTED.
+// or, where the target has no network path for them, return
+// CMI_REGION_EUNSUPPORTED. Puts and gets are judged separately.
 void deviceFallback(const CmiTarget &t, const char *why) {
   const char *net = deviceNetworkRefusal(t, true);
   if (net == nullptr)
     warn(g_deviceWarned,
          "device puts and gets from process %d to a device region of process "
          "%d go through the network: %s", CmiMyNode(), t.ownerNode, why);
+  else if (deviceNetworkPath(t, false))
+    warn(g_deviceWarned,
+         "device gets from process %d to a device region of process %d go "
+         "through the network, and device puts return "
+         "CMI_REGION_EUNSUPPORTED (%s): %s", CmiMyNode(), t.ownerNode, net,
+         why);
   else
     warn(g_deviceWarned,
          "device puts and gets from process %d to a device region of process "
