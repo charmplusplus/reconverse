@@ -34,9 +34,8 @@
                closed when the detach callbacks run; with open_fail, one
                open attempt per device region and process (a failed open
                is not remembered).
-               region=host: the region is host memory from CmiRegionAlloc
-               (the region arena with +ipc), the source device memory on a
-               stream
+               region=host (one process): the region is host memory from
+               CmiRegionAlloc, the source device memory on a stream
     get        every origin reads the next PE's piece at four sizes and
                offsets into device memory
     nocounter  puts without a counter, rounds= of them per origin, each
@@ -443,7 +442,7 @@ void onRound(void *, CmiCounter) {
 int detachedReports;
 // expected IPC opens per other process: one per device region it reaches
 int expectedOpens() {
-  int regions = (g_hostRegion ? 0 : 1) + 1;
+  int regions = 2;
   if (g_expect == EXPECT_IPC) return regions;
   if (g_openFail && CmiIpcEnabled() && !g_ipcOff && !g_hideDevice && !g_noExport)
     return regions;
@@ -539,6 +538,8 @@ void start() {
   }
 }
 void startHost() {
+  // from a host peer, a host region with a stream is refused
+  if (CmiNumNodes() > 1) fail("region=host runs in one process");
   g_hostRegion = true;
   start();
 }

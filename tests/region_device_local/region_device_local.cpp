@@ -53,8 +53,9 @@
                on streams A and B, released B first
     remote     two processes: a device target, and a host target with a
                stream, from the other process return CMI_REGION_EUNSUPPORTED
-               without +ipc, nothing counted; with +ipc (a host peer) they
-               go ahead, and the puts count once their copies complete
+               without +ipc, nothing counted; with +ipc (a host peer) the
+               device target's go ahead, and its puts count once their
+               copies complete; the host target's are still refused
     stream_dev1  native only: a put on a stream of device 1, device 0
                current when its completion is recorded
     null_two_devices  in one handler, a put on the NULL stream with device
@@ -1220,10 +1221,11 @@ namespace remote {
 // from CmiRegionAlloc, both with counter c; a PE of the other process
 // attaches to both. Without +ipc, device puts and gets there return
 // CMI_REGION_EUNSUPPORTED, as do host ones with a stream, and nothing is
-// counted or in flight. With +ipc (a host peer) they go ahead, through the
-// mock's IPC mapping of the device region and through the region arena of
-// the host region (region_device_mixed tests these paths): the three puts
-// count on c once their copies complete, which the detach waits for.
+// counted or in flight. With +ipc (a host peer) the device ones go ahead,
+// through the mock's IPC mapping of the device region (region_device_mixed
+// tests this path): the two puts count on c once their copies complete,
+// which the detach waits for. Host ones with a stream are refused with
+// +ipc too.
 CmiRegion rd, rh;
 CmiCounter c;
 int dones;
@@ -1246,16 +1248,16 @@ void on(Msg *m) {
     check(CmiPut(ad, 0, host, 64, nullptr, nullptr, s), ipc,
           "a device put with a stream");
     check(CmiGet(dev, 64, nullptr, ad, 0, nullptr, nullptr), ipc, "a device get");
-    check(CmiPut(ah, 0, host, 64, nullptr, nullptr, s), ipc,
+    check(CmiPut(ah, 0, host, 64, nullptr, nullptr, s), false,
           "a host put with a stream");
-    check(CmiGet(host, 64, nullptr, ah, 0, nullptr, s), ipc,
+    check(CmiGet(host, 64, nullptr, ah, 0, nullptr, s), false,
           "a host get with a stream");
     if (!ipc) {
       if (CmiAttachmentInFlight(ad) != 0 || CmiAttachmentInFlight(ah) != 0)
         fail("a refused call is in flight");
       balanced("after the refused calls");
-    } else if (CmiAttachmentInFlight(ad) != 3 || CmiAttachmentInFlight(ah) != 2) {
-      fail("in flight: %d and %d, expected 3 and 2", CmiAttachmentInFlight(ad),
+    } else if (CmiAttachmentInFlight(ad) != 3 || CmiAttachmentInFlight(ah) != 0) {
+      fail("in flight: %d and %d, expected 3 and 0", CmiAttachmentInFlight(ad),
            CmiAttachmentInFlight(ah));
     }
     CmiAttachment both[2] = {ad, ah};
@@ -1266,7 +1268,7 @@ void on(Msg *m) {
     break;
   }
   case OP_DETACHED: {
-    int want = m->a ? 2 : 5;
+    int want = m->a ? 3 : 5;
     if (CmiCounterValue(c) != want)
       fail("the counter is %d, expected %d", CmiCounterValue(c), want);
     CmiRegionDestroy(rd, 0, allDone, nullptr);

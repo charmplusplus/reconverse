@@ -20,16 +20,13 @@ foreach(_case ${_cases} detach_all)
     PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()
 
-# A host region from the region arena, device sources on a stream.
+# A host region, device sources on a stream, within one process (from a
+# host peer such puts and gets return CMI_REGION_EUNSUPPORTED;
+# region_device_local's remote case checks that).
 add_test(NAME region_device_mixed_mixed_host_1proc
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 1
           $<TARGET_FILE:region_device_mixed> mixed region=host +pe 4)
-add_test(NAME region_device_mixed_mixed_host_ipc_2proc
-  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-          $<TARGET_FILE:region_device_mixed> mixed region=host +pe 4 +ipc
-          expect=ipc)
-set_tests_properties(region_device_mixed_mixed_host_1proc
-  region_device_mixed_mixed_host_ipc_2proc PROPERTIES
+set_tests_properties(region_device_mixed_mixed_host_1proc PROPERTIES
   PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
 
 # Other message orders.

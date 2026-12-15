@@ -43,7 +43,6 @@ attachment.
 | `CmiSignal` from a host peer, `+ipc` | none | the origin's thread, through the counter area | push onto the fired list |
 | device put or get, owner's process | an asynchronous copy on the stream, its completion batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
 | device put or get, host peer, `+ipc`, device region | an asynchronous copy on the stream through the registration's IPC mapping, batched as above | the origin's PE at the batch's completion, k at once, through the counter area | push onto the owner PE's fired list |
-| put or get with a stream, host peer, `+ipc`, region from `CmiRegionAlloc` | an asynchronous copy on the stream through the mapping of the region arena | same | same |
 | any other device put or get to another process | none: `CMI_REGION_EUNSUPPORTED` | | |
 
 A host peer uses the shared memory only when every piece it needs is there:
@@ -734,10 +733,9 @@ and device, from the native table's per-device pools, so nothing new is
 needed there.
 
 **A host region with a stream.** A put or get with a stream from a host
-peer into a host region of the owner's region arena copies on the stream
-through the mapping of the arena (`kDataArena`), as above. Through an xpmem
-attachment it is refused: `releaseSameHost` removes the xpmem attachment at
-`CmiDetachTarget`, while a copy on the stream could still use it.
+peer into a host region returns `CMI_REGION_EUNSUPPORTED`, through the
+region arena or xpmem alike (decision Q94, 2026-12-14: no client needs it).
+Within the owner's process it is a device put or get as above.
 
 **Quiescence and rescale.** No message between processes is added: the data
 goes through the mapping, the count through the counter line and the fired

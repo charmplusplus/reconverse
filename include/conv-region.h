@@ -559,11 +559,12 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    work queued on stream until this PE's next scheduler iteration have
    completed (see "Device memory" below). stream must not be destroyed
    before that iteration. Error-checking builds abort on
-   device memory as src of a put that is not a device put. Within the owner's
-   process, and from a host peer that reaches the piece through shared
-   memory: a device region through its IPC mapping (see "Device memory"
-   below), a host region from the region arena with a stream. Every other
-   device put to another process returns CMI_REGION_EUNSUPPORTED.
+   device memory as src of a put that is not a device put. A device put
+   goes ahead within the owner's process, and from a host peer into a
+   device region through its IPC mapping (see "Device memory" below).
+   Every other device put to another
+   process, a host region with a stream among them, returns
+   CMI_REGION_EUNSUPPORTED.
    When src may be reused: local, if not NULL, is a counter of this process
    decremented once src may be overwritten; a completion that comes before
    the local counter's re-arm is not an error, and counts toward its next

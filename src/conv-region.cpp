@@ -58,8 +58,6 @@ enum Path {
   kPathGetXpmem,
   kPathPutDeviceIpc, // a host peer's device copy through an IPC mapping
   kPathGetDeviceIpc,
-  kPathPutDeviceArena, // a host peer's device copy into the region arena
-  kPathGetDeviceArena,
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
@@ -1811,16 +1809,6 @@ void showPath(Path path, size_t bytes, const CmiTarget &t) {
     CmiPrintf("Reconverse> regions: a %zu-byte device CmiGet from process %d "
               "copies through a CUDA or HIP IPC mapping\n", bytes, t.ownerNode);
     break;
-  case kPathPutDeviceArena:
-    CmiPrintf("Reconverse> regions: a %zu-byte CmiPut with a stream to process "
-              "%d copies on the stream into the region arena\n", bytes,
-              t.ownerNode);
-    break;
-  case kPathGetDeviceArena:
-    CmiPrintf("Reconverse> regions: a %zu-byte CmiGet with a stream from "
-              "process %d copies on the stream from the region arena\n", bytes,
-              t.ownerNode);
-    break;
   default:
     break;
   }
@@ -1908,15 +1896,7 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
   bool hasCounter = put && (t.flags & kTargetHasCounter) != 0;
   CounterLine *L = nullptr;
   if (peer) {
-    if (put) {
-      Path path = a->peerData == kDataDeviceIpc ? kPathPutDeviceIpc
-                                                : kPathPutDeviceArena;
-      showPath(path, bytes, t);
-    } else {
-      showPath(a->peerData == kDataDeviceIpc ? kPathGetDeviceIpc
-                                             : kPathGetDeviceArena,
-               bytes, t);
-    }
+    showPath(put ? kPathPutDeviceIpc : kPathGetDeviceIpc, bytes, t);
     uint64_t k = put ? counted(a) : 0;
     checkRegionSlot(a->peerSlot, t, call);
     if (hasCounter) L = checkLine(a->peerLine, t, k, call);
@@ -1960,13 +1940,12 @@ bool sameHostPut(const CmiAttachmentRec *a) {
 }
 
 // Whether a host peer's device put or get (a device region, or a stream)
-// goes through shared memory: a device region through the registration's
-// IPC mapping, or a host region in the region arena. An xpmem attachment is
-// not used with a stream: a detach removes it while a copy on the stream
-// may still read or write through it.
-bool sameHostDevice(const CmiAttachmentRec *a, bool put) {
-  if (a->peerData != kDataDeviceIpc && a->peerData != kDataArena) return false;
-  return put ? sameHostPut(a) : sameHostData(a);
+// goes through shared memory: only a device region, through the
+// registration's IPC mapping (attachDevice set it only with the region's
+// slot and the counter's line mapped). A host region with a stream from a
+// host peer returns CMI_REGION_EUNSUPPORTED.
+bool sameHostDevice(const CmiAttachmentRec *a) {
+  return a->peerData == kDataDeviceIpc;
 }
 
 } // namespace
@@ -1980,7 +1959,7 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
-  if (srcLayout != nullptr || (peer && !sameHostDevice(a, true)))
+  if (srcLayout != nullptr || (peer && !sameHostDevice(a)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
@@ -2024,7 +2003,7 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
-  if (dstLayout != nullptr || (peer && !sameHostDevice(a, false)))
+  if (dstLayout != nullptr || (peer && !sameHostDevice(a)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
