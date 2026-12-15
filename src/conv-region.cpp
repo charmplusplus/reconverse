@@ -43,6 +43,7 @@ int g_putKinds[2] = {-1, -1}; // the backend's kinds, by SignalKind
 size_t g_putMessageMax = 0;   // a put of at most this many bytes is a message
 int g_signalAm = -1;          // the active message of CmiSignal
 bool g_verbose = false;       // +region_verbose
+bool g_deviceIpc = true;      // +region_device_ipc
 double g_destroyReportS = 30; // +region_destroy_report_s
 // The ways a transfer to another process goes, each said once per process
 // under +region_verbose (showPath).
@@ -1008,6 +1009,16 @@ void CmiRegionNodeInit(char **argv) {
                       "seconds after which a region's or counter's destroy "
                       "that is still waiting says what for, once (default "
                       "30; 0: never)");
+  char *deviceIpc = nullptr;
+  if (CmiGetArgStringDesc(argv, "+region_device_ipc", &deviceIpc,
+                          "on (default) or off: whether a device put or get "
+                          "from a host peer goes through a CUDA or HIP IPC "
+                          "mapping (+ipc); off, it returns "
+                          "CMI_REGION_EUNSUPPORTED")) {
+    if (strcmp(deviceIpc, "off") == 0) g_deviceIpc = false;
+    else if (strcmp(deviceIpc, "on") != 0)
+      CmiAbort("+region_device_ipc %s: give on or off\n", deviceIpc);
+  }
   g_verbose = CmiGetArgFlagDesc(argv, "+region_verbose",
                                 "say how a CmiPut to another process travels, "
                                 "the first time each way is used, and each "
@@ -1714,10 +1725,14 @@ void liveRegionHere(const CmiTarget &t, const char *call) {
 } // namespace
 
 void cmi_region::checkLiveAtCompletion(const CmiTarget &t, CounterLine *L,
+                                       const RegionSlot *peerSlot,
                                        const char *call) {
-  liveRegionHere(t, call);
+  if (peerSlot != nullptr) checkRegionSlot(peerSlot, t, call);
+  else liveRegionHere(t, call);
   if (L != nullptr) checkLineLive(L, t, call);
 }
+
+bool cmi_region::deviceIpcEnabled() { return g_deviceIpc; }
 
 namespace {
 

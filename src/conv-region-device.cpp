@@ -67,7 +67,9 @@ void batchDone(void *arg) {
   Batch *b = static_cast<Batch *>(arg);
   std::vector<std::pair<CounterLine *, bool>> lines, locals;
   for (const DeviceCopy &c : b->copies) {
-    checkLiveAtCompletion(c.handle->target, c.line, c.put ? "CmiPut" : "CmiGet");
+    checkLiveAtCompletion(c.handle->target, c.line,
+                          c.peer ? c.handle->peerSlot : nullptr,
+                          c.put ? "CmiPut" : "CmiGet");
     if (c.line != nullptr) lines.push_back({c.line, true});
     if (c.local != nullptr) locals.push_back({c.local->line, c.put});
   }
@@ -153,6 +155,101 @@ bool CmiRegionDevicePoll(void) {
   const CmiDeviceOps *ops = deviceOps();
   if (t_open != nullptr) closeBatch(ops);
   return ops->poll != nullptr && ops->poll() > 0;
+}
+
+// ---------------------------------------------------------------------------
+// The process's IPC mappings of host peers' device allocations, keyed by the
+// owner process and allocation and by the handle itself: an allocation freed
+// and allocated again at the same address has another handle, and an open
+// mapping of the old one would still reach the old memory (G0's E5). All
+// calls are made under the attach table lock (conv-region-attach.cpp), which
+// also keeps two PEs from opening one handle at once. A device whose open
+// failed is not tried again in this process.
+
+namespace cmi_region {
+
+struct IpcMapping {
+  char *mapped;
+  int refs;
+};
+
+} // namespace cmi_region
+
+namespace {
+
+struct IpcKey {
+  int32_t ownerNode;
+  uint32_t ownerPid;
+  uint64_t allocBase; // in the owner's process
+  uint8_t handle[CMI_TARGET_DEVHANDLE_BYTES];
+  bool operator<(const IpcKey &o) const {
+    return memcmp(this, &o, sizeof(IpcKey)) < 0;
+  }
+};
+static_assert(sizeof(IpcKey) == 16 + CMI_TARGET_DEVHANDLE_BYTES,
+              "no padding in IpcKey, which memcmp compares");
+
+std::map<IpcKey, IpcMapping *> *g_ipcTable = nullptr;
+std::map<IpcMapping *, IpcKey> *g_ipcKeys = nullptr;
+std::vector<uint64_t> *g_ipcFailed = nullptr; // device keys
+std::atomic<int> g_ipcMappings{0};
+
+} // namespace
+
+namespace cmi_region {
+
+IpcMapping *ipcAcquire(const CmiTarget &t, const char **why) {
+  if (g_ipcTable == nullptr) {
+    g_ipcTable = new std::map<IpcKey, IpcMapping *>();
+    g_ipcKeys = new std::map<IpcMapping *, IpcKey>();
+    g_ipcFailed = new std::vector<uint64_t>();
+  }
+  IpcKey k;
+  memset(&k, 0, sizeof(k));
+  k.ownerNode = t.ownerNode;
+  k.ownerPid = t.ownerPid;
+  k.allocBase = t.pieceAddr - t.pieceDisp - t.devOffset;
+  memcpy(k.handle, t.devHandle, sizeof(k.handle));
+  auto it = g_ipcTable->find(k);
+  if (it != g_ipcTable->end()) {
+    it->second->refs++;
+    return it->second;
+  }
+  if (std::find(g_ipcFailed->begin(), g_ipcFailed->end(), t.devKey) !=
+      g_ipcFailed->end()) {
+    *why = "an IPC open of memory of the owner's device failed earlier in "
+           "this process";
+    return nullptr;
+  }
+  void *p = deviceOps()->ipcOpen(t.devHandle);
+  if (p == nullptr) {
+    g_ipcFailed->push_back(t.devKey);
+    *why = "the IPC open of the owner's allocation failed";
+    return nullptr;
+  }
+  auto *m = new IpcMapping{static_cast<char *>(p), 1};
+  (*g_ipcTable)[k] = m;
+  (*g_ipcKeys)[m] = k;
+  g_ipcMappings.fetch_add(1, std::memory_order_relaxed);
+  return m;
+}
+
+void ipcRelease(IpcMapping *m) {
+  if (--m->refs > 0) return;
+  auto it = g_ipcKeys->find(m);
+  g_ipcTable->erase(it->second);
+  g_ipcKeys->erase(it);
+  deviceOps()->ipcClose(m->mapped);
+  delete m;
+  g_ipcMappings.fetch_sub(1, std::memory_order_relaxed);
+}
+
+char *ipcMapped(const IpcMapping *m) { return m->mapped; }
+
+} // namespace cmi_region
+
+int CmiRegionDeviceIpcMappings(void) {
+  return g_ipcMappings.load(std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------

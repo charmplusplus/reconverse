@@ -300,13 +300,19 @@ struct NoticeMsg {
 
 CpvStaticDeclare(int, regionNoticeHandlerIdx);
 
-// The notice goes now: the handles' xpmem attachments go first, so that the
-// owner hears of the detach only once this process can no longer write its
-// memory (design 10.2, step 2). Handles detached by the origin have
-// detached theirs already; these are those the owner's detach request ended.
-// Under the table lock.
+// The notice goes now: the handles' xpmem attachments and the
+// registration's IPC mapping go first, so that the owner hears of the
+// detach only once this process can no longer write its memory (design
+// 10.2, step 2). Handles detached by the origin have detached their xpmem
+// attachments already; these are those the owner's detach request ended.
+// The notice waits for every device copy of the registration (outstanding),
+// so no copy through the mapping is in flight here. Under the table lock.
 void releaseMappings(CmiAttachRec *rec) {
   for (CmiAttachmentRec *a : rec->handles) releaseSameHost(a);
+  if (rec->ipc != nullptr) {
+    ipcRelease(rec->ipc);
+    rec->ipc = nullptr;
+  }
 }
 
 // A registration owes its notice (it is out of the table): send it now if no
@@ -484,6 +490,9 @@ void CmiAttachTargets(const CmiTarget *t, int n, CmiAttachment *out) {
       rec->outstanding.store(0, std::memory_order_relaxed);
       rec->noticeRank = -1;
       rec->noticeMsg = nullptr;
+      rec->ipc = nullptr;
+      rec->ipcTried = false;
+      rec->ipcWhy = nullptr;
       owed[t[i].ownerNode].push_back(Pending{e, {}});
     }
     rec->refs++;
