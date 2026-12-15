@@ -31,8 +31,8 @@
   that nothing is in flight, and that its process holds no IPC mapping.
   The table also counts flushRemoteWrites: where a counter's round had a
   contribution through the network, its firing flushed the region's device
-  once (none under +region_device_flush off, and none for rounds fed only
-  by copies within the process or through IPC).
+  once (none with no_flush, a table with no flushRemoteWrites, and none for
+  rounds fed only by copies within the process or through IPC).
 
     mixed      a piece per PE and one counter: every origin that has a path
                puts into its piece every round from device memory, 1 byte
@@ -88,6 +88,7 @@
                read), and one into a counter with an action (one flush
                before the action), each for a network origin only
   device=N: every PE uses device N (native, for the cluster runs).
+  no_flush: the forwarding table has no flushRemoteWrites (no flush).
  ****************************************************************/
 
 #include <algorithm>
@@ -131,7 +132,7 @@ static bool g_hostRegion = false;
 static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
 static bool g_noIpcOps = false, g_pastAlloc = false;
 static int g_openFailNode = -1; // open_fail=N: only process N's opens fail
-static bool g_nordma = false, g_ipcOff = false, g_flushOff = false;
+static bool g_nordma = false, g_ipcOff = false, g_noFlush = false;
 static int g_regCacheMax = 1024;
 static int g_forceDevice = -1;
 static size_t g_seqBytes = 1 << 20;
@@ -245,7 +246,7 @@ static void checkPath(bool able) {
          pathName(got), pathName(want));
 }
 // flushRemoteWrites runs for rounds with a network contribution
-static bool flushExpected() { return !g_flushOff && g_ops.flushRemoteWrites; }
+static bool flushExpected() { return g_ops.flushRemoteWrites != nullptr; }
 // this process's flushes so far, and the device of the last one
 static void checkFlushes(int want, int dev, const char *when) {
   if (g_flushes.load() != want)
@@ -1626,9 +1627,7 @@ int main(int argc, char **argv) {
     if (i + 1 < argc && strcmp(argv[i], "+region_device_ipc") == 0 &&
         strcmp(argv[i + 1], "off") == 0)
       g_ipcOff = true;
-    if (i + 1 < argc && strcmp(argv[i], "+region_device_flush") == 0 &&
-        strcmp(argv[i + 1], "off") == 0)
-      g_flushOff = true;
+    if (strcmp(argv[i], "no_flush") == 0) g_noFlush = true;
     if (i + 1 < argc && strcmp(argv[i], "+region_device_reg_cache") == 0)
       g_regCacheMax = atoi(argv[i + 1]);
     if (strncmp(argv[i], "device=", 7) == 0) g_forceDevice = atoi(argv[i] + 7);
@@ -1672,7 +1671,8 @@ int main(int argc, char **argv) {
   g_ops.allocationBase = wAllocationBase;
   g_ops.deviceKey = wDeviceKey;
   g_ops.onComplete = wOnComplete;
-  g_ops.flushRemoteWrites = g_base->flushRemoteWrites ? wFlush : nullptr;
+  g_ops.flushRemoteWrites =
+      g_base->flushRemoteWrites && !g_noFlush ? wFlush : nullptr;
   // a run that hangs or aborts still shows what it printed
   setvbuf(stdout, nullptr, _IONBF, 0);
   ConverseInit(argc, argv, (CmiStartFn)mymain, 0, 0);

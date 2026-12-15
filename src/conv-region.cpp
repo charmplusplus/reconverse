@@ -1632,7 +1632,7 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
   if (c != nullptr) {
     c->inTarget = true;
     // network writes into this device region flush at the counter's firing
-    if (r != nullptr && r->kind == CMI_MEM_DEVICE && deviceFlushOn() &&
+    if (r != nullptr && r->kind == CMI_MEM_DEVICE &&
         deviceOps()->flushRemoteWrites != nullptr)
       c->line->devMask.fetch_or(devBit(r->devId), std::memory_order_relaxed);
     t.flags |= kTargetHasCounter;
@@ -2030,7 +2030,7 @@ void getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
   c.kind = kNetGet;
   const CmiDeviceOps *ops = deviceOps();
   uint32_t flushBits = 0;
-  if (local != nullptr && deviceFlushOn() && ops->flushRemoteWrites != nullptr) {
+  if (local != nullptr && ops->flushRemoteWrites != nullptr) {
     int d = ops->pointerDevice(dst);
     if (d >= 0) flushBits = devBit(d);
   }

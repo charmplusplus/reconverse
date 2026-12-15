@@ -306,10 +306,9 @@ struct SourceReg;
 SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr);
 // Lowers its in-flight count; any thread. Null is allowed.
 void sourceRelease(SourceReg *e);
-// +region_device_ipc, +region_device_flush and +region_device_reg_cache
+// +region_device_ipc and +region_device_reg_cache
 void deviceNodeInit(char **argv);
 bool deviceIpcOn();
-bool deviceFlushOn();
 #if CMI_REGION_CHECKS
 // +region_test_completion_delay: spin in operationDone, for tests
 void testCompletionDelay();

@@ -51,7 +51,8 @@ set_tests_properties(region_device_mixed_mixed_host_1proc PROPERTIES
   PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
 
 # Other message orders, the emulated put with signal (a write, then a
-# message: the shape of cxi), and the flush off (no flush counted).
+# message: the shape of cxi), and a table with no flushRemoteWrites
+# (no_flush: no flush counted).
 foreach(_case mixed refcount)
   add_test(NAME region_device_mixed_${_case}_randomized_ipc_2proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
@@ -78,7 +79,7 @@ foreach(_case mixed flush)
   add_test(NAME region_device_mixed_${_case}_flush_off_2proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
             $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
-            +region_device_flush off)
+            no_flush)
   set_tests_properties(region_device_mixed_${_case}_flush_off_2proc PROPERTIES
     PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()

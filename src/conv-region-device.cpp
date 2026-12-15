@@ -303,8 +303,7 @@ std::map<uintptr_t, SourceReg *> g_regs; // by base
 std::vector<SourceReg *> g_regDead;      // out of the table, nothing in flight
 uint64_t g_regClock = 0;
 size_t g_regMax = 1024; // +region_device_reg_cache
-bool g_deviceIpc = true;   // +region_device_ipc
-bool g_deviceFlush = true; // +region_device_flush
+bool g_deviceIpc = true; // +region_device_ipc
 
 // Takes e out of the table. Under g_regLock.
 void regRemove(SourceReg *e) {
@@ -385,7 +384,6 @@ void sourceRelease(SourceReg *e) {
 }
 
 bool deviceIpcOn() { return g_deviceIpc; }
-bool deviceFlushOn() { return g_deviceFlush; }
 
 void deviceNodeInit(char **argv) {
   int n = (int)g_regMax;
@@ -403,16 +401,6 @@ void deviceNodeInit(char **argv) {
     if (strcmp(v, "off") == 0) g_deviceIpc = false;
     else if (strcmp(v, "on") != 0)
       CmiAbort("+region_device_ipc %s: give on or off\n", v);
-  }
-  v = nullptr;
-  if (CmiGetArgStringDesc(argv, "+region_device_flush", &v,
-                          "auto (default) or off: whether a counter fed by "
-                          "network writes into device memory flushes them "
-                          "(GPUDirect) before its action; off is for "
-                          "measuring the flush, not for use")) {
-    if (strcmp(v, "off") == 0) g_deviceFlush = false;
-    else if (strcmp(v, "auto") != 0)
-      CmiAbort("+region_device_flush %s: give auto or off\n", v);
   }
 }
 

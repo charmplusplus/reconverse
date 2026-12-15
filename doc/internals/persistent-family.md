@@ -859,8 +859,8 @@ once per firing, before the action:
 
 - `CounterLine::devMask` holds a bit per device (`devBit`; bit 31 means
   every device) of the device regions in targets naming the counter, set by
-  the owner PE in `CmiTargetMake` before the target leaves, where
-  `+region_device_flush` is auto and the table has `flushRemoteWrites`.
+  the owner PE in `CmiTargetMake` before the target leaves, where the table
+  has `flushRemoteWrites`.
   `devPending` holds the bits of writes that arrived and were not flushed.
   `newCounter` resets both.
 - At a network arrival, `counterSignalHandler` ORs `devMask` into
@@ -880,13 +880,15 @@ once per firing, before the action:
   that region, as a host program learns of such data only through a counter
   or a later message.
 - The flush runs on LCI's emulated put with signal too, although its
-  delivery-complete write may already make the data visible (decision Q101);
-  `+region_device_flush off` sets no bits, for measuring the flush's cost.
+  delivery-complete write may already make the data visible (decision Q101).
+  A table with no `flushRemoteWrites` sets no bits; a measurement of the
+  flush's cost installs a table that forwards to the native one without it
+  (the test's `no_flush`).
 
 **Tests.** `tests/region_device_mixed` runs every case under the mock in
 CTest: one process; two processes with `+ipc`; two without it (`_net_2proc`:
 the network path), with `+lci_put_signal_emulate`, `+randomized_msgq` and
-`+region_device_flush off`; three processes with `+ipc` where one process's
+`no_flush` (a table with no `flushRemoteWrites`); three processes with `+ipc` where one process's
 opens fail (IPC and network contributions into one counter); the notices
 by each cause; and `+nordma`, where device transfers to another process
 are refused. Its forwarding table counts `flushRemoteWrites` and
