@@ -848,13 +848,21 @@ to stay allocated until local's decrement, and `sourceRelease` runs before
 that decrement in both completions, so in flight means the rule was
 broken (detected only when the address has been reused meanwhile). A
 transfer whose id matches but whose range runs past the allocation keeps
-the entry and gets `MR_NULL`. Host memory (where `allocationId` fails),
-and tables without `allocationId` or `allocationBase`, get `MR_NULL`, and the
-backend registers for the transfer, as for host puts; pinned host memory
-that the driver names is cached like device memory. Without the id check a
-freed and reused allocation would be written through a stale registration;
-its cost per put is measured in the cluster run (risk R2). A source put to
-many targets registers once (decision Q100).
+the entry. Where no registration can be obtained (`allocationId` or
+`allocationBase` fails, or the range runs past the allocation),
+`sourceAcquire` asks `pointerDevice`: host memory gets `MR_NULL` and the
+backend registers it for the transfer, as for host puts; device memory is
+refused, and `CmiPut` or `CmiGet` returns `CMI_REGION_EUNSUPPORTED` before
+anything is counted, with one notice per process. Passed on as `MR_NULL`,
+device memory would reach LCI as host memory, and a transfer up to its
+buffer-copy size would be copied by the CPU from the device pointer. A
+table without `allocationBase` or `allocationId` has no network path at
+all (`deviceNetworkRefusal`), so its probes and the attach notice say so.
+Pinned host memory that the driver names is cached like device memory.
+Without the id check a freed and reused allocation would be written
+through a stale registration; its cost per put is measured in the cluster
+run (risk R2). A source put to many targets registers once (decision
+Q100).
 
 ### The GPUDirect flush
 
@@ -903,7 +911,12 @@ by each cause; and `+nordma`, where device transfers to another process
 are refused. Its forwarding table counts `flushRemoteWrites` and
 `allocationBase` (the cache's misses). `sequence` writes the origin's
 source on the put's own stream (a kernel, or the mock's queued copy), so a
-network put that did not wait for the stream would carry old data. With
+network put that did not wait for the stream would carry old data.
+`noreg` makes the forwarding table's `allocationId` fail and its
+`allocationBase` end the allocation early, and checks that the network
+refuses those device sources and destinations while the other paths take
+them; `no_reg_ops` (a table without the network members) checks the
+fallback and its notice. With
 `native`, and with a kernel check in CUDA and HIP builds
 (`check_kernel.cu`), the cases run on GPUs by hand; the Delta runs and the
 Frontier recipe are in the G2 and G3 pull requests.

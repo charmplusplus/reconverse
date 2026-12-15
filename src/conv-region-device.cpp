@@ -296,6 +296,22 @@ struct SourceReg {
 
 namespace {
 
+std::atomic<bool> g_unregWarned{false};
+
+// No registration for [p, p + bytes): true for host memory (the backend
+// registers it for the transfer); false for device memory, with one
+// notice per process.
+bool unregistered(const CmiDeviceOps *ops, const void *p, size_t bytes,
+                  const char *call, const char *why) {
+  if (ops->pointerDevice(p) < 0) return true;
+  if (!g_unregWarned.exchange(true))
+    CmiError("Reconverse> regions: %s from process %d: device memory at %p "
+             "(%zu bytes) cannot be registered with the network: %s; such "
+             "device puts and gets to another process return "
+             "CMI_REGION_EUNSUPPORTED\n", call, CmiMyNode(), p, bytes, why);
+  return false;
+}
+
 std::mutex g_regLock;
 std::map<uintptr_t, SourceReg *> g_regs; // by base
 uint64_t g_regClock = 0;
@@ -319,14 +335,16 @@ void regRemoveFreed(SourceReg *e, std::vector<SourceReg *> &dead) {
 
 namespace cmi_region {
 
-SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr) {
+bool sourceAcquire(const void *p, size_t bytes, const char *call,
+                   SourceReg **reg, comm_backend::mr_t *mr) {
+  *reg = nullptr;
   *mr = comm_backend::MR_NULL;
   const CmiDeviceOps *ops = deviceOps();
   uint64_t id = 0;
-  if (ops == nullptr || ops->allocationBase == nullptr ||
-      ops->allocationId == nullptr || bytes == 0 ||
-      ops->allocationId(p, &id) != 0)
-    return nullptr;
+  if (ops->allocationId(p, &id) != 0)
+    return unregistered(ops, p, bytes, call,
+                        "the device operations' allocationId failed for it");
+  const char *why = nullptr;
   uintptr_t a = (uintptr_t)p;
   std::vector<SourceReg *> dead;
   SourceReg *e = nullptr;
@@ -337,16 +355,18 @@ SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr) {
       SourceReg *c = std::prev(it)->second;
       if (a - c->base < c->bytes) {
         if (c->id != id) regRemoveFreed(c, dead); // another allocation now
-        else if (bytes > c->bytes - (a - c->base)) return nullptr; // past it
+        else if (bytes > c->bytes - (a - c->base))
+          why = "it runs past the end of its allocation";
         else e = c;
       }
     }
-    if (e == nullptr) {
+    if (e == nullptr && why == nullptr) {
       uintptr_t base = 0;
       size_t n = 0;
-      if (ops->allocationBase(p, &base, &n) != 0 || a < base ||
-          a - base > n || bytes > n - (a - base)) {
-        e = nullptr;
+      if (ops->allocationBase(p, &base, &n) != 0) {
+        why = "the device operations' allocationBase failed for it";
+      } else if (a < base || a - base > n || bytes > n - (a - base)) {
+        why = "it runs past the end of its allocation";
       } else {
         // entries over this allocation's range are of freed allocations
         for (auto o = g_regs.lower_bound(base);
@@ -384,7 +404,8 @@ SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr) {
     comm_backend::deregisterMemory(d->mr);
     delete d;
   }
-  return e;
+  *reg = e;
+  return e != nullptr || unregistered(ops, p, bytes, call, why);
 }
 
 void sourceRelease(SourceReg *e) {

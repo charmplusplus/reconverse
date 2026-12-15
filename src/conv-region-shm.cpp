@@ -712,15 +712,17 @@ namespace {
 // through an IPC mapping: its device puts and gets go through the network,
 // or, where the target has no network path, return CMI_REGION_EUNSUPPORTED.
 void deviceFallback(const CmiTarget &t, const char *why) {
-  if (deviceNetworkPath(t))
+  const char *net = deviceNetworkRefusal(t, true);
+  if (net == nullptr)
     warn(g_deviceWarned,
          "device puts and gets from process %d to a device region of process "
          "%d go through the network: %s", CmiMyNode(), t.ownerNode, why);
   else
     warn(g_deviceWarned,
          "device puts and gets from process %d to a device region of process "
-         "%d return CMI_REGION_EUNSUPPORTED: %s", CmiMyNode(), t.ownerNode,
-         why);
+         "%d return CMI_REGION_EUNSUPPORTED: %s, and the network path is "
+         "missing: %s",
+         CmiMyNode(), t.ownerNode, why, net);
 }
 
 // Whether the target's owner runs on this host; true where the topology is

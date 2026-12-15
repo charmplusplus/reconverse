@@ -274,10 +274,14 @@ void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c);
 // conv-region.cpp: issues a kNetPut or kNetGet entry's network transfer.
 void issueDeviceNetwork(const DeviceCopy &c);
-// Whether device puts (gets) to t's region from another process can go
-// through the network: a device region registered with it, and puts with
-// signal (one-sided gets). The attach notice asks about puts.
-bool deviceNetworkPath(const CmiTarget &t, bool put = true);
+// Why device puts (gets) to t's region from another process cannot go
+// through the network, or null where they can: that needs a device region
+// registered with it, puts with signal (one-sided gets), and device
+// operations here with allocationBase and allocationId.
+const char *deviceNetworkRefusal(const CmiTarget &t, bool put);
+inline bool deviceNetworkPath(const CmiTarget &t, bool put = true) {
+  return deviceNetworkRefusal(t, put) == nullptr;
+}
 // conv-region.cpp: a device copy's region and counter at its completion,
 // checked against the target's generations in every build; peerSlot is the
 // region's slot in a host peer's area for a peer copy, else null.
@@ -298,14 +302,18 @@ void ipcRelease(IpcMapping *m);
 char *ipcMapped(const IpcMapping *m);
 // A network registration of a device allocation (conv-region-device.cpp).
 struct SourceReg;
-// The registration of the allocation holding [p, p + bytes), made on a miss,
-// its in-flight count raised, *mr set to it; null with *mr MR_NULL where p
-// is not in an allocation the operations can name (host memory), where the
-// range runs past the allocation, or where they lack allocationBase or
-// allocationId: the backend then registers for the transfer. Aborts if an
-// entry of a freed allocation still has transfers in flight. On the
-// calling PE, never inside a network completion.
-SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr);
+// For a device put's source or a device get's destination [p, p + bytes),
+// bytes > 0, through the network; the installed operations have
+// allocationBase and allocationId (deviceNetworkPath). *reg receives the
+// registration of the allocation holding it, made on a miss, its in-flight
+// count raised, and *mr its mr. Where there is none (allocationId or
+// allocationBase fails, or the range runs past the allocation): host
+// memory gets *reg null and *mr MR_NULL (the backend registers it for the
+// transfer); device memory returns false, with one notice per process.
+// Aborts if an entry of a freed allocation still has transfers in flight.
+// On the calling PE, never inside a network completion.
+bool sourceAcquire(const void *p, size_t bytes, const char *call,
+                   SourceReg **reg, comm_backend::mr_t *mr);
 // Lowers its in-flight count; any thread. Null is allowed.
 void sourceRelease(SourceReg *e);
 // +region_device_ipc and +region_device_reg_cache

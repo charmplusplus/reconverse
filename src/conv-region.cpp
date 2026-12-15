@@ -1973,22 +1973,28 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
 // starts after the work queued there; the batch's completion issues it
 // (issueDeviceNetwork), and its local completion ends it (putLocalDone). A
 // 0-byte put has nothing to wait for: it is the put message at the call.
-void putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
-                      size_t bytes, CmiCounter local, void *stream) {
+// CMI_REGION_EUNSUPPORTED, with nothing done, for device memory as src
+// that cannot be registered (sourceAcquire).
+int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
+                     size_t bytes, CmiCounter local, void *stream) {
   const CmiTarget &t = a->target;
-  needDeviceOps("CmiPut");
+  comm_backend::mr_t mr = comm_backend::MR_NULL;
+  SourceReg *reg = nullptr;
+  if (bytes > 0) {
+    checkLocalState(a, "CmiPut");
+    if (!sourceAcquire(src, bytes, "CmiPut", &reg, &mr))
+      return CMI_REGION_EUNSUPPORTED;
+  }
   CmiAttachRec *rec = beginRemote(a, "CmiPut");
   counted(a);
   qdIssued(t, true, local);
   if (bytes == 0) {
     putRemote(a, rec, offset, src, 0, local);
-    return;
+    return CMI_REGION_OK;
   }
   showPath(kPathPutDeviceSignal, bytes, t);
   qdCount(1, 0); // the batch entry, processed at the batch's completion
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
-  comm_backend::mr_t mr;
-  SourceReg *reg = sourceAcquire(src, bytes, &mr);
   DeviceCopy c{};
   c.local = local;
   c.handle = a;
@@ -1997,31 +2003,34 @@ void putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
   c.kind = kNetPut;
   c.net = new PutCtx{rec, local, a, reg, mr, src, bytes, offset};
   deviceIssue(nullptr, nullptr, 0, stream, c);
+  return CMI_REGION_OK;
 }
 
 // A device get from another process through the network: counted as
 // CmiGet's RMA get is (created at the call, processed at its completion),
 // plus the batch entry, and deferred on stream as putDeviceNetwork defers a
 // put, so that the read starts after the work queued there. A 0-byte get
-// completes at the call, as a host one does.
-void getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
-                      size_t offset, CmiCounter local, void *stream) {
+// completes at the call, as a host one does. CMI_REGION_EUNSUPPORTED, with
+// nothing done, for device memory as dst that cannot be registered.
+int getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
+                     size_t offset, CmiCounter local, void *stream) {
   const CmiTarget &t = a->target;
-  needDeviceOps("CmiGet");
+  checkLocalState(a, "CmiGet");
   if (bytes == 0) {
-    checkLocalState(a, "CmiGet");
     qdIssued(t, false, local);
     if (local != nullptr) contributeLocal(local, "CmiGet");
-    return;
+    return CMI_REGION_OK;
   }
+  comm_backend::mr_t mr;
+  SourceReg *reg;
+  if (!sourceAcquire(dst, bytes, "CmiGet", &reg, &mr))
+    return CMI_REGION_EUNSUPPORTED;
   CmiAttachRec *rec = beginRemote(a, "CmiGet");
   showPath(kPathGetDeviceRdma, bytes, t);
   qdCount(1, 0); // the get
   qdIssued(t, false, local);
   qdCount(1, 0); // the batch entry
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
-  comm_backend::mr_t mr;
-  SourceReg *reg = sourceAcquire(dst, bytes, &mr);
   DeviceCopy c{};
   c.local = local;
   c.handle = a;
@@ -2037,6 +2046,7 @@ void getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
   c.net = new GetCtx{rec, local, dst, a, reg, mr, t.pieceAddr + offset, bytes,
                      flushBits};
   deviceIssue(nullptr, nullptr, 0, stream, c);
+  return CMI_REGION_OK;
 }
 
 #if CMI_REGION_CHECKS
@@ -2094,10 +2104,7 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
-  if (net) {
-    putDeviceNetwork(a, offset, src, bytes, local, stream);
-    return CMI_REGION_OK;
-  }
+  if (net) return putDeviceNetwork(a, offset, src, bytes, local, stream);
   if (device) {
     char *dst = peer ? a->peerPiece : (char *)(uintptr_t)tg.pieceAddr;
     deviceTransfer(a, dst + offset, src, bytes, true, local, stream, "CmiPut",
@@ -2143,10 +2150,7 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
-  if (net) {
-    getDeviceNetwork(dst, bytes, a, offset, local, stream);
-    return CMI_REGION_OK;
-  }
+  if (net) return getDeviceNetwork(dst, bytes, a, offset, local, stream);
   if (device) {
     const char *src = peer ? a->peerPiece : (const char *)(uintptr_t)tg.pieceAddr;
     deviceTransfer(a, dst, src + offset, bytes, false, local, stream, "CmiGet",
@@ -2338,7 +2342,17 @@ void cmi_region::issueDeviceNetwork(const DeviceCopy &c) {
   CmiAbort("regions: a device batch entry of unknown kind %d\n", (int)c.kind);
 }
 
-bool cmi_region::deviceNetworkPath(const CmiTarget &t, bool put) {
-  return t.memKind == CMI_MEM_DEVICE && (t.flags & kTargetHasRkey) &&
-         (put ? g_usePutSignal : g_useRma);
+const char *cmi_region::deviceNetworkRefusal(const CmiTarget &t, bool put) {
+  if (t.memKind != CMI_MEM_DEVICE) return "the region is host memory";
+  if (!g_useRma) return "the network has no one-sided transfers";
+  if (put && !g_usePutSignal) return "the network has no put with signal";
+  if (!(t.flags & kTargetHasRkey))
+    return "the region is not registered with the network";
+  const CmiDeviceOps *ops = deviceOps();
+  if (ops == nullptr)
+    return "this process has no device operations (CmiRegionSetDeviceOps)";
+  if (ops->allocationBase == nullptr || ops->allocationId == nullptr)
+    return "this process's device operations have no allocationBase or "
+           "allocationId, which register device memory with the network";
+  return nullptr;
 }

@@ -19,7 +19,7 @@ endif()
 # processes without +ipc (the other process's origins put and get through
 # the network: the mock's device memory is host memory, which LCI carries).
 set(_cases mixed get nocounter two_regions refcount qd sequence local_order
-    regcache flush)
+    regcache flush noreg)
 foreach(_case ${_cases})
   add_test(NAME region_device_mixed_${_case}_1proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 1
@@ -145,6 +145,15 @@ if(NOT WIN32)
     "${_refused}this process runs without \\+ipc" fallback +nordma)
   region_device_notice_test(detach_all_nordma_2proc detach_all
     "${_refused}this process runs without \\+ipc" fallback +nordma)
+  # a table without allocationBase and allocationId has no network path for
+  # device memory
+  region_device_notice_test(mixed_no_reg_ops_2proc mixed
+    "${_refused}this process runs without \\+ipc.* the network path is missing: this process's device operations have no allocationBase or allocationId"
+    fallback no_reg_ops)
+  # device memory that cannot be registered is refused, with one notice
+  region_device_notice_test(noreg_notice_2proc noreg
+    "CmiPut from process 1: device memory at [0-9a-fx]+ \\(4096 bytes\\) cannot be registered with the network: the device operations' allocationId failed for it"
+    network)
 endif()
 
 # The CUDA or HIP operations (77: no device). Single process only: a

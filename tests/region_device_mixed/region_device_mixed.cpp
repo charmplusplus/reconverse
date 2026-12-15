@@ -13,8 +13,9 @@
   can make the open fail (open_fail), the export fail (no_export, or
   past_alloc: the owner's allocation ends one byte before the region), each
   process's device keys differ (hide_device: the owner's device is not
-  visible), or the other processes' tables have no IPC members
-  (no_ipc_ops), and can hold completions back. PE p uses device
+  visible), or the other processes' tables have no IPC open and close
+  (no_ipc_ops) or no allocationBase and allocationId (no_reg_ops: no
+  network path for device memory), and can hold completions back. PE p uses device
   (process + rank) % devices, and a stream of its own (PE 0 the NULL
   stream). The argument names the case; it prints "<case> PASS" or aborts.
   Every passing case ends with the QD hook's counts, summed over the
@@ -25,7 +26,7 @@
   the process named by open_fail=N, whose opens fail; the network from
   other hosts and from that process), expect=any (any path, per process); by default ipc where the run has +ipc and none of open_fail,
   no_export, past_alloc, hide_device, no_ipc_ops and +region_device_ipc off
-  is given, fallback under +nordma, else network. Each origin checks the
+  is given, fallback under +nordma and no_reg_ops, else network. Each origin checks the
   path it took (network: its process holds no IPC mapping). An origin that
   falls back checks that a put and a get return CMI_REGION_EUNSUPPORTED,
   that nothing is in flight, and that its process holds no IPC mapping.
@@ -87,6 +88,11 @@
                CmiCounterValue that reads it complete, none in a second
                read), and one into a counter with an action (one flush
                before the action), each for a network origin only
+    noreg      one origin: device memory that the network cannot register
+               (allocationId fails, the range runs past the allocation) is
+               refused through the network, nothing in flight, and goes
+               ahead on the other paths; host memory with a stream goes
+               ahead
   device=N: every PE uses device N (native, for the cluster runs).
   no_flush: the forwarding table has no flushRemoteWrites (no flush).
  ****************************************************************/
@@ -130,7 +136,7 @@ static bool g_native = false;
 static int g_rounds = -1;
 static bool g_hostRegion = false;
 static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
-static bool g_noIpcOps = false, g_pastAlloc = false;
+static bool g_noIpcOps = false, g_pastAlloc = false, g_noRegOps = false;
 static int g_openFailNode = -1; // open_fail=N: only process N's opens fail
 static bool g_nordma = false, g_ipcOff = false, g_noFlush = false;
 static int g_regCacheMax = 1024;
@@ -178,13 +184,18 @@ static void wFlush(int dev) {
   g_flushDev = dev;
   g_base->flushRemoteWrites(dev);
 }
-// past_alloc: the allocation ends one byte before the region does, as for
-// a region over two adjacent allocations
+// past_alloc: the owner's allocation ends one byte before the region does,
+// as for a region over two adjacent allocations. t_shrink does the same on
+// this PE, and t_idFail makes allocationId fail (noreg).
+static thread_local bool t_shrink = false, t_idFail = false;
 static int wAllocationBase(const void *p, uintptr_t *base, size_t *bytes) {
   g_allocBases++;
   int rc = g_base->allocationBase(p, base, bytes);
-  if (rc == 0 && g_pastAlloc) *bytes -= 1;
+  if (rc == 0 && ((g_pastAlloc && CmiMyNode() == 0) || t_shrink)) *bytes -= 1;
   return rc;
+}
+static int wAllocationId(const void *p, uint64_t *id) {
+  return t_idFail ? -1 : g_base->allocationId(p, id);
 }
 static int wIpcGetHandle(void *h, const void *base) {
   return g_noExport ? -1 : g_base->ipcGetHandle(h, base);
@@ -1542,6 +1553,158 @@ void start() {
 }
 } // namespace fl
 
+// --------------------------------------------------------------- noreg
+namespace noreg {
+// Device memory that the network cannot register is refused, with one
+// notice, never sent unregistered. The origin (last PE) puts from a device
+// source and gets into a device destination while allocationId fails
+// (t_idFail) and while allocationBase ends the allocation one byte early
+// (t_shrink); puts from a source registered whole but one byte in, so the
+// put runs past the allocation (network only); and puts and gets normally,
+// and from host memory with a stream. Through the network the first three
+// return CMI_REGION_EUNSUPPORTED with nothing in flight; within the process
+// and through IPC every call goes ahead. The owner's counter (N = 1)
+// checks each put that went ahead and acknowledges it; the next call waits
+// for that and for the local counter.
+CmiRegion r;
+CmiCounter c;
+void *mem;
+int seen, dones;
+std::vector<unsigned char> hostSrc;
+int step, puts, ops, acks;
+bool waiting, gotData;
+void destroyed(void *) {
+  if (++dones == 2)
+    finish("device memory with no network registration is refused through "
+           "the network only");
+}
+void onPut(void *, CmiCounter) {
+  expectBytes(mem, true, seen, 0, 4096, "a put that went ahead");
+  sendOp(lastPe(), OP_ROUND, ++seen);
+}
+// whether a call the network refuses went ahead, checked against the path
+bool wentAhead(int rc, const char *what) {
+  bool net = t_o.path == PATH_NET;
+  if (rc != (net ? CMI_REGION_EUNSUPPORTED : CMI_REGION_OK))
+    fail("%s returned %d through %s", what, rc, pathName(t_o.path));
+  if (net && CmiAttachmentInFlight(t_o.att) != 0)
+    fail("%s is in flight after its refusal", what);
+  return !net;
+}
+int put(const void *src) {
+  return CmiPut(t_o.att, 0, src, 4096, nullptr, localCounter(), myStream());
+}
+int get() {
+  return CmiGet(t_o.dst, 4096, nullptr, t_o.att, 0, localCounter(),
+                myStream());
+}
+void next();
+void tryNext() {
+  if (!waiting || acks < puts || t_o.localFired < ops) return;
+  waiting = false;
+  next();
+}
+// one put or get went ahead: the next step waits for it
+void waitFor(bool isPut) {
+  puts += isPut;
+  ops++;
+  waiting = true;
+  goWhenFired(ops);
+}
+void next() {
+  bool net = t_o.path == PATH_NET, went;
+  for (;;) {
+    switch (step++) {
+    case 0:
+      fillDev(t_o.src, puts, 0, 4096);
+      t_idFail = true;
+      went = wentAhead(put(t_o.src), "a put while allocationId fails");
+      t_idFail = false;
+      if (went) return waitFor(true);
+      break;
+    case 1:
+      fillDev(t_o.src, puts, 0, 4096);
+      t_shrink = true;
+      went = wentAhead(put(t_o.src), "a put past the allocation's end");
+      t_shrink = false;
+      if (went) return waitFor(true);
+      break;
+    case 2:
+      fillDev(t_o.src, puts, 0, 4096);
+      if (put(t_o.src) != CMI_REGION_OK) fail("a put from a whole allocation");
+      return waitFor(true);
+    case 3: // the source is registered: one byte in runs past it
+      if (net && put((char *)t_o.src + 1) != CMI_REGION_EUNSUPPORTED)
+        fail("a put past a registered allocation went ahead");
+      break;
+    case 4:
+      for (size_t i = 0; i < 4096; i++) hostSrc[i] = pat(puts, 0, i);
+      if (put(hostSrc.data()) != CMI_REGION_OK)
+        fail("a put from host memory with a stream");
+      return waitFor(true);
+    case 5:
+      t_idFail = true;
+      went = wentAhead(get(), "a get while allocationId fails");
+      t_idFail = false;
+      if (went) return waitFor(false);
+      break;
+    case 6:
+      t_shrink = true;
+      went = wentAhead(get(), "a get past the allocation's end");
+      t_shrink = false;
+      if (went) return waitFor(false);
+      break;
+    case 7:
+      if (get() != CMI_REGION_OK) fail("a get into a whole allocation");
+      gotData = true;
+      return waitFor(false);
+    default:
+      if (gotData) expectBytes(t_o.dst, true, puts - 1, 0, 4096, "the get");
+      if (puts != (net ? 2 : 4))
+        fail("%d puts went ahead through %s", puts, pathName(t_o.path));
+      CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DETACHED, 0, puts); },
+                      nullptr);
+      return;
+    }
+  }
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START: // origin
+    t_o.att = CmiAttachTarget(&m->t);
+    t_o.src = devAlloc(4096);
+    t_o.dst = devAlloc(4096);
+    hostSrc.assign(4096, 0);
+    t_o.able = true;
+    t_o.path = myPath(true);
+    checkPath(true);
+    next();
+    break;
+  case OP_ROUND: // origin: the owner checked a put
+    acks = m->round;
+    tryNext();
+    break;
+  case OP_GO: // origin: the local counter caught up
+    tryNext();
+    break;
+  case OP_DETACHED: // owner
+    if (seen != m->a) fail("the owner saw %d puts, the origin made %d", seen,
+                           m->a);
+    CmiRegionDestroy(r, 0, destroyed, nullptr);
+    CmiCounterDestroy(c, 0, destroyed, nullptr);
+    break;
+  }
+}
+void start() {
+  mem = CmiRegionAlloc(4096, CMI_MEM_DEVICE, t_dev, 0, &r);
+  c = CmiCounterCreate(1, CmiCounterActionFn(onPut, nullptr),
+                       CMI_COUNTER_AUTO_REARM);
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  send(lastPe(), m);
+}
+} // namespace noreg
+
 // ----------------------------------------------------------------- main
 static void (*g_start)() = nullptr;
 
@@ -1555,10 +1718,12 @@ static CmiStartFn mymain(int argc, char **argv) {
               g_devices);
     CmiRegionSetQdHook(qdHook);
     if (g_noIpcOps && CmiMyNode() != 0) {
-      g_ops.allocationBase = nullptr;
-      g_ops.ipcGetHandle = nullptr;
       g_ops.ipcOpen = nullptr;
       g_ops.ipcClose = nullptr;
+    }
+    if (g_noRegOps && CmiMyNode() != 0) {
+      g_ops.allocationBase = nullptr;
+      g_ops.allocationId = nullptr;
     }
     CmiRegionSetDeviceOps(&g_ops);
     if (g_expect == EXPECT_DEFAULT)
@@ -1566,7 +1731,7 @@ static CmiStartFn mymain(int argc, char **argv) {
                          !g_hideDevice && !g_noIpcOps && !g_pastAlloc &&
                          !g_ipcOff
                      ? EXPECT_IPC
-                 : g_nordma ? EXPECT_FALLBACK
+                 : g_nordma || g_noRegOps ? EXPECT_FALLBACK
                             : EXPECT_NETWORK;
   }
   CmiNodeBarrier();
@@ -1603,6 +1768,7 @@ static const Case kCases[] = {
     {"local_order", lorder::start, lorder::on},
     {"regcache", regc::start, regc::on},
     {"flush", fl::start, fl::on},
+    {"noreg", noreg::start, noreg::on},
 };
 
 int main(int argc, char **argv) {
@@ -1635,6 +1801,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "expect=any") == 0) g_expect = EXPECT_ANY;
     if (strcmp(argv[i], "no_ipc_ops") == 0) g_noIpcOps = true;
     if (strcmp(argv[i], "past_alloc") == 0) g_pastAlloc = true;
+    if (strcmp(argv[i], "no_reg_ops") == 0) g_noRegOps = true;
     for (const Case &c : kCases)
       if (g_start == nullptr && strcmp(argv[i], c.name) == 0) {
         g_mode = c.name;
@@ -1664,6 +1831,7 @@ int main(int argc, char **argv) {
   g_ops.ipcOpen = wIpcOpen;
   g_ops.ipcGetHandle = wIpcGetHandle;
   g_ops.allocationBase = wAllocationBase;
+  g_ops.allocationId = g_base->allocationId ? wAllocationId : nullptr;
   g_ops.deviceKey = wDeviceKey;
   g_ops.onComplete = wOnComplete;
   g_ops.flushRemoteWrites =
