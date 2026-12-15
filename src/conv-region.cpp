@@ -380,8 +380,10 @@ void runAction(CmiCounterRec *c, const CmiCounterAction &a, uint32_t round) {
 
 // The GPUDirect flush, on the owner PE: once per device whose network
 // writes into this counter's device regions arrived since the last flush.
-// The round's decrements ordered the bits before this exchange.
+// The round's decrements ordered the bits before this exchange; a host
+// counter's firing costs one relaxed load.
 void flushPending(CounterLine *L) {
+  if (L->devPending.load(std::memory_order_relaxed) == 0) return;
   uint32_t p = L->devPending.exchange(0, std::memory_order_acquire);
   if (p == 0) return;
   const CmiDeviceOps *ops = deviceOps();
@@ -801,7 +803,7 @@ void contributeArrived(CounterLine *L, const char *call) {
 void counterSignalHandler(void *, int destRank, uint16_t signal, int, size_t) {
   CounterLine *L = arrivedLine(destRank, signal, nullptr, "CmiPut");
   uint32_t m = L->devMask.load(std::memory_order_relaxed);
-  if (m != 0) L->devPending.fetch_or(m, std::memory_order_relaxed);
+  if (m != 0) L->devPending.fetch_or(m, std::memory_order_release);
   contributeArrived(L, "CmiPut");
 }
 
@@ -949,7 +951,7 @@ void getDone(GetCtx *ctx) {
   // the network wrote dst: local's firing flushes its device
   if (ctx->flushBits != 0 && ctx->local != nullptr)
     ctx->local->line->devPending.fetch_or(ctx->flushBits,
-                                          std::memory_order_relaxed);
+                                          std::memory_order_release);
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiGet");
   qdCount(0, 1);
   ctx->handle->inFlight.fetch_sub(1, std::memory_order_release);
@@ -1360,9 +1362,7 @@ void CmiCounterRearm(CmiCounter c, int32_t n) {
 // flushed when its owner PE reads the round complete.
 int32_t CmiCounterValue(CmiCounter c) {
   int32_t v = c->line->word.load(std::memory_order_acquire);
-  if (v <= 0 && c->action.kind == CMI_ACTION_NONE &&
-      c->line->devPending.load(std::memory_order_relaxed) != 0)
-    flushPending(c->line);
+  if (v <= 0 && c->action.kind == CMI_ACTION_NONE) flushPending(c->line);
   return v;
 }
 

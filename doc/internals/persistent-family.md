@@ -864,15 +864,18 @@ once per firing, before the action:
   `devPending` holds the bits of writes that arrived and were not flushed.
   `newCounter` resets both.
 - At a network arrival, `counterSignalHandler` ORs `devMask` into
-  `devPending` (one relaxed load on the host path) before the decrement. A
-  device get with a local counter sets the destination's bit on `local`'s
-  line in `getDone`, before its decrement. The decrement (acq_rel) and the
-  firing's queue order the bits before the firing.
-- `fireHandler`, once the counter is live and before `runAction`, exchanges
-  `devPending` with 0 and calls `flushRemoteWrites` once per set bit
-  (`flushPending`). A counter with no action is flushed in `CmiCounterValue`
-  when it returns at most 0 with bits set: such a counter is read on its
-  owner PE before device work uses the data (the header says so).
+  `devPending` (a release `fetch_or`; one relaxed load on the host path)
+  before the decrement. A device get with a local counter sets the
+  destination's bit on `local`'s line in `getDone`, before its decrement.
+  The decrement (acq_rel) and the firing's queue order the bits before the
+  firing.
+- `fireHandler`, once the counter is live and before `runAction`, loads
+  `devPending` (relaxed; a host counter's firing stops there) and, when it
+  is not 0, exchanges it with 0 (acquire) and calls `flushRemoteWrites`
+  once per set bit (`flushPending`). A counter with no action is flushed
+  in `CmiCounterValue` when it returns at most 0 with bits set: such a
+  counter is read on its owner PE before device work uses the data (the
+  header says so).
 - Contributions through IPC copies and copies within the process set
   nothing: their completion is an observed copy (G2's ordering argument).
   A put without a counter is never flushed: no firing follows it, and
