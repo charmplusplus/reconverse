@@ -56,6 +56,10 @@ enum Path {
   kPathGetArena,
   kPathPutXpmem,     // a host peer's copy through an xpmem attachment
   kPathGetXpmem,
+  kPathPutDeviceIpc, // a host peer's device copy through an IPC mapping
+  kPathGetDeviceIpc,
+  kPathPutDeviceArena, // a host peer's device copy into the region arena
+  kPathGetDeviceArena,
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
@@ -313,10 +317,12 @@ inline void contribute(CounterLine *L, int32_t k, const char *call,
 // before the decrement, for the reason contribute reads the message first.
 // A line is on the list at most once: it fires again only after a re-arm,
 // which is legal only once the round's handler has started, after the take.
+// k is the contribution's weight (a batch of device copies, design 5.3 (b)).
 inline void contributePeer(CounterLine *L, std::atomic<uint32_t> *fired,
-                           const CmiTarget &t, const char *call) {
+                           const CmiTarget &t, const char *call,
+                           int32_t k = 1) {
   bool action = (L->flags.load(std::memory_order_relaxed) & kLineHasAction) != 0;
-  if (!decrement(L, 1, call, true, t.ownerPe) || !action) return;
+  if (!decrement(L, k, call, true, t.ownerPe) || !action) return;
   uint32_t prev = fired->load(std::memory_order_relaxed);
   do {
     L->firedNext.store(prev, std::memory_order_relaxed);
@@ -335,6 +341,12 @@ inline void contributeLocal(CmiCounter local, const char *call) {
 void cmi_region::contributeHere(CounterLine *L, int32_t k, const char *call,
                                 bool checked) {
   contribute(L, k, call, checked);
+}
+
+void cmi_region::contributePeerK(CounterLine *L, int32_t k,
+                                 std::atomic<uint32_t> *fired,
+                                 const CmiTarget &t, const char *call) {
+  contributePeer(L, fired, t, call, k);
 }
 
 namespace {
@@ -1791,6 +1803,24 @@ void showPath(Path path, size_t bytes, const CmiTarget &t) {
     CmiPrintf("Reconverse> regions: a %zu-byte CmiGet from process %d reads "
               "through xpmem\n", bytes, t.ownerNode);
     break;
+  case kPathPutDeviceIpc:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiPut to process %d "
+              "copies through a CUDA or HIP IPC mapping\n", bytes, t.ownerNode);
+    break;
+  case kPathGetDeviceIpc:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiGet from process %d "
+              "copies through a CUDA or HIP IPC mapping\n", bytes, t.ownerNode);
+    break;
+  case kPathPutDeviceArena:
+    CmiPrintf("Reconverse> regions: a %zu-byte CmiPut with a stream to process "
+              "%d copies on the stream into the region arena\n", bytes,
+              t.ownerNode);
+    break;
+  case kPathGetDeviceArena:
+    CmiPrintf("Reconverse> regions: a %zu-byte CmiGet with a stream from "
+              "process %d copies on the stream from the region arena\n", bytes,
+              t.ownerNode);
+    break;
   default:
     break;
   }
@@ -1861,24 +1891,43 @@ void putSameHost(CmiAttachmentRec *a, size_t offset, const void *src,
   if (local != nullptr) contributeLocal(local, "CmiPut");
 }
 
-// A device put or get within the owner's process (design 8.2): checked as
-// one within the process is, then issued on stream; its counter and local
-// are decremented at its batch's completion (conv-region-device.cpp). Until
-// then it is in flight on the handle and on the registration, so that a
-// detach notice waits for it, and created for QD.
+// A device put or get (design 8.2): checked as one within the process is,
+// or, from a host peer (peer), as one through shared memory is (putSameHost),
+// then issued on stream; its counter and local are decremented at its
+// batch's completion (conv-region-device.cpp), a host peer's through the
+// owner's area. Until then it is in flight on the handle and on the
+// registration, so that a detach notice waits for it (and the registration's
+// IPC mapping stays open), and created for QD. A host peer's put without a
+// counter is counted on the handle for the notice, as through shared memory.
 void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
                     size_t bytes, bool put, CmiCounter local, void *stream,
-                    const char *call) {
+                    const char *call, bool peer = false) {
   const CmiTarget &t = a->target;
   needDeviceOps(call);
   CmiAttachRec *rec = beginRemote(a, call);
-  liveRegionHere(t, call);
   bool hasCounter = put && (t.flags & kTargetHasCounter) != 0;
-  CounterLine *L = hasCounter ? liveLine(a, counted(a), call) : nullptr;
-  qdIssued(t, hasCounter, local);
+  CounterLine *L = nullptr;
+  if (peer) {
+    if (put) {
+      Path path = a->peerData == kDataDeviceIpc ? kPathPutDeviceIpc
+                                                : kPathPutDeviceArena;
+      showPath(path, bytes, t);
+    } else {
+      showPath(a->peerData == kDataDeviceIpc ? kPathGetDeviceIpc
+                                             : kPathGetDeviceArena,
+               bytes, t);
+    }
+    uint64_t k = put ? counted(a) : 0;
+    checkRegionSlot(a->peerSlot, t, call);
+    if (hasCounter) L = checkLine(a->peerLine, t, k, call);
+  } else {
+    liveRegionHere(t, call);
+    if (hasCounter) L = liveLine(a, counted(a), call);
+  }
+  qdIssued(t, hasCounter, local, peer);
   qdCount(1, 0);
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
-  deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put});
+  deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put, peer});
 }
 
 #if CMI_REGION_CHECKS
@@ -1910,6 +1959,16 @@ bool sameHostPut(const CmiAttachmentRec *a) {
          (!(a->target.flags & kTargetHasCounter) || a->peerLine != nullptr);
 }
 
+// Whether a host peer's device put or get (a device region, or a stream)
+// goes through shared memory: a device region through the registration's
+// IPC mapping, or a host region in the region arena. An xpmem attachment is
+// not used with a stream: a detach removes it while a copy on the stream
+// may still read or write through it.
+bool sameHostDevice(const CmiAttachmentRec *a, bool put) {
+  if (a->peerData != kDataDeviceIpc && a->peerData != kDataArena) return false;
+  return put ? sameHostPut(a) : sameHostData(a);
+}
+
 } // namespace
 
 CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
@@ -1920,13 +1979,15 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
-  if (srcLayout != nullptr || (device && !isLocal(tg)))
+  bool peer = device && !isLocal(tg);
+  if (srcLayout != nullptr || (peer && !sameHostDevice(a, true)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
   if (device) {
-    deviceTransfer(a, (char *)(uintptr_t)tg.pieceAddr + offset, src, bytes,
-                   true, local, stream, "CmiPut");
+    char *dst = peer ? a->peerPiece : (char *)(uintptr_t)tg.pieceAddr;
+    deviceTransfer(a, dst + offset, src, bytes, true, local, stream, "CmiPut",
+                   peer);
     return CMI_REGION_OK;
   }
 #if CMI_REGION_CHECKS
@@ -1962,13 +2023,15 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
-  if (dstLayout != nullptr || (device && !isLocal(tg)))
+  bool peer = device && !isLocal(tg);
+  if (dstLayout != nullptr || (peer && !sameHostDevice(a, false)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
   if (device) {
-    deviceTransfer(a, dst, (const char *)(uintptr_t)tg.pieceAddr + offset,
-                   bytes, false, local, stream, "CmiGet");
+    const char *src = peer ? a->peerPiece : (const char *)(uintptr_t)tg.pieceAddr;
+    deviceTransfer(a, dst, src + offset, bytes, false, local, stream, "CmiGet",
+                   peer);
     return CMI_REGION_OK;
   }
 #if CMI_REGION_CHECKS

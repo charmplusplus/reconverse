@@ -57,23 +57,54 @@ void contributeRuns(std::vector<std::pair<CounterLine *, bool>> &v,
   }
 }
 
+// The same for host peers' lines, through the owner's area: one decrement
+// of weight k per line, and one push onto the owner PE's fired list when it
+// completes the round. v holds (line, handle) pairs; a line's handles all
+// name the same counter and owner PE.
+void contributePeerRuns(std::vector<std::pair<CounterLine *, CmiAttachmentRec *>> &v) {
+  std::sort(v.begin(), v.end());
+  for (size_t i = 0; i < v.size();) {
+    size_t j = i;
+    while (j < v.size() && v[j].first == v[i].first) j++;
+    contributePeerK(v[i].first, (int32_t)(j - i), v[i].second->peerFired,
+                    v[i].second->target, "CmiPut");
+    i = j;
+  }
+}
+
 // The completion of one batch, on the PE that issued it: each copy's
-// region and counter are checked against its target's generations; each
-// counter is decremented once by the number of the batch's puts it
-// received (design 5.3 (a) with weight k), then each local counter; then
-// each copy ends on its handle and registration (as putLocalDone does), and
-// QD processes the copies.
+// region and counter are checked against its target's generations (a host
+// peer's through the owner's area); each counter is decremented once by the
+// number of the batch's puts it received (design 5.3 (a) and (b) with weight
+// k), and each host peer's region slot counts its puts without a counter;
+// then each local counter; then each copy ends on its handle and
+// registration (as putLocalDone does), and QD processes the copies.
 void batchDone(void *arg) {
   Batch *b = static_cast<Batch *>(arg);
   std::vector<std::pair<CounterLine *, bool>> lines, locals;
+  std::vector<std::pair<CounterLine *, CmiAttachmentRec *>> peerLines;
+  std::vector<RegionSlot *> peerSlots;
   for (const DeviceCopy &c : b->copies) {
     checkLiveAtCompletion(c.handle->target, c.line,
                           c.peer ? c.handle->peerSlot : nullptr,
                           c.put ? "CmiPut" : "CmiGet");
-    if (c.line != nullptr) lines.push_back({c.line, true});
+    if (c.line != nullptr) {
+      if (c.peer) peerLines.push_back({c.line, c.handle});
+      else lines.push_back({c.line, true});
+    } else if (c.peer && c.put) {
+      peerSlots.push_back(c.handle->peerSlot);
+    }
     if (c.local != nullptr) locals.push_back({c.local->line, c.put});
   }
   contributeRuns(lines, true);
+  contributePeerRuns(peerLines);
+  std::sort(peerSlots.begin(), peerSlots.end());
+  for (size_t i = 0; i < peerSlots.size();) {
+    size_t j = i;
+    while (j < peerSlots.size() && peerSlots[j] == peerSlots[i]) j++;
+    peerSlots[i]->landed.fetch_add(j - i, std::memory_order_release);
+    i = j;
+  }
   contributeRuns(locals, false);
   for (const DeviceCopy &c : b->copies) {
     c.handle->inFlight.fetch_sub(1, std::memory_order_release);
