@@ -146,6 +146,9 @@ set `LCT_PMI_BACKEND=local`.
 - **`+put_message_max_bytes <num>`**: a `CmiPut` to another process of at most this many bytes travels as one message carrying the data and the signal, a larger one as a put with signal. Default 0 where the put with signal is one network operation (InfiniBand, cxi with native `fi_writedata`), and, where LCI emulates it with a write and a message (cxi otherwise), the most data whose message, with its 72-byte header, fits the backend's eager limit (LCI's buffer-copy size; 8044 bytes for 8116): there a put that fits one eager message is quicker as that message.
 - **`+region_arena_bytes <num>`**: with `+ipc`, where the process shares its host with another, `CmiRegionAlloc` takes regions from a shared-memory arena of this many bytes of address space, which the host's other processes map and copy into directly; pages are allocated when first touched (on Linux, reserved in `/dev/shm` when the region is allocated). Default 256 MiB; 0 for no arena. A region that does not fit, or whose memory `/dev/shm` cannot hold, is ordinary memory, which those processes reach through the network. See [Regions and counters](#regions-and-counters-conv-regionh).
 - **`+region_verbose`**: say how a `CmiPut`, `CmiGet` or `CmiSignal` to another process travels, the first time each way is used, and every time a shared-memory way is not used where it could have been (without it, each kind of such failure is reported once, in every build).
+- **`+region_device_ipc on|off`**: with `+ipc`, whether a device put or get from a process of the owner's host copies through a CUDA or HIP IPC mapping (on, the default) or goes through the network (off, for comparisons).
+- **`+region_device_flush auto|off`**: whether a counter fed by network writes into device memory flushes the device's GPUDirect writes before its action (auto, the default: where the GPU reports it does not order them). Off is for measuring the flush's cost; device work may then read stale data.
+- **`+region_device_reg_cache <num>`**: the network registrations of device allocations used as sources of device puts and destinations of device gets that a process keeps, one per allocation; beyond this the least recently used one with nothing in flight is deregistered. Default 1024.
 - **`+region_destroy_report_s <seconds>`**: a `CmiRegionDestroy` or `CmiCounterDestroy` still waiting after this long prints one line to stderr saying what it waits for (a process that has not detached, contributions that have not landed, regions not yet destroyed). Default 30; 0 turns it off.
 - **`+msg_free_history <N>`**: in builds with error checking (`RECONVERSE_ERROR_CHECKING`), each PE holds the last N messages it freed out of reuse (default 64; 1 to 65536; a message over 64 KiB is not held) and records where each was freed, so that a duplicate free of one aborts with the stack of the first free as well as its own. Without the option those builds still abort on a duplicate free, and on sending a freed message or receiving a freed shared-memory (IPC) block, while the message is among the last 64 its PE freed. Production builds have neither and leave the option in argv. See [Duplicate frees of messages](doc/internals/message-free-checks.md).
 - **`+randomized_msgq`**: run messages in a uniformly random order, for shaking out message-order races. See [Randomized message order](#randomized-message-order-randomized_msgq). Cannot be combined with `+old-scheduler`.
@@ -476,8 +479,9 @@ none). The header documents each call; the implementation is described in
 [doc/internals/persistent-family.md](doc/internals/persistent-family.md), and
 the design in charm's `doc/persistent-family-design.md`.
 
-Device memory works within the owner's process, and from the other
-processes of its host with `+ipc`. A region of kind
+Device memory works within the owner's process, from the other processes
+of its host with `+ipc`, and from any other process through the network. A
+region of kind
 `CMI_MEM_DEVICE` (from `CmiRegionCreate` on device memory, or
 `CmiRegionAlloc`) needs a table of device operations installed with
 `CmiRegionSetDeviceOps`: Charm++ installs one built on HAPI, a Converse
@@ -499,9 +503,17 @@ out of a device region through a CUDA or HIP IPC mapping of the owner's
 allocation, opened at its first attachment and closed when its detach notice
 is sent; the owner's device must be visible to it, so launch with every GPU
 of the node visible to each process (check `CUDA_VISIBLE_DEVICES` or
-`ROCR_VISIBLE_DEVICES` in each task: Slurm's GPU binding can hide them). Everywhere
-else a device put or get to another process returns
-`CMI_REGION_EUNSUPPORTED`, with one notice per process saying why.
+`ROCR_VISIBLE_DEVICES` in each task: Slurm's GPU binding can hide them).
+Every other device put or get to another process goes through the network:
+a put with signal or a one-sided get, issued from the calling PE's scheduler
+once the work queued on its stream has completed. A process of the owner's
+host that cannot use the IPC mapping says once why it uses the network. A
+counter whose round received such a write into device memory flushes the
+device's GPUDirect writes before its action runs (where the GPU does not
+order them itself); a counter with no action is flushed when its owner PE's
+`CmiCounterValue` finds the round complete. Where the network has no
+one-sided transfers (`+nordma`), and for a host region with a stream, a
+device put or get to another process returns `CMI_REGION_EUNSUPPORTED`.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`

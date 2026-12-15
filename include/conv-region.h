@@ -345,7 +345,10 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags);
    completions count toward its next round in every build. */
 void CmiCounterRearm(CmiCounter c, int32_t n);
 /* Contributions still expected in the armed round; 0 or less once it is
-   complete (an acquire load). */
+   complete (an acquire load). For a counter with no action that network
+   writes into device memory feed, the call on its owner PE that finds the
+   round complete also flushes them (see "Device memory"): read such a
+   counter on its owner PE before device work uses the data. */
 int32_t CmiCounterValue(CmiCounter c);
 /* Completes once every process attached to it has detached, every
    contribution their notices report has landed, and every region it was
@@ -560,10 +563,13 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    completed (see "Device memory" below). stream must not be destroyed
    before that iteration. Error-checking builds abort on
    device memory as src of a put that is not a device put. A device put
-   goes ahead within the owner's process, and from a host peer into a
-   device region through its IPC mapping (see "Device memory" below).
-   Every other device put to another
-   process, a host region with a stream among them, returns
+   goes ahead within the owner's process, from a host peer into a device
+   region through its IPC mapping, and from any other process into a device
+   region through the network, as a put with signal issued from this PE's
+   scheduler once the work queued on stream has completed (see "Device
+   memory" below); src is read until local's decrement. Where the network
+   has no put with signal or no one-sided transfers (+nordma), and for a
+   host region with a stream, a device put to another process returns
    CMI_REGION_EUNSUPPORTED.
    When src may be reused: local, if not NULL, is a counter of this process
    decremented once src may be overwritten; a completion that comes before
@@ -584,8 +590,12 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
    through shared memory, and for 0 bytes, before CmiGet returns, except for
    a device get). The target's counter is not touched. A device get (from a
    device region, or with a stream) copies on stream and decrements local
-   once the copy has completed, as a device put does, and returns
-   CMI_REGION_EUNSUPPORTED where a device put would. Error-checking builds
+   once the copy has completed, as a device put does; from another process
+   without the IPC path it is a one-sided get through the network, issued
+   once the work queued on stream has completed, and local is decremented
+   once the data is in dst. It returns CMI_REGION_EUNSUPPORTED where the
+   network has no one-sided transfers, and for a host region with a stream
+   from another process. Error-checking builds
    abort on device memory as dst of a get that is not a device get. */
 CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                                   const CmiLayout *dstLayout, CmiAttachment a,
@@ -666,9 +676,22 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    notice is sent; the copy is issued and completed as within the owner's
    process, and its completion decrements the counter through the shared
    counter area. Without +ipc, from another host, when the owner's device
-   is not visible here, or when the open fails, the attachment takes no
-   device path: its device puts and gets return CMI_REGION_EUNSUPPORTED,
-   with one notice per process.
+   is not visible here, when the open fails, and under +region_device_ipc
+   off, it goes through the network: a put with signal into the owner's
+   device region (registered with the network, GPUDirect) or a one-sided
+   get from it, entered in the batch below with a 0-byte copyAsync and
+   issued from this PE's scheduler at the batch's completion, so after the
+   work queued on the stream; the source (get: destination) is registered
+   once per allocation (CmiRegionDeviceRegistrations). A host peer that
+   uses the network prints one notice saying why. On the owner, a counter
+   whose round received such a write runs flushRemoteWrites for the
+   region's device once before its action (a counter with no action: in
+   CmiCounterValue, on its owner PE, when it reads the round complete), so
+   device work the action issues sees the data; a get's local counter does
+   the same for the destination's device. A put without a counter is never
+   flushed: device work sees its data after a firing of a counter named
+   with the region. Where the network has no one-sided transfers, such
+   device puts and gets return CMI_REGION_EUNSUPPORTED, with one notice.
    CmiPut and CmiGet issue a device copy with copyAsync on the caller's
    stream before they return, and abort if it fails. The completions are
    batched: a PE's device puts and gets on one stream of one device (the
