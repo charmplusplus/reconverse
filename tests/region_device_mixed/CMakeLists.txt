@@ -19,7 +19,7 @@ endif()
 # processes without +ipc (the other process's origins put and get through
 # the network: the mock's device memory is host memory, which LCI carries).
 set(_cases mixed get nocounter two_regions refcount qd sequence local_order
-    regcache flush noreg move)
+    regcache flush noreg move stream_after)
 foreach(_case ${_cases})
   add_test(NAME region_device_mixed_${_case}_1proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 1

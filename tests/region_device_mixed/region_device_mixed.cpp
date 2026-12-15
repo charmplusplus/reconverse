@@ -92,6 +92,11 @@
                destroys the region and moves the counter: the move
                flushes the network writes, and the region's destroy
                flushes again before its done callback
+    stream_after  one origin, under the mock only: a copy queued on the
+               stream after a get reads the get's data within the process
+               and through IPC, and the old dst through the network; an
+               overwrite of src queued after a put (forbidden before local's
+               decrement) reaches the owner only through the network
     noreg      one origin: device memory that the network cannot register
                (allocationId fails, the range runs past the allocation) is
                refused through the network, nothing in flight, and goes
@@ -1804,6 +1809,109 @@ void start() {
 }
 } // namespace noreg
 
+// --------------------------------------------------------- stream_after
+namespace sa {
+// Work the handler queues on the stream after a device put or get (the
+// mock: every copy and completion of a PE runs in issue order, so this is
+// deterministic). Within the process and through IPC the transfer's copy
+// is queued at the call, before that work; through the network the
+// transfer is issued at the batch's completion, after it. The origin (last
+// PE) gets piece 0 (pattern (0, 0)) into dst, which held (9, 9), and then
+// copies dst to the host on the same stream: the copy reads the get's data,
+// or through the network the old dst. It then fills src on the stream
+// with (1, 0), puts it into piece 1 (counter N = 1), and overwrites src on
+// the stream with (2, 0) at once, which the header forbids before local's
+// decrement: the owner finds (1, 0), or through the network (2, 0).
+CmiRegion r;
+CmiCounter c;
+void *mem;
+int dones;
+std::vector<unsigned char> hostCopy, fill, junk;
+void destroyed(void *) {
+  if (++dones == 2)
+    finish("work queued after a put or get ran in each path's order");
+}
+bool net(int node) { return expectedPath(node) == PATH_NET; }
+void fillHost(std::vector<unsigned char> &v, int round) {
+  v.resize(4096);
+  for (size_t i = 0; i < 4096; i++) v[i] = pat(round, 0, i);
+}
+void onPut(void *, CmiCounter) {
+  expectBytes((char *)mem + 4096, true, net(CmiNodeOf(lastPe())) ? 2 : 1, 0,
+              4096, "the piece written by a put whose src was overwritten");
+  sendOp(lastPe(), OP_FINISH);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START: { // origin
+    CmiTarget both[2] = {m->t, m->t2};
+    CmiAttachment out[2];
+    CmiAttachTargets(both, 2, out);
+    t_o.att = out[0];
+    t_o.att2 = out[1];
+    t_o.able = true;
+    t_o.src = devAlloc(4096);
+    t_o.dst = devAlloc(4096);
+    std::vector<unsigned char> old(4096);
+    for (size_t i = 0; i < 4096; i++) old[i] = pat(9, 9, i);
+    devCopy(t_o.dst, old.data(), 4096);
+    hostCopy.assign(4096, 0);
+    if (CmiGet(t_o.dst, 4096, nullptr, t_o.att, 0, localCounter(),
+               myStream()) != CMI_REGION_OK)
+      fail("stream_after needs a device path");
+    if (g_ops.copyAsync(hostCopy.data(), t_o.dst, 4096, myStream()) < 0)
+      fail("the copy after the get");
+    t_o.path = myPath(true);
+    checkPath(true);
+    goWhenFired(1);
+    break;
+  }
+  case OP_GO: // origin: the get's local fired
+    if (t_o.localFired == 1) {
+      for (size_t i = 0; i < 4096; i++) {
+        unsigned char want = t_o.path == PATH_NET ? pat(9, 9, i) : pat(0, 0, i);
+        if (hostCopy[i] != want)
+          fail("the copy queued after the get through %s: byte %zu is %d, "
+               "expected %d", pathName(t_o.path), i, hostCopy[i], want);
+      }
+      expectBytes(t_o.dst, true, 0, 0, 4096, "dst once local fired");
+      fillHost(fill, 1);
+      fillHost(junk, 2);
+      if (g_ops.copyAsync(t_o.src, fill.data(), 4096, myStream()) < 0 ||
+          CmiPut(t_o.att2, 0, t_o.src, 4096, nullptr, localCounter(),
+                 myStream()) != CMI_REGION_OK ||
+          g_ops.copyAsync(t_o.src, junk.data(), 4096, myStream()) < 0)
+        fail("the fill, the put or the overwrite");
+    } else {
+      CmiAttachment v[2] = {t_o.att, t_o.att2};
+      CmiDetachTargets(v, 2, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
+    }
+    break;
+  case OP_FINISH: // origin: the owner checked the put
+    goWhenFired(2);
+    break;
+  case OP_DETACHED:
+    CmiRegionDestroy(r, 0, destroyed, nullptr);
+    CmiCounterDestroy(c, 0, destroyed, nullptr);
+    break;
+  }
+}
+void start() {
+  if (g_native) fail("stream_after checks the mock's order");
+  mem = CmiRegionAlloc(2 * 4096, CMI_MEM_DEVICE, t_dev, 0, &r);
+  CmiRegionAddPiece(r, 0, 4096, nullptr, 0);
+  CmiRegionAddPiece(r, 4096, 4096, nullptr, 0);
+  std::vector<unsigned char> h(4096);
+  for (size_t i = 0; i < 4096; i++) h[i] = pat(0, 0, i);
+  devCopy(mem, h.data(), 4096);
+  c = CmiCounterCreate(1, CmiCounterActionFn(onPut, nullptr), 0);
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, 0, nullptr);
+  m->t2 = CmiTargetMake(r, 1, c);
+  send(lastPe(), m);
+}
+} // namespace sa
+
 // ----------------------------------------------------------------- main
 static void (*g_start)() = nullptr;
 
@@ -1869,6 +1977,7 @@ static const Case kCases[] = {
     {"flush", fl::start, fl::on},
     {"noreg", noreg::start, noreg::on},
     {"move", mv::start, mv::on},
+    {"stream_after", sa::start, sa::on},
 };
 
 int main(int argc, char **argv) {
