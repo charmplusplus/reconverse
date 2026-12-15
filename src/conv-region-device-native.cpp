@@ -260,9 +260,16 @@ void *nativeIpcOpen(const void *handle64) {
   return p;
 }
 
+// A failed close should not happen; it is printed every time (the Delta
+// and Frontier scripts fail a run that prints it).
 void nativeIpcClose(void *mapped) {
-  if (GPU(IpcCloseMemHandle)(mapped) != GPU(Success))
-    (void)GPU(GetLastError)();
+  GpuError e = GPU(IpcCloseMemHandle)(mapped);
+  if (e == GPU(Success)) return;
+  (void)GPU(GetLastError)();
+  int d = -1;
+  (void)GPU(GetDevice)(&d);
+  CmiPrintf("regions: an IPC close failed on PE %d (device %d): %s\n",
+            CmiMyPe(), d, GPU(GetErrorString)(e));
 }
 
 // 64-bit FNV-1a of the device's UUID, kept per device: the properties call
