@@ -2,9 +2,10 @@
   Device regions with origins in every locality (conv-region.h, "Device
   memory"): PE 0 owns the regions and counters, and the origins are PE 0,
   the other PEs of its process, and the PEs of the other processes, which
-  reach a device region through a CUDA or HIP IPC mapping (+ipc) or, where
-  they cannot, get CMI_REGION_EUNSUPPORTED from every device put and get
-  (the fallback until device transfers over the network exist).
+  reach a device region through a CUDA or HIP IPC mapping (+ipc) or through
+  the network (a put with signal or an RDMA get, issued once the stream's
+  work has completed), or, where neither exists (+nordma), get
+  CMI_REGION_EUNSUPPORTED from every device put and get (the fallback).
 
   Runs under the mock device operations (CmiDeviceOpsMock), or, with the
   argument `native`, under CmiDeviceOpsNative in a CUDA or HIP build. The
@@ -19,13 +20,19 @@
   Every passing case ends with the QD hook's counts, summed over the
   processes, balanced.
 
-  Whether origins in other processes take the IPC path: expect=ipc,
-  expect=fallback, expect=any (either, per process; for two hosts), or by
-  default ipc where the run has +ipc and none of open_fail, no_export,
-  past_alloc, hide_device and no_ipc_ops is given, else fallback. An origin
-  that falls back checks that a put and a get return
-  CMI_REGION_EUNSUPPORTED, that nothing is in flight, and that its process
-  holds no IPC mapping.
+  The path origins in other processes take: expect=ipc, expect=network,
+  expect=fallback, expect=mixed_paths (IPC, except the process named by
+  open_fail=N, whose opens fail: network), expect=any (any path, per
+  process); by default ipc where the run has +ipc and none of open_fail,
+  no_export, past_alloc, hide_device, no_ipc_ops and +region_device_ipc off
+  is given, fallback under +nordma, else network. Each origin checks the
+  path it took (network: its process holds no IPC mapping). An origin that
+  falls back checks that a put and a get return CMI_REGION_EUNSUPPORTED,
+  that nothing is in flight, and that its process holds no IPC mapping.
+  The table also counts flushRemoteWrites: where a counter's round had a
+  contribution through the network, its firing flushed the region's device
+  once (none under +region_device_flush off, and none for rounds fed only
+  by copies within the process or through IPC).
 
     mixed      a piece per PE and one counter: every origin that has a path
                puts into its piece every round from device memory, 1 byte
@@ -60,9 +67,27 @@
     qd         a counter with no action, fed by every origin's put; QD
                counts each device copy from issue to completion
     sequence   E3's stress: an origin of the last process puts round r
-               into a 1 MiB piece, every 32-bit word r, rounds= times; the
-               owner's action reads the piece back (native: on a stream of
-               its own) and fails on any word that is not r
+               into a piece of bytes= (default 1 MiB), every 64-bit word r,
+               rounds= times; native with a kernel (a CUDA or HIP build):
+               the origin's source is written by a kernel on the put's own
+               stream, and the owner's action runs a kernel that counts the
+               words that are not r; otherwise host loops. Fails on any
+               word that is not r
+    local_order  an origin of the last process puts round r, sizes 1 B to
+               64 KiB, with a local counter whose action overwrites the
+               source at once; the owner's action finds round r's bytes,
+               never the overwrite; the next put waits for the local
+    regcache   an origin of the last process puts from a source twice (one
+               registration: one allocationBase call), frees it and puts
+               from a new allocation (registered again), then, with
+               +region_device_reg_cache 2, from three live sources and the
+               first again (evicted: registered again); at most 2 kept
+    flush      one origin: a put without a counter (no flush), a put into a
+               counter with no action (one flush, in the owner's
+               CmiCounterValue that reads it complete, none in a second
+               read), and one into a counter with an action (one flush
+               before the action), each for a network origin only
+  device=N: every PE uses device N (native, for the cluster runs).
  ****************************************************************/
 
 #include <algorithm>
@@ -88,14 +113,38 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#if RDM_KERNEL
+// check_kernel.cu: every 64-bit word of p set to v on stream; and the
+// words of p that are not v, counted by a kernel on stream (waited for),
+// with the first one's index and value; -1 on a device error.
+extern "C" int rdmFill(void *p, size_t words, unsigned long long v,
+                       void *stream);
+extern "C" long long rdmCheck(const void *p, size_t words, unsigned long long v,
+                              void *stream, unsigned long long *first,
+                              unsigned long long *seen);
+#endif
+
 static const char *g_mode = "";
 static bool g_native = false;
 static int g_rounds = -1;
 static bool g_hostRegion = false;
 static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
 static bool g_noIpcOps = false, g_pastAlloc = false;
-enum Expect { EXPECT_DEFAULT, EXPECT_IPC, EXPECT_FALLBACK, EXPECT_ANY };
+static int g_openFailNode = -1; // open_fail=N: only process N's opens fail
+static bool g_nordma = false, g_ipcOff = false, g_flushOff = false;
+static int g_regCacheMax = 1024;
+static int g_forceDevice = -1;
+static size_t g_seqBytes = 1 << 20;
+enum Expect { EXPECT_DEFAULT, EXPECT_IPC, EXPECT_NETWORK, EXPECT_FALLBACK,
+              EXPECT_MIXED_PATHS, EXPECT_ANY };
 static Expect g_expect = EXPECT_DEFAULT;
+// The path an origin's device puts and gets take.
+enum Path { PATH_NONE, PATH_LOCAL, PATH_IPC, PATH_NET };
+static const char *pathName(int p) {
+  static const char *n[] = {"the fallback", "within the process", "IPC",
+                            "the network"};
+  return n[p];
+}
 static const size_t kPiece = 65536;
 static const size_t kSizes[] = {1, 7, 64, 1000, 4096, 65536};
 static const int kNumSizes = 6;
@@ -106,6 +155,7 @@ static int rounds(int dflt) { return g_rounds > 0 ? g_rounds : dflt; }
 static const CmiDeviceOps *g_base = nullptr;
 static CmiDeviceOps g_ops;
 static std::atomic<int> g_opens{0};
+static std::atomic<int> g_flushes{0}, g_flushDev{-1}, g_allocBases{0};
 struct Held {
   void *stream;
   int dev;
@@ -115,13 +165,22 @@ struct Held {
 static thread_local bool t_hold = false;
 static thread_local std::vector<Held> t_held;
 
+static bool openFailsHere() {
+  return g_openFail && (g_openFailNode < 0 || g_openFailNode == CmiMyNode());
+}
 static void *wIpcOpen(const void *h) {
   g_opens++;
-  return g_openFail ? nullptr : g_base->ipcOpen(h);
+  return openFailsHere() ? nullptr : g_base->ipcOpen(h);
+}
+static void wFlush(int dev) {
+  g_flushes++;
+  g_flushDev = dev;
+  g_base->flushRemoteWrites(dev);
 }
 // past_alloc: the allocation ends one byte before the region does, as for
 // a region over two adjacent allocations
 static int wAllocationBase(const void *p, uintptr_t *base, size_t *bytes) {
+  g_allocBases++;
   int rc = g_base->allocationBase(p, base, bytes);
   if (rc == 0 && g_pastAlloc) *bytes -= 1;
   return rc;
@@ -157,21 +216,53 @@ static void qdHook(int c, int p) {
 
 static int npes() { return CmiNumPes(); }
 static int lastPe() { return npes() - 1; }
-// whether an origin on this PE is expected to have a device path to PE 0
-static bool expectPath() {
-  return CmiMyNode() == 0 || g_expect == EXPECT_IPC;
+// The path origins of process node are expected to take to PE 0; -1: any.
+static int expectedPath(int node) {
+  if (node == 0) return PATH_LOCAL;
+  switch (g_expect) {
+  case EXPECT_IPC: return PATH_IPC;
+  case EXPECT_NETWORK: return PATH_NET;
+  case EXPECT_FALLBACK: return PATH_NONE;
+  case EXPECT_MIXED_PATHS:
+    return g_openFailNode == node ? PATH_NET : PATH_IPC;
+  default: return -1;
+  }
+}
+// The path this origin took, from whether its call went ahead (able); with
+// it attached, so that an IPC registration holds its mapping.
+static int myPath(bool able) {
+  if (!able) return PATH_NONE;
+  if (CmiMyNode() == 0) return PATH_LOCAL;
+  return CmiRegionDeviceIpcMappings() > 0 ? PATH_IPC : PATH_NET;
+}
+static void checkPath(bool able) {
+  int want = expectedPath(CmiMyNode()), got = myPath(able);
+  if (want >= 0 && got != want)
+    fail("process %d's origin took %s, expected %s", CmiMyNode(),
+         pathName(got), pathName(want));
+}
+// flushRemoteWrites runs for rounds with a network contribution
+static bool flushExpected() { return !g_flushOff && g_ops.flushRemoteWrites; }
+// this process's flushes so far, and the device of the last one
+static void checkFlushes(int want, int dev, const char *when) {
+  if (g_flushes.load() != want)
+    fail("%s: %d flushes, expected %d", when, g_flushes.load(), want);
+  if (want > 0 && g_flushDev.load() != dev)
+    fail("%s: the flush was of device %d, expected %d", when,
+         g_flushDev.load(), dev);
 }
 
 // rc of an origin's device put or get to PE 0's region: true if it went
 // ahead. Checks it against the expectation, and a fallback's state.
 static bool accepted(int rc, const char *what) {
+  int want = expectedPath(CmiMyNode());
   if (rc == CMI_REGION_OK) {
-    if (CmiMyNode() != 0 && g_expect == EXPECT_FALLBACK)
+    if (want == PATH_NONE)
       fail("%s from process %d returned CMI_REGION_OK; the fallback was "
            "expected", what, CmiMyNode());
     return true;
   }
-  if (rc != CMI_REGION_EUNSUPPORTED || expectPath())
+  if (rc != CMI_REGION_EUNSUPPORTED || (want >= 0 && want != PATH_NONE))
     fail("%s returned %d", what, rc);
   if (CmiRegionDeviceIpcMappings() != 0)
     fail("%s fell back, and the process holds %d IPC mappings", what,
@@ -185,7 +276,10 @@ static unsigned char pat(int round, int origin, size_t i) {
 
 static int g_devices = 2;
 static thread_local int t_dev = 0;
-static int myDev() { return (CmiMyNode() + CmiMyRank()) % g_devices; }
+static int myDev() {
+  return g_forceDevice >= 0 ? g_forceDevice
+                            : (CmiMyNode() + CmiMyRank()) % g_devices;
+}
 
 static void setDevice(int d) {
 #if CMK_CUDA
@@ -280,7 +374,8 @@ static void expectBytes(const void *p, bool device, int round, int origin,
 
 // ----------------------------------------------------------- messages
 enum Op { OP_START, OP_PROBED, OP_ROUND, OP_FINISH, OP_DETACHED, OP_GO,
-          OP_DONE, OP_RELEASE, OP_CHECKMAP, OP_QD, OP_QDA, OP_MAPQ, OP_MAPA };
+          OP_DONE, OP_RELEASE, OP_CHECKMAP, OP_QD, OP_QDA, OP_MAPQ, OP_MAPA,
+          OP_WAIT };
 struct Msg {
   char core[CmiMsgHeaderSizeBytes];
   int op, round, from, a, b, c;
@@ -330,9 +425,33 @@ static void checkNoMappings(void (*then)()) {
   for (int n = 0; n < CmiNumNodes(); n++) send(CmiNodeFirst(n), newMsg(OP_MAPQ));
 }
 
+// Runs then() on this PE once cond() holds, checked once per message the
+// PE handles: for what lands from another process after the message that
+// reported its issue (a contribution through the network is counted where
+// it lands, at poll time).
+static thread_local bool (*t_waitCond)() = nullptr;
+static thread_local void (*t_waitThen)() = nullptr;
+static void waitUntil(bool (*cond)(), void (*then)()) {
+  if (cond()) {
+    then();
+    return;
+  }
+  t_waitCond = cond;
+  t_waitThen = then;
+  sendOp(CmiMyPe(), OP_WAIT);
+}
+
 static void msgHandler(void *v) {
   Msg *m = (Msg *)v;
-  if (m->op == OP_MAPQ) {
+  if (m->op == OP_WAIT) {
+    if (t_waitCond()) {
+      void (*then)() = t_waitThen;
+      t_waitCond = nullptr;
+      then();
+    } else {
+      sendOp(CmiMyPe(), OP_WAIT);
+    }
+  } else if (m->op == OP_MAPQ) {
     Msg *r = newMsg(OP_MAPA);
     r->a = CmiRegionDeviceIpcMappings();
     send(m->from, r);
@@ -372,6 +491,7 @@ struct Origin {
   int localFired = 0, round = 0;
   int goAt = 0; // OP_GO to this PE when localFired reaches it
   bool able = false;
+  int path = PATH_NONE;
 };
 static thread_local Origin t_o;
 
@@ -423,6 +543,7 @@ void *mem;
 CmiCounter c;
 int n, rr, probed, dones;
 std::vector<char> able;
+bool anyNet; // an origin with a path takes the network
 size_t size(int k) { return kSizes[k % kNumSizes]; }
 void sendRound() {
   for (int pe = 0; pe < npes(); pe++) {
@@ -441,6 +562,8 @@ void onRound(void *, CmiCounter) {
     if (able[pe])
       expectBytes((char *)mem + pe * kPiece, !g_hostRegion, rr, pe, bytes,
                   "the owner's piece");
+  checkFlushes(anyNet && flushExpected() ? rr + 1 : 0, t_dev,
+               "a round's firing");
   if (++rr < rounds(30)) {
     CmiCounterRearm(c, n);
     sendRound();
@@ -449,14 +572,17 @@ void onRound(void *, CmiCounter) {
   }
 }
 int detachedReports;
-// expected IPC opens per other process: one per device region it reaches
-int expectedOpens() {
+// expected IPC opens by process node: one per device region it reaches,
+// tried where its opens fail too; -1: not known
+int expectedOpens(int node) {
   int regions = 2;
-  if (g_expect == EXPECT_IPC) return regions;
-  if (g_openFail && CmiIpcEnabled() && !g_noIpcOps && !g_hideDevice &&
-      !g_noExport && !g_pastAlloc)
+  if (g_expect == EXPECT_ANY) return -1;
+  if (expectedPath(node) == PATH_IPC) return regions;
+  bool tries = CmiIpcEnabled() && !g_ipcOff && !g_noIpcOps && !g_hideDevice &&
+               !g_noExport && !g_pastAlloc;
+  if (tries && g_openFail && (g_openFailNode < 0 || g_openFailNode == node))
     return regions;
-  return g_expect == EXPECT_ANY ? -1 : 0;
+  return 0;
 }
 void detachedCb(void *) {
   // the notices of both registrations have been applied: their mappings
@@ -474,15 +600,17 @@ void on(Msg *m) {
     t_o.able = accepted(CmiGet(t_o.dst, 0, nullptr, t_o.probe, 0, nullptr,
                                myStream()), "a 0-byte device get");
     if (!t_o.able) checkFallback(t_o.probe);
-    sendOp(0, OP_PROBED, 0, t_o.able, CmiRegionDeviceIpcMappings());
+    checkPath(t_o.able);
+    sendOp(0, OP_PROBED, 0, t_o.able, CmiRegionDeviceIpcMappings(),
+           myPath(t_o.able));
     break;
   }
   case OP_PROBED: { // owner
     able[m->from] = (char)m->a;
-    if (CmiNodeOf(m->from) != 0 && m->a && g_expect == EXPECT_IPC &&
-        m->b != expectedOpens())
-      fail("process %d holds %d IPC mappings after its attach, expected %d",
-           CmiNodeOf(m->from), m->b, expectedOpens());
+    if (m->c == PATH_NET) anyNet = true;
+    if (CmiNodeOf(m->from) != 0 && m->c == PATH_IPC && m->b != 2)
+      fail("process %d holds %d IPC mappings after its attach, expected 2",
+           CmiNodeOf(m->from), m->b);
     if (++probed < npes()) break;
     n = 0;
     for (char a : able) n += a;
@@ -525,7 +653,7 @@ void on(Msg *m) {
     if (m->b != 0)
       fail("PE %d's process holds %d IPC mappings after its detach callback",
            m->from, m->b);
-    int e = expectedOpens();
+    int e = expectedOpens(CmiNodeOf(m->from));
     if (CmiNodeOf(m->from) != 0 && e >= 0 && m->c != e)
       fail("process %d made %d IPC open attempts, expected %d",
            CmiNodeOf(m->from), m->c, e);
@@ -585,11 +713,20 @@ void on(Msg *m) {
                                  localCounter(), myStream()),
                           "a device get");
     if (!t_o.able) checkFallback(t_o.att);
+    checkPath(t_o.able);
+    t_o.path = myPath(t_o.able);
     goWhenFired(4); // checks once the four gets have completed
     break;
   }
   case OP_GO: {
     int piece = (CmiMyPe() + 1) % npes();
+    // the local counter's firings flushed the gets' device (the network
+    // wrote it); its PEs may share firings, so at least one
+    if (t_o.path == PATH_NET && flushExpected()) {
+      if (g_flushes.load() == 0) fail("no flush after network gets");
+    } else if (CmiMyNode() != 0 && g_flushes.load() != 0) {
+      fail("%d flushes in a process with no network get", g_flushes.load());
+    }
     if (t_o.able) {
       std::vector<unsigned char> h(kPiece);
       devCopy(h.data(), t_o.dst, kPiece);
@@ -650,6 +787,7 @@ void putNext() {
                              nullptr, localCounter(), myStream()),
                       "a device put without a counter");
   if (!t_o.able) checkFallback(t_o.att);
+  if (t_o.round == 0) checkPath(t_o.able);
   t_o.round++;
 }
 void on(Msg *m) {
@@ -674,10 +812,15 @@ void on(Msg *m) {
     if (CmiNodeOf(m->from) != 0) peerPuts += m->a;
     able[m->from] = m->a > 0;
     if (++reports < npes()) break;
-    if ((long long)CmiRegionLandedUncounted(r) != peerPuts)
-      fail("the region's landed count is %llu, the other processes put %lld",
-           (unsigned long long)CmiRegionLandedUncounted(r), peerPuts);
-    checkNoMappings(destroy);
+    waitUntil([] { return (long long)CmiRegionLandedUncounted(r) >= peerPuts; },
+              [] {
+                if ((long long)CmiRegionLandedUncounted(r) != peerPuts)
+                  fail("the region's landed count is %llu, the other "
+                       "processes put %lld",
+                       (unsigned long long)CmiRegionLandedUncounted(r),
+                       peerPuts);
+                checkNoMappings(destroy);
+              });
     break;
   }
 }
@@ -698,7 +841,7 @@ namespace two {
 CmiRegion ra, rb;
 void *mem;
 int dones;
-int mapped() { return (CmiMyNode() != 0 && g_expect == EXPECT_IPC) ? 1 : 0; }
+int mapped() { return expectedPath(CmiMyNode()) == PATH_IPC ? 1 : 0; }
 void destroyed(void *) {
   if (++dones < 2) return;
   if (t_o.able) {
@@ -784,6 +927,21 @@ void detachedCb(void *) {
   sendOp(0, OP_DONE, t_o.round, t_o.able, CmiRegionDeviceIpcMappings(),
          g_opens.load());
 }
+int doneRound, doneAble, doneOpens;
+// once the put has landed (through the network: after the notice)
+void checkCycle() {
+  if (doneAble) {
+    expectBytes(mem, true, doneRound, 0, kPiece, "the region");
+    if (CmiRegionLandedUncounted(r) != (peer() ? 1u : 0u))
+      fail("cycle %d: the region's landed count is %llu", doneRound,
+           (unsigned long long)CmiRegionLandedUncounted(r));
+    if (expectedPath(CmiNodeOf(lastPe())) == PATH_IPC &&
+        doneOpens != doneRound + 1)
+      fail("cycle %d: %d IPC opens so far; each cycle opens its own",
+           doneRound, doneOpens);
+  }
+  CmiRegionDestroy(r, 0, destroyed, nullptr);
+}
 void on(Msg *m) {
   switch (m->op) {
   case OP_GO: { // origin: attach, put, detach in one handler
@@ -793,6 +951,7 @@ void on(Msg *m) {
     t_o.able = accepted(CmiPut(a, 0, t_o.src, kPiece, nullptr, nullptr,
                                myStream()), "a device put");
     if (!t_o.able) checkFallback(a);
+    if (m->round == 0) checkPath(t_o.able);
     t_o.round = m->round;
     CmiDetachTarget(a, detachedCb, nullptr);
     break;
@@ -801,16 +960,12 @@ void on(Msg *m) {
     if (m->b != 0)
       fail("cycle %d: the origin's process holds %d IPC mappings after its "
            "detach callback", m->round, m->b);
-    if (m->a) {
-      expectBytes(mem, true, m->round, 0, kPiece, "the region");
-      if (CmiRegionLandedUncounted(r) != (peer() ? 1u : 0u))
-        fail("cycle %d: the region's landed count is %llu", m->round,
-             (unsigned long long)CmiRegionLandedUncounted(r));
-      if (peer() && m->c != m->round + 1)
-        fail("cycle %d: %d IPC opens so far; each cycle opens its own",
-             m->round, m->c);
-    }
-    CmiRegionDestroy(r, 0, destroyed, nullptr);
+    doneRound = m->round;
+    doneAble = m->a;
+    doneOpens = m->c;
+    waitUntil([] {
+      return !doneAble || CmiRegionLandedUncounted(r) >= (peer() ? 1u : 0u);
+    }, checkCycle);
     break;
   }
 }
@@ -875,6 +1030,7 @@ void on(Msg *m) {
                                  4096, nullptr, nullptr, myStream()),
                           "a device put");
     if (!t_o.able) checkFallback(t_o.att);
+    checkPath(t_o.able);
     sendOp(0, OP_DONE, 0, t_o.able);
     break;
   case OP_DONE: // owner
@@ -935,6 +1091,7 @@ void on(Msg *m) {
     t_o.able = accepted(CmiPut(t_o.att, 0, t_o.src, 4096, nullptr,
                                localCounter(), myStream()), "a device put");
     if (!t_o.able) checkFallback(t_o.att);
+    checkPath(t_o.able);
     goWhenFired(1);
     break;
   case OP_GO:
@@ -943,12 +1100,16 @@ void on(Msg *m) {
   case OP_DONE:
     n += m->a;
     if (++reports < npes()) break;
-    // a put's batch decrements its counter before its local counter
-    if (CmiCounterValue(c) != npes() - n)
-      fail("the counter is %d after %d puts of %d", CmiCounterValue(c), n,
-           npes());
-    for (int pe = 0; pe < npes(); pe++) sendOp(pe, OP_FINISH);
-    reports = 0;
+    // within the process and through IPC, a put's batch decrements its
+    // counter before its local counter; through the network the write
+    // lands after its local completion may be reported
+    waitUntil([] { return CmiCounterValue(c) <= npes() - n; }, [] {
+      if (CmiCounterValue(c) != npes() - n)
+        fail("the counter is %d after %d puts of %d", CmiCounterValue(c), n,
+             npes());
+      for (int pe = 0; pe < npes(); pe++) sendOp(pe, OP_FINISH);
+      reports = 0;
+    });
     break;
   case OP_FINISH:
     CmiDetachTarget(t_o.att, detachedCb, nullptr);
@@ -975,34 +1136,82 @@ void start() {
 
 // ------------------------------------------------------------ sequence
 namespace seq {
-const size_t kBytes = 1 << 20;
 CmiRegion r;
 CmiCounter c;
-void *mem;
+void *mem, *ownerStream;
 int rr, dones;
 double t0;
-std::vector<uint32_t> host;
+std::vector<uint64_t> host, srcHost; // the owner's, the origin's
 bool able;
+size_t words() { return g_seqBytes / 8; }
+bool kernel() {
+#if RDM_KERNEL
+  return g_native;
+#else
+  return false;
+#endif
+}
 void destroyed(void *) {
   if (++dones < 2) return;
-  static char what[200];
+  static char what[240];
   if (able)
-    snprintf(what, sizeof(what), "%d rounds of 1 MiB, every word checked, 0 "
-             "mismatched (%.1f us per round)", rr, (CmiWallTimer() - t0) / rr * 1e6);
+    snprintf(what, sizeof(what), "%d rounds of %zu bytes, every word checked "
+             "%s, 0 mismatched (%.1f us per round)", rr, g_seqBytes,
+             kernel() ? "by a kernel" : "on the host",
+             (CmiWallTimer() - t0) / rr * 1e6);
   else
     snprintf(what, sizeof(what), "the origin's process has no device path");
   finish(what);
 }
 void detachedCb(void *) { sendOp(0, OP_DETACHED, 0, t_o.able); }
-void onRound(void *, CmiCounter) {
-  devCopy(host.data(), mem, kBytes);
-  uint32_t want = (uint32_t)(rr + 1);
-  size_t bad = 0, first = 0;
+// the origin's source, every word v: a kernel, or a copy from the host
+// (the mock's runs at this PE's next poll), on the put's stream: the put
+// must wait for it
+void fillSource(uint64_t v) {
+#if RDM_KERNEL
+  if (g_native) {
+    if (rdmFill(t_o.src, words(), v, myStream()) != 0) fail("the fill kernel");
+    return;
+  }
+#endif
+  for (uint64_t &w : srcHost) w = v;
+  if (g_ops.copyAsync(t_o.src, srcHost.data(), g_seqBytes, myStream()) < 0)
+    fail("the source's copy");
+}
+// the words of the owner's region that are not v
+size_t countBad(uint64_t v, size_t *first, uint64_t *seen) {
+#if RDM_KERNEL
+  if (g_native) {
+    unsigned long long f = 0, x = 0;
+    long long bad = rdmCheck(mem, words(), v, ownerStream, &f, &x);
+    if (bad < 0) fail("the check kernel");
+    *first = (size_t)f;
+    *seen = (uint64_t)x;
+    return (size_t)bad;
+  }
+#endif
+  devCopy(host.data(), mem, g_seqBytes);
+  size_t bad = 0;
   for (size_t i = 0; i < host.size(); i++)
-    if (host[i] != want && bad++ == 0) first = i;
+    if (host[i] != v && bad++ == 0) {
+      *first = i;
+      *seen = host[i];
+    }
+  return bad;
+}
+void onRound(void *, CmiCounter) {
+  uint64_t want = (uint64_t)(rr + 1);
+  size_t first = 0;
+  uint64_t seen = 0;
+  size_t bad = countBad(want, &first, &seen);
   if (bad != 0)
-    fail("round %d: %zu of %zu words are not %u (word %zu is %u)", rr + 1, bad,
-         host.size(), want, first, host[first]);
+    fail("round %d: %zu of %zu words are not %llu (word %zu is %llu)", rr + 1,
+         bad, words(), (unsigned long long)want, first,
+         (unsigned long long)seen);
+  int path = expectedPath(CmiNodeOf(lastPe()));
+  if (path >= 0)
+    checkFlushes(path == PATH_NET && flushExpected() ? rr + 1 : 0, t_dev,
+                 "a round's firing");
   if (++rr < rounds(200)) {
     CmiCounterRearm(c, 1);
     sendOp(lastPe(), OP_ROUND, rr);
@@ -1014,15 +1223,14 @@ void on(Msg *m) {
   switch (m->op) {
   case OP_START:
     t_o.att = CmiAttachTarget(&m->t);
-    t_o.src = devAlloc(kBytes);
-    host.assign(kBytes / 4, 0);
+    t_o.src = devAlloc(g_seqBytes);
+    srcHost.assign(words(), 0);
     [[fallthrough]]; // round 0
   case OP_ROUND: {
-    uint32_t v = (uint32_t)(m->round + 1);
-    for (uint32_t &w : host) w = v;
-    devCopy(t_o.src, host.data(), kBytes);
-    t_o.able = accepted(CmiPut(t_o.att, 0, t_o.src, kBytes, nullptr, nullptr,
-                               myStream()), "a device put");
+    fillSource((uint64_t)(m->round + 1));
+    t_o.able = accepted(CmiPut(t_o.att, 0, t_o.src, g_seqBytes, nullptr,
+                               nullptr, myStream()), "a device put");
+    if (m->round == 0) checkPath(t_o.able);
     if (!t_o.able) {
       checkFallback(t_o.att);
       sendOp(0, OP_DONE);
@@ -1043,9 +1251,11 @@ void on(Msg *m) {
   }
 }
 void start() {
-  mem = CmiRegionAlloc(kBytes, CMI_MEM_DEVICE, t_dev, 0, &r);
-  host.assign(kBytes / 4, 0);
-  devCopy(mem, host.data(), kBytes);
+  if (g_seqBytes < 8 || g_seqBytes % 8 != 0) fail("bytes= takes a multiple of 8");
+  mem = CmiRegionAlloc(g_seqBytes, CMI_MEM_DEVICE, t_dev, 0, &r);
+  host.assign(words(), 0);
+  devCopy(mem, host.data(), g_seqBytes);
+  if (kernel()) ownerStream = makeStream(-2);
   c = CmiCounterCreate(1, CmiCounterActionFn(onRound, nullptr), 0);
   able = true;
   t0 = CmiWallTimer();
@@ -1054,6 +1264,284 @@ void start() {
   send(lastPe(), m);
 }
 } // namespace seq
+
+// --------------------------------------------------------- local_order
+namespace lorder {
+// The origin (last PE) puts round r, kSizes[r % 6] bytes, with a local
+// counter whose action overwrites the whole source at once; the owner's
+// action (N = 1) finds round r's bytes in the piece. The origin's next put
+// waits for the previous one's local.
+CmiRegion r;
+CmiCounter c, local;
+void *mem;
+int rr, dones, localFired, pending = -1;
+std::vector<unsigned char> junk;
+size_t size(int k) { return kSizes[k % kNumSizes]; }
+void destroyed(void *) {
+  if (++dones == 2)
+    finish("the owner never saw a source overwritten after its local fired");
+}
+void put(int round) {
+  fillDev(t_o.src, round, 0, size(round));
+  t_o.able = accepted(CmiPut(t_o.att, 0, t_o.src, size(round), nullptr, local,
+                             myStream()), "a device put");
+  if (round == 0) checkPath(t_o.able);
+  if (!t_o.able) fail("local_order needs a device path");
+}
+void onLocal(void *, CmiCounter) {
+  devCopy(t_o.src, junk.data(), kPiece);
+  if (++localFired == pending) {
+    pending = -1;
+    put(localFired);
+  }
+}
+void onRound(void *, CmiCounter) {
+  expectBytes(mem, true, rr, 0, size(rr), "the piece at the firing");
+  if (++rr < rounds(60)) {
+    CmiCounterRearm(c, 1);
+    sendOp(lastPe(), OP_ROUND, rr);
+  } else {
+    sendOp(lastPe(), OP_FINISH);
+  }
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START:
+    t_o.att = CmiAttachTarget(&m->t);
+    t_o.src = devAlloc(kPiece);
+    junk.assign(kPiece, 0xEE);
+    local = CmiCounterCreate(1, CmiCounterActionFn(onLocal, nullptr),
+                             CMI_COUNTER_AUTO_REARM);
+    put(0);
+    break;
+  case OP_ROUND:
+    if (localFired >= m->round) put(m->round);
+    else pending = m->round;
+    break;
+  case OP_FINISH:
+    CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
+    break;
+  case OP_DETACHED:
+    CmiRegionDestroy(r, 0, destroyed, nullptr);
+    CmiCounterDestroy(c, 0, destroyed, nullptr);
+    break;
+  }
+}
+void start() {
+  mem = CmiRegionAlloc(kPiece, CMI_MEM_DEVICE, t_dev, 0, &r);
+  c = CmiCounterCreate(1, CmiCounterActionFn(onRound, nullptr), 0);
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  send(lastPe(), m);
+}
+} // namespace lorder
+
+// ------------------------------------------------------------ regcache
+namespace regc {
+// The origin (last PE) puts 4096 bytes from a series of sources, each put
+// waiting for its local counter; its process's allocationBase calls are the
+// registration cache's misses (doc: "The registration cache"). The owner's
+// counter (no action, N = 7) ends when all have landed.
+CmiRegion r;
+CmiCounter c;
+void *mem;
+int dones;
+void *A, *A2, *B, *C, *D;
+int step, sameAddress;
+const int kPuts = 7;
+void destroyed(void *) {
+  if (++dones < 2) return;
+  static char what[160];
+  snprintf(what, sizeof(what), "%d puts from 5 sources, a reallocation %s "
+           "the first source's address", kPuts,
+           sameAddress ? "at" : "not at");
+  finish(what);
+}
+void put(void *src, int round) {
+  fillDev(src, round, 0, 4096);
+  if (!accepted(CmiPut(t_o.att, 0, src, 4096, nullptr, localCounter(),
+                       myStream()), "a device put"))
+    fail("regcache needs a device path");
+  goWhenFired(round + 1);
+}
+// misses so far, and the most entries the cache may hold; none off the
+// network path
+void expectRegs(int misses, int most, const char *when) {
+  bool net = t_o.path == PATH_NET;
+  if (g_allocBases.load() != (net ? misses : 0))
+    fail("%s: %d registration misses, expected %d", when, g_allocBases.load(),
+         net ? misses : 0);
+  if (CmiRegionDeviceRegistrations() > (net ? most : 0))
+    fail("%s: the cache holds %d registrations, at most %d expected", when,
+         CmiRegionDeviceRegistrations(), net ? most : 0);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START: // origin
+    t_o.att = CmiAttachTarget(&m->t);
+    t_o.able = true;
+    A = devAlloc(4096);
+    t_o.path = myPath(true);
+    checkPath(true);
+    put(A, 0);
+    break;
+  case OP_GO: // origin: the previous put's local fired
+    switch (++step) {
+    case 1:
+      put(A, 1);
+      break;
+    case 2:
+      expectRegs(1, 1, "two puts from one source");
+      g_ops.freeDevice(A);
+      A2 = devAlloc(4096);
+      sameAddress = A2 == A;
+      put(A2, 2);
+      break;
+    case 3:
+      expectRegs(2, sameAddress ? 1 : 2, "a put from a new allocation");
+      B = devAlloc(4096);
+      C = devAlloc(4096);
+      D = devAlloc(4096);
+      put(B, 3);
+      break;
+    case 4:
+      put(C, 4);
+      break;
+    case 5:
+      put(D, 5);
+      break;
+    case 6:
+      expectRegs(5, g_regCacheMax, "puts from three more sources");
+      put(B, 6);
+      break;
+    default:
+      expectRegs(g_regCacheMax == 2 ? 6 : 5, g_regCacheMax,
+                 "the first of them again");
+      sendOp(0, OP_DONE, 0, sameAddress, t_o.path);
+      break;
+    }
+    break;
+  case OP_DONE: // owner
+    sameAddress = m->a;
+    t_o.path = m->b;
+    waitUntil([] { return CmiCounterValue(c) <= 0; }, [] {
+      expectBytes(mem, true, kPuts - 1, 0, 4096, "the piece");
+      checkFlushes(t_o.path == PATH_NET && flushExpected() ? 1 : 0, t_dev,
+                   "the owner's read of the counter");
+      sendOp(lastPe(), OP_FINISH);
+    });
+    break;
+  case OP_FINISH: // origin
+    CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
+    break;
+  case OP_DETACHED:
+    CmiRegionDestroy(r, 0, destroyed, nullptr);
+    CmiCounterDestroy(c, 0, destroyed, nullptr);
+    break;
+  }
+}
+void start() {
+  mem = CmiRegionAlloc(4096, CMI_MEM_DEVICE, t_dev, 0, &r);
+  c = CmiCounterCreate(kPuts, CmiCounterActionNone(), 0);
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  send(lastPe(), m);
+}
+} // namespace regc
+
+// --------------------------------------------------------------- flush
+namespace fl {
+// Owner: a device region of three pieces, counter A (an action) and Z (no
+// action). The origin (last PE) puts into piece 0 without a counter, then
+// into piece 1 with Z, then into piece 2 with A; the owner checks this
+// process's flushes after each (doc: "The GPUDirect flush").
+CmiRegion r;
+CmiCounter A, Z;
+void *mem;
+int path, dones;
+CmiAttachment att[3];
+int netFlushes(int k) {
+  return path == PATH_NET && flushExpected() ? k : 0;
+}
+void destroyed(void *) {
+  if (++dones == 3)
+    finish("flushes: none for a put without a counter, one at a read of a "
+           "counter with no action, one before an action");
+}
+void put(int piece) {
+  fillDev(t_o.src, piece, 0, 4096);
+  t_o.able = accepted(CmiPut(att[piece], 0, t_o.src, 4096, nullptr,
+                             localCounter(), myStream()), "a device put");
+  if (!t_o.able) fail("flush needs a device path");
+  goWhenFired(piece + 1);
+}
+void onA(void *, CmiCounter) {
+  checkFlushes(netFlushes(2), t_dev, "counter A's action");
+  expectBytes((char *)mem + 2 * 4096, true, 2, 0, 4096, "piece 2");
+  sendOp(lastPe(), OP_FINISH);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START: // origin
+    att[0] = CmiAttachTarget(&m->t);
+    att[1] = CmiAttachTarget(&m->t2);
+    t_o.src = devAlloc(4096);
+    t_o.path = myPath(true);
+    checkPath(true);
+    put(0);
+    break;
+  case OP_GO: // origin: a put's local fired
+    sendOp(0, OP_DONE, t_o.localFired, t_o.path);
+    break;
+  case OP_DONE: // owner
+    path = m->a;
+    if (m->round == 1) {
+      // a put without a counter: landed (through another process: counted
+      // where it lands), and never flushed
+      waitUntil([] {
+        return path == PATH_LOCAL || CmiRegionLandedUncounted(r) >= 1;
+      }, [] {
+        expectBytes(mem, true, 0, 0, 4096, "piece 0");
+        checkFlushes(0, t_dev, "a put without a counter");
+        sendOp(lastPe(), OP_ROUND, 1);
+      });
+    } else if (m->round == 2) {
+      waitUntil([] { return CmiCounterValue(Z) <= 0; }, [] {
+        checkFlushes(netFlushes(1), t_dev, "the read that found Z complete");
+        (void)CmiCounterValue(Z);
+        checkFlushes(netFlushes(1), t_dev, "a second read of Z");
+        expectBytes((char *)mem + 4096, true, 1, 0, 4096, "piece 1");
+        Msg *r2 = newMsg(OP_ROUND, 2);
+        r2->t = CmiTargetMake(r, 2, A);
+        send(lastPe(), r2);
+      });
+    }
+    break;
+  case OP_ROUND: // origin
+    if (m->round == 2) att[2] = CmiAttachTarget(&m->t);
+    put(m->round);
+    break;
+  case OP_FINISH: // origin
+    CmiDetachTargets(att, 3, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
+    break;
+  case OP_DETACHED:
+    CmiRegionDestroy(r, 0, destroyed, nullptr);
+    CmiCounterDestroy(A, 0, destroyed, nullptr);
+    CmiCounterDestroy(Z, 0, destroyed, nullptr);
+    break;
+  }
+}
+void start() {
+  mem = CmiRegionAlloc(3 * 4096, CMI_MEM_DEVICE, t_dev, 0, &r);
+  for (int i = 0; i < 3; i++) CmiRegionAddPiece(r, i * 4096, 4096, nullptr, 0);
+  A = CmiCounterCreate(1, CmiCounterActionFn(onA, nullptr), 0);
+  Z = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, 0, nullptr);
+  m->t2 = CmiTargetMake(r, 1, Z);
+  send(lastPe(), m);
+}
+} // namespace fl
 
 // ----------------------------------------------------------------- main
 static void (*g_start)() = nullptr;
@@ -1076,9 +1564,11 @@ static CmiStartFn mymain(int argc, char **argv) {
     CmiRegionSetDeviceOps(&g_ops);
     if (g_expect == EXPECT_DEFAULT)
       g_expect = CmiIpcEnabled() && !g_openFail && !g_noExport &&
-                         !g_hideDevice && !g_noIpcOps && !g_pastAlloc
+                         !g_hideDevice && !g_noIpcOps && !g_pastAlloc &&
+                         !g_ipcOff
                      ? EXPECT_IPC
-                     : EXPECT_FALLBACK;
+                 : g_nordma ? EXPECT_FALLBACK
+                            : EXPECT_NETWORK;
   }
   CmiNodeBarrier();
   t_dev = myDev();
@@ -1088,7 +1578,10 @@ static CmiStartFn mymain(int argc, char **argv) {
     CmiPrintf("region_device_mixed %s: %d processes, %d PEs, origins in other "
               "processes expect %s\n", g_mode, CmiNumNodes(), CmiNumPes(),
               g_expect == EXPECT_IPC ? "IPC"
-              : g_expect == EXPECT_FALLBACK ? "the fallback" : "either");
+              : g_expect == EXPECT_NETWORK ? "the network"
+              : g_expect == EXPECT_FALLBACK ? "the fallback"
+              : g_expect == EXPECT_MIXED_PATHS ? "IPC and the network"
+                                               : "any path");
     g_start();
   }
   return 0;
@@ -1108,6 +1601,9 @@ static const Case kCases[] = {
     {"detach_all", dall::start, dall::on},
     {"qd", qd::start, qd::on},
     {"sequence", seq::start, seq::on},
+    {"local_order", lorder::start, lorder::on},
+    {"regcache", regc::start, regc::on},
+    {"flush", fl::start, fl::on},
 };
 
 int main(int argc, char **argv) {
@@ -1116,6 +1612,25 @@ int main(int argc, char **argv) {
     if (strncmp(argv[i], "rounds=", 7) == 0) g_rounds = atoi(argv[i] + 7);
     if (strcmp(argv[i], "region=host") == 0) g_hostRegion = true;
     if (strcmp(argv[i], "open_fail") == 0) g_openFail = true;
+    if (strncmp(argv[i], "open_fail=", 10) == 0) {
+      g_openFail = true;
+      g_openFailNode = atoi(argv[i] + 10);
+    }
+    if (strcmp(argv[i], "expect=network") == 0) g_expect = EXPECT_NETWORK;
+    if (strcmp(argv[i], "expect=mixed_paths") == 0)
+      g_expect = EXPECT_MIXED_PATHS;
+    if (strcmp(argv[i], "+nordma") == 0) g_nordma = true;
+    if (i + 1 < argc && strcmp(argv[i], "+region_device_ipc") == 0 &&
+        strcmp(argv[i + 1], "off") == 0)
+      g_ipcOff = true;
+    if (i + 1 < argc && strcmp(argv[i], "+region_device_flush") == 0 &&
+        strcmp(argv[i + 1], "off") == 0)
+      g_flushOff = true;
+    if (i + 1 < argc && strcmp(argv[i], "+region_device_reg_cache") == 0)
+      g_regCacheMax = atoi(argv[i + 1]);
+    if (strncmp(argv[i], "device=", 7) == 0) g_forceDevice = atoi(argv[i] + 7);
+    if (strncmp(argv[i], "bytes=", 6) == 0)
+      g_seqBytes = (size_t)strtoull(argv[i] + 6, nullptr, 10);
     if (strcmp(argv[i], "no_export") == 0) g_noExport = true;
     if (strcmp(argv[i], "hide_device") == 0) g_hideDevice = true;
     if (strcmp(argv[i], "expect=ipc") == 0) g_expect = EXPECT_IPC;
@@ -1154,6 +1669,7 @@ int main(int argc, char **argv) {
   g_ops.allocationBase = wAllocationBase;
   g_ops.deviceKey = wDeviceKey;
   g_ops.onComplete = wOnComplete;
+  g_ops.flushRemoteWrites = g_base->flushRemoteWrites ? wFlush : nullptr;
   // a run that hangs or aborts still shows what it printed
   setvbuf(stdout, nullptr, _IONBF, 0);
   ConverseInit(argc, argv, (CmiStartFn)mymain, 0, 0);

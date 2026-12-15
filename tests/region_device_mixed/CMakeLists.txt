@@ -1,10 +1,25 @@
 add_reconverse_executable(region_device_mixed region_device_mixed.cpp)
 
+# The sequence case's kernels (check_kernel.cu), in a CUDA or HIP build.
+if(RECONVERSE_ENABLE_CUDA)
+  enable_language(CUDA)
+  target_sources(region_device_mixed PRIVATE check_kernel.cu)
+  target_compile_definitions(region_device_mixed PRIVATE RDM_KERNEL=1)
+elseif(RECONVERSE_ENABLE_HIP)
+  enable_language(HIP)
+  set_source_files_properties(check_kernel.cu PROPERTIES LANGUAGE HIP)
+  target_sources(region_device_mixed PRIVATE check_kernel.cu)
+  target_compile_definitions(region_device_mixed PRIVATE RDM_KERNEL=1)
+endif()
+
 # Every case under the mock device operations: one process of four PEs
-# (origins on the owner's PE and on other PEs of its process), and two
+# (origins on the owner's PE and on other PEs of its process); two
 # processes of two PEs each with +ipc (the other process's origins copy
-# through the mock's IPC mapping of the owner's region arena).
-set(_cases mixed get nocounter two_regions refcount qd sequence)
+# through the mock's IPC mapping of the owner's region arena); and two
+# processes without +ipc (the other process's origins put and get through
+# the network: the mock's device memory is host memory, which LCI carries).
+set(_cases mixed get nocounter two_regions refcount qd sequence local_order
+    regcache flush)
 foreach(_case ${_cases})
   add_test(NAME region_device_mixed_${_case}_1proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 1
@@ -18,10 +33,16 @@ foreach(_case ${_cases} detach_all)
             $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 +ipc expect=ipc)
   set_tests_properties(region_device_mixed_${_case}_ipc_2proc PROPERTIES
     PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+  add_test(NAME region_device_mixed_${_case}_net_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
+            +region_device_reg_cache 2)
+  set_tests_properties(region_device_mixed_${_case}_net_2proc PROPERTIES
+    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()
 
-# A host region, device sources on a stream, within one process (from a
-# host peer such puts and gets return CMI_REGION_EUNSUPPORTED;
+# A host region, device sources on a stream, within one process (from
+# another process such puts and gets return CMI_REGION_EUNSUPPORTED;
 # region_device_local's remote case checks that).
 add_test(NAME region_device_mixed_mixed_host_1proc
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 1
@@ -29,7 +50,8 @@ add_test(NAME region_device_mixed_mixed_host_1proc
 set_tests_properties(region_device_mixed_mixed_host_1proc PROPERTIES
   PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
 
-# Other message orders.
+# Other message orders, the emulated put with signal (a write, then a
+# message: the shape of cxi), and the flush off (no flush counted).
 foreach(_case mixed refcount)
   add_test(NAME region_device_mixed_${_case}_randomized_ipc_2proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
@@ -37,48 +59,99 @@ foreach(_case mixed refcount)
             +randomized_msgq)
   set_tests_properties(region_device_mixed_${_case}_randomized_ipc_2proc
     PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+  add_test(NAME region_device_mixed_${_case}_randomized_net_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
+            +randomized_msgq)
+  set_tests_properties(region_device_mixed_${_case}_randomized_net_2proc
+    PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+endforeach()
+foreach(_case mixed sequence local_order flush get)
+  add_test(NAME region_device_mixed_${_case}_emulate_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
+            +lci_put_signal_emulate)
+  set_tests_properties(region_device_mixed_${_case}_emulate_2proc PROPERTIES
+    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+endforeach()
+foreach(_case mixed flush)
+  add_test(NAME region_device_mixed_${_case}_flush_off_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
+            +region_device_flush off)
+  set_tests_properties(region_device_mixed_${_case}_flush_off_2proc PROPERTIES
+    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()
 
-# The fallback: the other process's origins get CMI_REGION_EUNSUPPORTED
-# from every device put and get, hold no mapping and leave nothing in
-# flight, and the process prints one notice naming the reason; the owner's
-# process's origins still feed the counter. The notice and the PASS line
-# come from different processes, in either order (region_any_order, in
+# Three processes with +ipc, the opens of process 2 failing: process 1's
+# origins copy through IPC and process 2's go through the network, into one
+# counter.
+if(NOT WIN32)
+  add_test(NAME region_device_mixed_mixed_paths_3proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
+            $<TARGET_FILE:region_device_mixed> mixed +pe 6 +ipc open_fail=2
+            expect=mixed_paths)
+  set_tests_properties(region_device_mixed_mixed_paths_3proc PROPERTIES
+    PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
+endif()
+
+# Same-host origins that cannot take IPC go through the network, with one
+# notice naming the reason; under +nordma (no network path for device
+# memory) they get CMI_REGION_EUNSUPPORTED from every device put and get,
+# hold no mapping and leave nothing in flight, and the owner's process's
+# origins still feed the counter. The notice and the PASS line come from
+# different processes, in either order (region_any_order, in
 # region_counter_mixed's CMakeLists.txt).
-set(_notice "device puts and gets from process 1 to a device region of process 0 return CMI_REGION_EUNSUPPORTED: ")
-function(region_device_fallback_test name case reason)
+set(_net "device puts and gets from process 1 to a device region of process 0 go through the network: ")
+set(_refused "device puts and gets from process 1 to a device region of process 0 return CMI_REGION_EUNSUPPORTED: ")
+function(region_device_notice_test name case notice expect)
   add_test(NAME region_device_mixed_${name}
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-            $<TARGET_FILE:region_device_mixed> ${case} +pe 4 expect=fallback
+            $<TARGET_FILE:region_device_mixed> ${case} +pe 4 expect=${expect}
             ${ARGN})
-  region_any_order(_pass "${_notice}${reason}" "${case} PASS")
+  region_any_order(_pass "${notice}" "${case} PASS")
   set_tests_properties(region_device_mixed_${name} PROPERTIES TIMEOUT 120
     PASS_REGULAR_EXPRESSION "${_pass}")
 endfunction()
 if(NOT WIN32)
-  region_device_fallback_test(mixed_noipc_2proc mixed
-    "this process runs without \\+ipc")
-  region_device_fallback_test(mixed_no_ipc_ops_2proc mixed
-    "this process's device operations have no IPC open" +ipc no_ipc_ops)
-  region_device_fallback_test(mixed_open_fail_2proc mixed
-    "the IPC open of the owner's allocation failed" +ipc open_fail)
-  region_device_fallback_test(mixed_no_export_2proc mixed
-    "the owner's device operations could not export" +ipc no_export)
-  region_device_fallback_test(mixed_past_alloc_2proc mixed
-    "the owner's device operations could not export" +ipc past_alloc)
-  region_device_fallback_test(mixed_hide_device_2proc mixed
-    "the owner's device is not visible to this process" +ipc hide_device)
-  region_device_fallback_test(sequence_noipc_2proc sequence
-    "this process runs without \\+ipc")
-  region_device_fallback_test(detach_all_open_fail_2proc detach_all
-    "the IPC open of the owner's allocation failed" +ipc open_fail)
+  region_device_notice_test(mixed_noipc_2proc mixed
+    "${_net}this process runs without \\+ipc" network)
+  region_device_notice_test(mixed_no_ipc_ops_2proc mixed
+    "${_net}this process's device operations have no IPC open" network
+    +ipc no_ipc_ops)
+  region_device_notice_test(mixed_open_fail_2proc mixed
+    "${_net}the IPC open of the owner's allocation failed" network
+    +ipc open_fail)
+  region_device_notice_test(mixed_no_export_2proc mixed
+    "${_net}the owner's device operations could not export" network
+    +ipc no_export)
+  region_device_notice_test(mixed_past_alloc_2proc mixed
+    "${_net}the owner's device operations could not export" network
+    +ipc past_alloc)
+  region_device_notice_test(mixed_hide_device_2proc mixed
+    "${_net}the owner's device is not visible to this process" network
+    +ipc hide_device)
+  region_device_notice_test(mixed_ipc_off_2proc mixed
+    "${_net}\\+region_device_ipc off" network +ipc +region_device_ipc off)
+  region_device_notice_test(sequence_noipc_2proc sequence
+    "${_net}this process runs without \\+ipc" network)
+  region_device_notice_test(detach_all_open_fail_2proc detach_all
+    "${_net}the IPC open of the owner's allocation failed" network
+    +ipc open_fail)
+  region_device_notice_test(mixed_nordma_2proc mixed
+    "${_refused}this process runs without \\+ipc" fallback +nordma)
+  region_device_notice_test(sequence_nordma_2proc sequence
+    "${_refused}this process runs without \\+ipc" fallback +nordma)
+  region_device_notice_test(detach_all_nordma_2proc detach_all
+    "${_refused}this process runs without \\+ipc" fallback +nordma)
 endif()
 
 # The CUDA or HIP operations (77: no device). Single process only: a
 # multi-process CTest entry would need the site's launcher and GPU binding,
 # which the by-hand runs give (doc/internals/persistent-family.md).
 if(RECONVERSE_ENABLE_CUDA OR RECONVERSE_ENABLE_HIP)
-  foreach(_case mixed get nocounter refcount qd sequence)
+  foreach(_case mixed get nocounter refcount qd sequence local_order regcache
+          flush)
     add_test(NAME region_device_mixed_native_${_case}_pe2
              COMMAND region_device_mixed ${_case} native +pe 2)
     set_tests_properties(region_device_mixed_native_${_case}_pe2 PROPERTIES

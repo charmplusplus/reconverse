@@ -51,11 +51,12 @@
     mixed_batch  one batch with two counters, local counters, a 0-byte put,
                a get and a host region with a stream; then two held batches
                on streams A and B, released B first
-    remote     two processes: a device target, and a host target with a
-               stream, from the other process return CMI_REGION_EUNSUPPORTED
-               without +ipc, nothing counted; with +ipc (a host peer) the
-               device target's go ahead, and its puts count once their
-               copies complete; the host target's are still refused
+    remote     two processes: from the other process, a device target's
+               puts and gets go ahead, through the network without +ipc and
+               through IPC with it, and its puts count where they land; a
+               host target's with a stream return CMI_REGION_EUNSUPPORTED;
+               under +nordma (no network path for device memory) the device
+               target's are refused too, nothing counted
     stream_dev1  native only: a put on a stream of device 1, device 0
                current when its completion is recorded
     null_two_devices  in one handler, a put on the NULL stream with device
@@ -109,6 +110,7 @@
 static const char *g_mode = "";
 static bool g_native = false;
 static bool g_noOps = false;
+static bool g_nordma = false; // +nordma: no network path for device memory
 static const int kRounds = 50;
 static const int kPiece = 256;
 
@@ -197,10 +199,13 @@ static void fail(const char *fmt, ...) {
   CmiAbort("region_device_local %s FAIL: %s\n", g_mode, s);
 }
 
+// created minus processed in the other processes, as they reported it
+static long g_qdElsewhere = 0;
 static void balanced(const char *when) {
-  if (g_created.load() != g_processed.load())
-    fail("%s: QD created %ld, processed %ld", when, g_created.load(),
-         g_processed.load());
+  if (g_created.load() + g_qdElsewhere != g_processed.load())
+    fail("%s: QD created %ld, processed %ld (another process: %ld more "
+         "created)", when, g_created.load(), g_processed.load(),
+         g_qdElsewhere);
 }
 
 static void pass(const char *what) {
@@ -1219,13 +1224,12 @@ void start() {
 namespace remote {
 // Two processes: the owner (PE 0) makes a device region and a host region
 // from CmiRegionAlloc, both with counter c; a PE of the other process
-// attaches to both. Without +ipc, device puts and gets there return
-// CMI_REGION_EUNSUPPORTED, as do host ones with a stream, and nothing is
-// counted or in flight. With +ipc (a host peer) the device ones go ahead,
-// through the mock's IPC mapping of the device region (region_device_mixed
-// tests this path): the two puts count on c once their copies complete,
-// which the detach waits for. Host ones with a stream are refused with
-// +ipc too.
+// attaches to both. The device ones go ahead, through the network without
+// +ipc and through the mock's IPC mapping with it (region_device_mixed tests
+// both paths): the two puts count on c where they land, and each is in
+// flight until its local completion, which the detach waits for. Under
+// +nordma they return CMI_REGION_EUNSUPPORTED and nothing is counted or in
+// flight. Host ones with a stream are refused in every run.
 CmiRegion rd, rh;
 CmiCounter c;
 int dones;
@@ -1243,7 +1247,7 @@ void on(Msg *m) {
     static char host[64];
     void *dev = devAlloc(64, 0);
     void *s = makeStream(3);
-    bool ipc = CmiIpcEnabled();
+    bool ipc = CmiIpcEnabled() || !g_nordma; // a device path
     check(CmiPut(ad, 0, dev, 64, nullptr, nullptr, nullptr), ipc, "a device put");
     check(CmiPut(ad, 0, host, 64, nullptr, nullptr, s), ipc,
           "a device put with a stream");
@@ -1261,16 +1265,26 @@ void on(Msg *m) {
            CmiAttachmentInFlight(ah));
     }
     CmiAttachment both[2] = {ad, ah};
+    // the notices waited for every transfer: this process's QD counts are
+    // final (a put through the network is processed where it lands)
     CmiDetachTargets(both, 2,
-                     [](void *a) { sendMsg(0, OP_DETACHED, 0, nullptr,
-                                           (int)(intptr_t)a); },
+                     [](void *a) { sendMsg(0, OP_DETACHED,
+                                           (int)(g_created - g_processed),
+                                           nullptr, (int)(intptr_t)a); },
                      (void *)(intptr_t)ipc);
     break;
   }
   case OP_DETACHED: {
+    // a put through the network is counted where it lands, which may come
+    // after the notice: checked again at the next message
     int want = m->a ? 3 : 5;
+    if (CmiCounterValue(c) > want) {
+      sendMsg(0, OP_DETACHED, m->round, nullptr, m->a);
+      break;
+    }
     if (CmiCounterValue(c) != want)
       fail("the counter is %d, expected %d", CmiCounterValue(c), want);
+    g_qdElsewhere = m->round;
     CmiRegionDestroy(rd, 0, allDone, nullptr);
     CmiRegionDestroy(rh, 0, allDone, nullptr);
     CmiCounterDestroy(c, 0, allDone, nullptr);
@@ -1618,8 +1632,10 @@ static const Case kCases[] = {
 };
 
 int main(int argc, char **argv) {
-  for (int i = 1; i < argc; i++)
+  for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "native") == 0) g_native = true;
+    if (strcmp(argv[i], "+nordma") == 0) g_nordma = true;
+  }
   for (int i = 1; i < argc && g_start == nullptr; i++)
     for (const Case &c : kCases)
       if (strcmp(argv[i], c.name) == 0) {
