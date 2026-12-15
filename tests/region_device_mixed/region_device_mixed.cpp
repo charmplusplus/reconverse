@@ -88,6 +88,10 @@
                CmiCounterValue that reads it complete, none in a second
                read), and one into a counter with an action (one flush
                before the action), each for a network origin only
+    move       one origin puts twice into a counter with N = 4; the owner
+               destroys the region and moves the counter: the move
+               flushes the network writes, and the region's destroy
+               flushes again before its done callback
     noreg      one origin: device memory that the network cannot register
                (allocationId fails, the range runs past the allocation) is
                refused through the network, nothing in flight, and goes
@@ -258,6 +262,11 @@ static void checkPath(bool able) {
 }
 // flushRemoteWrites runs for rounds with a network contribution
 static bool flushExpected() { return g_ops.flushRemoteWrites != nullptr; }
+// a region in a run of several processes with one-sided transfers is
+// registered with the network: its destroy flushes its device
+static int regionFlushes() {
+  return CmiNumNodes() > 1 && !g_nordma && flushExpected() ? 1 : 0;
+}
 // this process's flushes so far, and the device of the last one
 static void checkFlushes(int want, int dev, const char *when) {
   if (g_flushes.load() != want)
@@ -785,6 +794,8 @@ int reports;
 long long peerPuts; // puts the other processes' origins made
 std::vector<char> able;
 void destroyed(void *) {
+  // puts without a counter are flushed by the destroy, before done runs
+  checkFlushes(regionFlushes(), t_dev, "the region's destroy");
   for (int pe = 0; pe < npes(); pe++)
     if (able[pe])
       expectBytes((char *)mem + pe * kPiece, true, rounds(20) - 1, pe, kPiece,
@@ -1553,6 +1564,94 @@ void start() {
 }
 } // namespace fl
 
+// ---------------------------------------------------------------- move
+namespace mv {
+// A counter moved in a partial round: the owner's counter has N = 4, and
+// the origin (last PE) puts into the first two of four pieces of a device
+// region through one target. Once both have landed, and the origin's
+// registration has been applied (it attached to the region and to probe
+// counter P in one call, and its detach from P has called back, as in
+// detach_all), the owner destroys the region (the origin is still attached,
+// so the destroy waits) and moves the counter. The move flushes the network
+// writes of the partial round; the region's destroy, once the origin
+// detaches, flushes its device again before its done callback. The counter
+// made from the state completes its round with CmiCounterContribute.
+CmiRegion r;
+CmiCounter c, c2, P;
+void *mem;
+int path, dones, moveFlushes;
+void destroyed(void *) {
+  if (++dones == 3) finish("a move in a partial round flushed its writes");
+}
+void regionDone(void *) {
+  checkFlushes(moveFlushes + regionFlushes(), t_dev, "the region's destroy");
+  g_ops.freeDevice(mem);
+  destroyed(nullptr);
+}
+void onFire(void *, CmiCounter) { fail("the moved counter's round fired"); }
+void onMoved(void *, CmiCounter) {
+  CmiCounterDestroy(c2, 0, destroyed, nullptr);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START: { // origin
+    CmiTarget both[2] = {m->t, m->t2};
+    CmiAttachment out[2];
+    CmiAttachTargets(both, 2, out);
+    t_o.att = out[0];
+    t_o.att2 = out[1];
+    t_o.able = true;
+    t_o.src = devAlloc(2 * 4096);
+    fillDev(t_o.src, 0, 0, 4096);
+    fillDev((char *)t_o.src + 4096, 1, 0, 4096);
+    for (int i = 0; i < 2; i++)
+      if (CmiPut(t_o.att, i * 4096, (char *)t_o.src + i * 4096, 4096, nullptr,
+                 localCounter(), myStream()) != CMI_REGION_OK)
+        fail("move needs a device path");
+    t_o.path = myPath(true);
+    checkPath(true);
+    goWhenFired(2);
+    break;
+  }
+  case OP_GO: // origin: both puts' locals fired
+    CmiDetachTarget(t_o.att2, [](void *) { sendOp(0, OP_DONE, 0, t_o.path); },
+                    nullptr);
+    break;
+  case OP_DONE: // owner
+    path = m->a;
+    CmiCounterDestroy(P, 0, destroyed, nullptr);
+    waitUntil([] { return CmiCounterLanded(c) >= 2; }, [] {
+      CmiRegionDestroy(r, 0, regionDone, nullptr);
+      CmiCounterState st;
+      CmiCounterMove(c, &st);
+      checkFlushes(path == PATH_NET && flushExpected() ? 1 : 0, t_dev,
+                   "CmiCounterMove after 2 of 4 network puts");
+      moveFlushes = g_flushes.load();
+      expectBytes(mem, true, 0, 0, 4096, "piece 0 after the move");
+      expectBytes((char *)mem + 4096, true, 1, 0, 4096,
+                  "piece 1 after the move");
+      c2 = CmiCounterCreateFrom(&st, CmiCounterActionFn(onMoved, nullptr), 0);
+      CmiCounterContribute(c2, 2);
+      sendOp(lastPe(), OP_FINISH);
+    });
+    break;
+  case OP_FINISH: // origin
+    CmiDetachTarget(t_o.att, nullptr, nullptr);
+    break;
+  }
+}
+void start() {
+  mem = devAlloc(4 * 4096);
+  r = CmiRegionCreate(mem, 4 * 4096, CMI_MEM_DEVICE, t_dev, 0);
+  c = CmiCounterCreate(4, CmiCounterActionFn(onFire, nullptr), 0);
+  P = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  m->t2 = CmiTargetMake(nullptr, CMI_PIECE_ALL, P);
+  send(lastPe(), m);
+}
+} // namespace mv
+
 // --------------------------------------------------------------- noreg
 namespace noreg {
 // Device memory that the network cannot register is refused, with one
@@ -1769,6 +1868,7 @@ static const Case kCases[] = {
     {"regcache", regc::start, regc::on},
     {"flush", fl::start, fl::on},
     {"noreg", noreg::start, noreg::on},
+    {"move", mv::start, mv::on},
 };
 
 int main(int argc, char **argv) {

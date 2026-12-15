@@ -892,10 +892,17 @@ once per firing, before the action:
   header says so).
 - Contributions through IPC copies and copies within the process set
   nothing: their completion is an observed copy (G2's ordering argument).
-  A put without a counter is never flushed: no firing follows it, and
-  device work sees its data only after a firing of a counter named with
-  that region, as a host program learns of such data only through a counter
-  or a later message.
+  A put without a counter is not flushed by a firing: device work sees its
+  data after a firing of a counter named with that region, as a host
+  program learns of such data only through a counter or a later message.
+- Where no firing follows: `CmiCounterMove` runs `flushPending` before it
+  copies the state (a round handed over partly filled: the migrated
+  object's data is read before the new counter fires), and `completeRegion`
+  runs `flushRemoteWrites` for a device region with a network registration
+  before its done callback (puts without a counter, and writes that landed
+  after a move). A move alone does not cover writes that land after it:
+  Move requires only that the paired regions are not live, so it can run
+  before the region's destroy has completed.
 - The flush runs on LCI's emulated put with signal too, although its
   delivery-complete write may already make the data visible (decision Q101).
   A table with no `flushRemoteWrites` sets no bits; a measurement of the

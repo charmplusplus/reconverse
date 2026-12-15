@@ -512,6 +512,13 @@ void tryCompleteCounter(CmiCounterRec *c) {
 
 void completeRegion(CmiRegionRec *r) {
   PeState *ps = peState();
+  // network writes into a device region are visible to device work issued
+  // after its done callback (puts without a counter, rounds never fired)
+  if (r->kind == CMI_MEM_DEVICE && r->mr != comm_backend::MR_NULL) {
+    const CmiDeviceOps *ops = deviceOps();
+    if (ops != nullptr && ops->flushRemoteWrites != nullptr)
+      ops->flushRemoteWrites(r->devId);
+  }
   ps->regionGen[r->slot]++;
   // before the memory goes: an in-process put through a target of this
   // region now aborts
@@ -1267,6 +1274,8 @@ void CmiCounterMove(CmiCounter c, CmiCounterState *out) {
              "the round fired and its action has not started; call "
              "CmiCounterMove once it has (CmiCounterActionPending)\n", c->index,
              c->generation, c->ownerPe, c->roundsArmed);
+  // the partial round's network writes, before the caller reads the data
+  flushPending(c->line);
   out->word = c->line->word.load(std::memory_order_acquire);
   out->curN = c->curN;
   out->roundsArmed = c->roundsArmed;

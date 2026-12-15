@@ -303,7 +303,10 @@ size_t CmiRegionPieceLength(CmiRegion r, int piece);
 /* Completes once every attached process has detached and every contribution
    their detach notices report has landed; then done(arg) runs on this PE,
    and memory from CmiRegionAlloc is freed. Memory given to CmiRegionCreate
-   may be freed once done has run. done may be NULL.
+   may be freed once done has run. done may be NULL. For a device region
+   registered with the network (several processes, one-sided transfers),
+   flushRemoteWrites runs for its device before done, so device work issued
+   from done sees the network writes into it.
    When to call it, one of two points:
    (1) The action of a round that every origin's puts counted toward has
    started on the region's counter (for CMI_ACTION_NONE: CmiCounterValue
@@ -436,7 +439,9 @@ int CmiCounterActionPending(CmiCounter c);
    not been destroyed (call CmiRegionDestroy first: a put into the region
    would decrement this counter), and while CmiCounterActionPending(c) is 1
    (call it once the round's action has started, in the action or later).
-   It waits for nothing:
+   It runs flushRemoteWrites for the devices of the network writes into
+   device regions that reached c since its last firing, so device work
+   issued after it sees them. It waits for nothing:
    * Every contribution to c must have landed before the call; Charm++
      compares CmiCounterLanded with the contributions its origins report. A
      contribution through a target that arrives later finds the counter
@@ -713,14 +718,16 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    once before its action (a counter with no action: in CmiCounterValue,
    on its owner PE, when it reads the round complete), so device work the
    action issues sees the data; a get's local counter does the same for
-   the destination's device. A put without a counter is never flushed:
-   device work sees its data after a firing of a counter named with the
-   region. A get without local is never flushed either: device work may
-   not see the data in dst even once CmiAttachmentInFlight is 0. Where the
-   network path is missing (no one-sided transfers, or this process has no
-   device operations or a table without allocationBase or allocationId),
-   such device puts and gets return CMI_REGION_EUNSUPPORTED, with one
-   notice.
+   the destination's device; CmiCounterMove flushes a partial round's
+   writes, and the destroy of a device region registered with the network
+   flushes its device before done runs. A put without a counter is flushed
+   only there: before that, device work sees its data after a firing of a
+   counter named with the region. A get without local is never flushed:
+   device work may not see the data in dst even once CmiAttachmentInFlight
+   is 0. Where the network path is missing (no one-sided transfers, or
+   this process has no device operations or a table without allocationBase
+   or allocationId), such device puts and gets return
+   CMI_REGION_EUNSUPPORTED, with one notice.
    CmiPut and CmiGet issue a device copy with copyAsync on the caller's
    stream before they return, and abort if it fails. The completions are
    batched: a PE's device puts and gets on one stream of one device (the

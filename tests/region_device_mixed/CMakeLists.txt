@@ -19,7 +19,7 @@ endif()
 # processes without +ipc (the other process's origins put and get through
 # the network: the mock's device memory is host memory, which LCI carries).
 set(_cases mixed get nocounter two_regions refcount qd sequence local_order
-    regcache flush noreg)
+    regcache flush noreg move)
 foreach(_case ${_cases})
   add_test(NAME region_device_mixed_${_case}_1proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 1
@@ -67,7 +67,7 @@ foreach(_case mixed refcount)
   set_tests_properties(region_device_mixed_${_case}_randomized_net_2proc
     PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()
-foreach(_case mixed sequence local_order flush get)
+foreach(_case mixed sequence local_order flush get move)
   add_test(NAME region_device_mixed_${_case}_emulate_2proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
             $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
@@ -75,7 +75,7 @@ foreach(_case mixed sequence local_order flush get)
   set_tests_properties(region_device_mixed_${_case}_emulate_2proc PROPERTIES
     PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()
-foreach(_case mixed flush)
+foreach(_case mixed flush move nocounter)
   add_test(NAME region_device_mixed_${_case}_flush_off_2proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
             $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
