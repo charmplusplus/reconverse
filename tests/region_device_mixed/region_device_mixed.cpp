@@ -491,7 +491,12 @@ void on(Msg *m) {
     t_o.round = m->round + 1;
     break;
   }
-  case OP_FINISH: { // origin
+  case OP_FINISH: // origin
+    // the last round can fire before this PE's local counter does: each
+    // is a message, and +randomized_msgq may run them in either order
+    goWhenFired(rounds(30));
+    break;
+  case OP_GO: { // origin, once the local counter has seen every put
     if (t_o.able && t_o.localFired != rounds(30))
       fail("the local counter fired %d times for %d puts", t_o.localFired,
            rounds(30));
