@@ -750,6 +750,12 @@ void CmiRegionSetDeviceOps(const CmiDeviceOps *ops);
    process holds: one per allocation an attachment reaches, closed once the
    last registration using it has sent its detach notice. */
 int CmiRegionDeviceIpcMappings(void);
+/* The network registrations of device allocations used as sources of
+   device puts and destinations of device gets to and from other processes
+   that this process keeps (+region_device_reg_cache, default 1024): one per
+   allocation, made at its first such transfer and checked against the
+   allocation's id at every later one. */
+int CmiRegionDeviceRegistrations(void);
 /* CmiDeviceOpsNative's copyAsync returns the stream's device:
    cudaStreamGetDevice (CUDA 12.8 and later) or hipStreamGetDevice; for the
    NULL stream, and with CUDA before 12.8, the device current at the CmiPut

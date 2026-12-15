@@ -1047,6 +1047,7 @@ void CmiRegionNodeInit(char **argv) {
                    "empty, so that the owner can act while an index is on "
                    "it");
 #endif
+  deviceNodeInit(argv);
   shmNodeInit(argv, g_counterLimit, g_verbose);
 }
 

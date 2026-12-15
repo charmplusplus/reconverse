@@ -273,6 +273,20 @@ IpcMapping *ipcAcquire(const CmiTarget &t, const char **why);
 void ipcRelease(IpcMapping *m);
 // The mapped base of m.
 char *ipcMapped(const IpcMapping *m);
+// A network registration of a device allocation (conv-region-device.cpp).
+struct SourceReg;
+// The registration of the allocation holding [p, p + bytes), made on a miss,
+// its in-flight count raised, *mr set to it; null with *mr MR_NULL where p
+// is not in an allocation the operations can name (host memory), or they
+// lack allocationBase or allocationId: the backend then registers for the
+// transfer. On the calling PE, never inside a network completion.
+SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr);
+// Lowers its in-flight count; any thread. Null is allowed.
+void sourceRelease(SourceReg *e);
+// +region_device_ipc, +region_device_flush and +region_device_reg_cache
+void deviceNodeInit(char **argv);
+bool deviceIpcOn();
+bool deviceFlushOn();
 #if CMI_REGION_CHECKS
 // +region_test_completion_delay: spin in operationDone, for tests
 void testCompletionDelay();

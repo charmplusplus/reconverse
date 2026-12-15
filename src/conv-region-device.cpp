@@ -5,6 +5,7 @@
 // (section 8).
 
 #include <algorithm>
+#include <iterator>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -265,6 +266,155 @@ char *ipcMapped(const IpcMapping *m) { return m->mapped; }
 
 int CmiRegionDeviceIpcMappings(void) {
   return g_ipcMappings.load(std::memory_order_relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// The process's network registrations of device sources and destinations
+// (doc/internals/persistent-family.md, "The registration cache"): one per
+// allocation, keyed by its base and checked against its allocation id at
+// every lookup. An entry that is replaced or evicted leaves the table at
+// once and is deregistered by a later lookup, on a PE, once nothing is in
+// flight on it: never inside a network completion.
+
+namespace cmi_region {
+
+struct SourceReg {
+  uintptr_t base;
+  size_t bytes;
+  uint64_t id;
+  comm_backend::mr_t mr;
+  int inFlight;  // transfers issued and not locally complete
+  bool inTable;  // false: replaced or evicted, deregistered at 0 in flight
+  uint64_t lastUse;
+};
+
+} // namespace cmi_region
+
+namespace {
+
+std::mutex g_regLock;
+std::map<uintptr_t, SourceReg *> g_regs; // by base
+std::vector<SourceReg *> g_regDead;      // out of the table, nothing in flight
+uint64_t g_regClock = 0;
+size_t g_regMax = 1024; // +region_device_reg_cache
+bool g_deviceIpc = true;   // +region_device_ipc
+bool g_deviceFlush = true; // +region_device_flush
+
+// Takes e out of the table. Under g_regLock.
+void regRemove(SourceReg *e) {
+  g_regs.erase(e->base);
+  e->inTable = false;
+  if (e->inFlight == 0) g_regDead.push_back(e);
+}
+
+void regDeregisterDead() {
+  std::vector<SourceReg *> dead;
+  {
+    std::lock_guard<std::mutex> g(g_regLock);
+    dead.swap(g_regDead);
+  }
+  for (SourceReg *e : dead) {
+    comm_backend::deregisterMemory(e->mr);
+    delete e;
+  }
+}
+
+} // namespace
+
+namespace cmi_region {
+
+SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr) {
+  *mr = comm_backend::MR_NULL;
+  const CmiDeviceOps *ops = deviceOps();
+  uint64_t id = 0;
+  if (ops == nullptr || ops->allocationBase == nullptr ||
+      ops->allocationId == nullptr || bytes == 0 ||
+      ops->allocationId(p, &id) != 0)
+    return nullptr;
+  regDeregisterDead();
+  uintptr_t a = (uintptr_t)p;
+  std::lock_guard<std::mutex> g(g_regLock);
+  SourceReg *e = nullptr;
+  auto it = g_regs.upper_bound(a);
+  if (it != g_regs.begin()) {
+    SourceReg *c = std::prev(it)->second;
+    if (a - c->base < c->bytes) {
+      if (c->id == id && bytes <= c->bytes - (a - c->base)) e = c;
+      else regRemove(c); // freed, and another allocation at its address
+    }
+  }
+  if (e == nullptr) {
+    uintptr_t base = 0;
+    size_t n = 0;
+    if (ops->allocationBase(p, &base, &n) != 0 || a < base ||
+        a - base > n || bytes > n - (a - base))
+      return nullptr;
+    // entries over this allocation's range are of freed allocations
+    for (auto o = g_regs.lower_bound(base);
+         o != g_regs.end() && o->first < base + n;)
+      regRemove((o++)->second);
+    e = new SourceReg{base, n, id, comm_backend::registerMemory((void *)base, n),
+                      0, true, 0};
+    g_regs[base] = e;
+    while (g_regs.size() > g_regMax) {
+      SourceReg *lru = nullptr;
+      for (auto &kv : g_regs)
+        if (kv.second != e && kv.second->inFlight == 0 &&
+            (lru == nullptr || kv.second->lastUse < lru->lastUse))
+          lru = kv.second;
+      if (lru == nullptr) break;
+      regRemove(lru);
+    }
+  }
+  e->inFlight++;
+  e->lastUse = ++g_regClock;
+  *mr = e->mr;
+  return e;
+}
+
+void sourceRelease(SourceReg *e) {
+  if (e == nullptr) return;
+  std::lock_guard<std::mutex> g(g_regLock);
+  if (--e->inFlight == 0 && !e->inTable) g_regDead.push_back(e);
+}
+
+bool deviceIpcOn() { return g_deviceIpc; }
+bool deviceFlushOn() { return g_deviceFlush; }
+
+void deviceNodeInit(char **argv) {
+  int n = (int)g_regMax;
+  if (CmiGetArgIntDesc(argv, "+region_device_reg_cache", &n,
+                       "network registrations of device sources and "
+                       "destinations a process keeps (default 1024)")) {
+    if (n < 1) CmiAbort("+region_device_reg_cache %d: give at least 1\n", n);
+    g_regMax = (size_t)n;
+  }
+  char *v = nullptr;
+  if (CmiGetArgStringDesc(argv, "+region_device_ipc", &v,
+                          "on (default) or off: whether a device put or get "
+                          "from a host peer goes through a CUDA or HIP IPC "
+                          "mapping (+ipc); off, it goes through the network")) {
+    if (strcmp(v, "off") == 0) g_deviceIpc = false;
+    else if (strcmp(v, "on") != 0)
+      CmiAbort("+region_device_ipc %s: give on or off\n", v);
+  }
+  v = nullptr;
+  if (CmiGetArgStringDesc(argv, "+region_device_flush", &v,
+                          "auto (default) or off: whether a counter fed by "
+                          "network writes into device memory flushes them "
+                          "(GPUDirect) before its action; off is for "
+                          "measuring the flush, not for use")) {
+    if (strcmp(v, "off") == 0) g_deviceFlush = false;
+    else if (strcmp(v, "auto") != 0)
+      CmiAbort("+region_device_flush %s: give auto or off\n", v);
+  }
+}
+
+} // namespace cmi_region
+
+int CmiRegionDeviceRegistrations(void) {
+  std::lock_guard<std::mutex> g(g_regLock);
+  return (int)g_regs.size();
 }
 
 // ---------------------------------------------------------------------------
