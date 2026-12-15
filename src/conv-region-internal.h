@@ -300,9 +300,11 @@ char *ipcMapped(const IpcMapping *m);
 struct SourceReg;
 // The registration of the allocation holding [p, p + bytes), made on a miss,
 // its in-flight count raised, *mr set to it; null with *mr MR_NULL where p
-// is not in an allocation the operations can name (host memory), or they
-// lack allocationBase or allocationId: the backend then registers for the
-// transfer. On the calling PE, never inside a network completion.
+// is not in an allocation the operations can name (host memory), where the
+// range runs past the allocation, or where they lack allocationBase or
+// allocationId: the backend then registers for the transfer. Aborts if an
+// entry of a freed allocation still has transfers in flight. On the
+// calling PE, never inside a network completion.
 SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr);
 // Lowers its in-flight count; any thread. Null is allowed.
 void sourceRelease(SourceReg *e);

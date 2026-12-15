@@ -832,17 +832,23 @@ per process, keyed by the allocation (`SourceReg` in
 `conv-region-device.cpp`, under its own mutex): {base, size, allocation id,
 `mr`, in flight, last use}. `sourceAcquire`, at the `CmiPut` or `CmiGet`
 call, asks `allocationId` for the pointer (one driver call), finds the entry
-whose range holds it, and uses it if the id matches; an entry whose id
-differs (the allocation was freed and another made at that address) leaves
-the table. A miss asks `allocationBase` for the allocation, drops the
-entries over its range (freed allocations), registers the whole allocation
-(`registerMemory`; LCI registers lazily, per LCI device, on the device the
-transfer uses, at the issue), and inserts it. Beyond
-`+region_device_reg_cache` entries (default 1024) the least recently used
-one with nothing in flight leaves the table. An entry out of the table is
-deregistered by a later `sourceAcquire`, on a PE, once its in-flight count
-is 0 (`sourceRelease`, at the local completion, only moves it to a list):
-never inside a network completion. Host memory (where `allocationId` fails),
+whose range holds it, and uses it if the id matches and the transfer lies
+within the entry's range; an entry whose id differs (the allocation was
+freed and another made at that address) leaves the table. A miss asks
+`allocationBase` for the allocation, drops the entries over its range
+(freed allocations), registers the whole allocation (`registerMemory`; LCI
+registers lazily, per LCI device, on the device the transfer uses, at the
+issue), and inserts it. Beyond `+region_device_reg_cache` entries (default
+1024) the least recently used one with nothing in flight leaves the table.
+An entry leaves the table only with nothing in flight, and the lookup that
+removes it deregisters it after releasing the mutex: on a PE, never inside
+a network completion. An entry of a freed allocation with transfers in
+flight aborts: the header requires a put's source and a get's destination
+to stay allocated until local's decrement, and `sourceRelease` runs before
+that decrement in both completions, so in flight means the rule was
+broken (detected only when the address has been reused meanwhile). A
+transfer whose id matches but whose range runs past the allocation keeps
+the entry and gets `MR_NULL`. Host memory (where `allocationId` fails),
 and tables without `allocationId` or `allocationBase`, get `MR_NULL`, and the
 backend registers for the transfer, as for host puts; pinned host memory
 that the driver names is cached like device memory. Without the id check a

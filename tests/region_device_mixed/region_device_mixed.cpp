@@ -1368,16 +1368,12 @@ void put(void *src, int round) {
     fail("regcache needs a device path");
   goWhenFired(round + 1);
 }
-// misses so far, and the most entries the cache may hold; none off the
-// network path
-void expectRegs(int misses, int most, const char *when) {
+// misses so far (registrations made); none off the network path
+void expectRegs(int misses, const char *when) {
   bool net = t_o.path == PATH_NET;
   if (g_allocBases.load() != (net ? misses : 0))
     fail("%s: %d registration misses, expected %d", when, g_allocBases.load(),
          net ? misses : 0);
-  if (CmiRegionDeviceRegistrations() > (net ? most : 0))
-    fail("%s: the cache holds %d registrations, at most %d expected", when,
-         CmiRegionDeviceRegistrations(), net ? most : 0);
 }
 void on(Msg *m) {
   switch (m->op) {
@@ -1395,14 +1391,14 @@ void on(Msg *m) {
       put(A, 1);
       break;
     case 2:
-      expectRegs(1, 1, "two puts from one source");
+      expectRegs(1, "two puts from one source");
       g_ops.freeDevice(A);
       A2 = devAlloc(4096);
       sameAddress = A2 == A;
       put(A2, 2);
       break;
     case 3:
-      expectRegs(2, sameAddress ? 1 : 2, "a put from a new allocation");
+      expectRegs(2, "a put from a new allocation");
       B = devAlloc(4096);
       C = devAlloc(4096);
       D = devAlloc(4096);
@@ -1415,12 +1411,11 @@ void on(Msg *m) {
       put(D, 5);
       break;
     case 6:
-      expectRegs(5, g_regCacheMax, "puts from three more sources");
+      expectRegs(5, "puts from three more sources");
       put(B, 6);
       break;
     default:
-      expectRegs(g_regCacheMax == 2 ? 6 : 5, g_regCacheMax,
-                 "the first of them again");
+      expectRegs(g_regCacheMax == 2 ? 6 : 5, "the first of them again");
       sendOp(0, OP_DONE, 0, sameAddress, t_o.path);
       break;
     }

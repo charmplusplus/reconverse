@@ -682,9 +682,10 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    get from it, entered in the batch below with a 0-byte copyAsync and
    issued from this PE's scheduler at the batch's completion, so after the
    work queued on the stream; the source (get: destination) is registered
-   once per allocation (CmiRegionDeviceRegistrations). A host peer that
-   uses the network prints one notice saying why. On the owner, a counter
-   whose round received such a write runs flushRemoteWrites for the
+   once per allocation and kept (+region_device_reg_cache, default 1024),
+   checked against the allocation's id at every later transfer. A host
+   peer that uses the network prints one notice saying why. On the owner, a
+   counter whose round received such a write runs flushRemoteWrites for the
    region's device once before its action (a counter with no action: in
    CmiCounterValue, on its owner PE, when it reads the round complete), so
    device work the action issues sees the data; a get's local counter does
@@ -773,12 +774,6 @@ void CmiRegionSetDeviceOps(const CmiDeviceOps *ops);
    process holds: one per allocation an attachment reaches, closed once the
    last registration using it has sent its detach notice. */
 int CmiRegionDeviceIpcMappings(void);
-/* The network registrations of device allocations used as sources of
-   device puts and destinations of device gets to and from other processes
-   that this process keeps (+region_device_reg_cache, default 1024): one per
-   allocation, made at its first such transfer and checked against the
-   allocation's id at every later one. */
-int CmiRegionDeviceRegistrations(void);
 /* CmiDeviceOpsNative's copyAsync returns the stream's device:
    cudaStreamGetDevice (CUDA 12.8 and later) or hipStreamGetDevice; for the
    NULL stream, and with CUDA before 12.8, the device current at the CmiPut

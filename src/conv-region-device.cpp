@@ -278,9 +278,8 @@ int CmiRegionDeviceIpcMappings(void) {
 // The process's network registrations of device sources and destinations
 // (doc/internals/persistent-family.md, "The registration cache"): one per
 // allocation, keyed by its base and checked against its allocation id at
-// every lookup. An entry that is replaced or evicted leaves the table at
-// once and is deregistered by a later lookup, on a PE, once nothing is in
-// flight on it: never inside a network completion.
+// every lookup. An entry leaves the table only with nothing in flight, and
+// is deregistered by the lookup that removes it, on a PE.
 
 namespace cmi_region {
 
@@ -289,8 +288,7 @@ struct SourceReg {
   size_t bytes;
   uint64_t id;
   comm_backend::mr_t mr;
-  int inFlight;  // transfers issued and not locally complete
-  bool inTable;  // false: replaced or evicted, deregistered at 0 in flight
+  int inFlight; // transfers issued and not locally complete
   uint64_t lastUse;
 };
 
@@ -300,28 +298,21 @@ namespace {
 
 std::mutex g_regLock;
 std::map<uintptr_t, SourceReg *> g_regs; // by base
-std::vector<SourceReg *> g_regDead;      // out of the table, nothing in flight
 uint64_t g_regClock = 0;
 size_t g_regMax = 1024; // +region_device_reg_cache
 bool g_deviceIpc = true; // +region_device_ipc
 
-// Takes e out of the table. Under g_regLock.
-void regRemove(SourceReg *e) {
+// Takes e, an entry of a freed allocation, out of the table; dead collects
+// it for deregistration. Under g_regLock.
+void regRemoveFreed(SourceReg *e, std::vector<SourceReg *> &dead) {
+  if (e->inFlight > 0)
+    CmiAbort("CmiPut/CmiGet: the device allocation at %p (%zu bytes) was "
+             "freed while %d device puts from it or gets into it to another "
+             "process were in flight; a put's source and a get's destination "
+             "must stay allocated until its local counter's decrement\n",
+             (void *)e->base, e->bytes, e->inFlight);
   g_regs.erase(e->base);
-  e->inTable = false;
-  if (e->inFlight == 0) g_regDead.push_back(e);
-}
-
-void regDeregisterDead() {
-  std::vector<SourceReg *> dead;
-  {
-    std::lock_guard<std::mutex> g(g_regLock);
-    dead.swap(g_regDead);
-  }
-  for (SourceReg *e : dead) {
-    comm_backend::deregisterMemory(e->mr);
-    delete e;
-  }
+  dead.push_back(e);
 }
 
 } // namespace
@@ -336,51 +327,70 @@ SourceReg *sourceAcquire(const void *p, size_t bytes, comm_backend::mr_t *mr) {
       ops->allocationId == nullptr || bytes == 0 ||
       ops->allocationId(p, &id) != 0)
     return nullptr;
-  regDeregisterDead();
   uintptr_t a = (uintptr_t)p;
-  std::lock_guard<std::mutex> g(g_regLock);
+  std::vector<SourceReg *> dead;
   SourceReg *e = nullptr;
-  auto it = g_regs.upper_bound(a);
-  if (it != g_regs.begin()) {
-    SourceReg *c = std::prev(it)->second;
-    if (a - c->base < c->bytes) {
-      if (c->id == id && bytes <= c->bytes - (a - c->base)) e = c;
-      else regRemove(c); // freed, and another allocation at its address
+  {
+    std::lock_guard<std::mutex> g(g_regLock);
+    auto it = g_regs.upper_bound(a);
+    if (it != g_regs.begin()) {
+      SourceReg *c = std::prev(it)->second;
+      if (a - c->base < c->bytes) {
+        if (c->id != id) regRemoveFreed(c, dead); // another allocation now
+        else if (bytes > c->bytes - (a - c->base)) return nullptr; // past it
+        else e = c;
+      }
+    }
+    if (e == nullptr) {
+      uintptr_t base = 0;
+      size_t n = 0;
+      if (ops->allocationBase(p, &base, &n) != 0 || a < base ||
+          a - base > n || bytes > n - (a - base)) {
+        e = nullptr;
+      } else {
+        // entries over this allocation's range are of freed allocations
+        for (auto o = g_regs.lower_bound(base);
+             o != g_regs.end() && o->first < base + n;)
+          regRemoveFreed((o++)->second, dead);
+        e = new SourceReg{base, n, id,
+                          comm_backend::registerMemory((void *)base, n), 0, 0};
+        g_regs[base] = e;
+        while (g_regs.size() > g_regMax) {
+          SourceReg *lru = nullptr;
+          for (auto &kv : g_regs)
+            if (kv.second != e && kv.second->inFlight == 0 &&
+                (lru == nullptr || kv.second->lastUse < lru->lastUse))
+              lru = kv.second;
+          if (lru == nullptr) break; // every other entry is in flight
+          g_regs.erase(lru->base);
+          dead.push_back(lru);
+        }
+        CmiAssert(g_regs.size() <= g_regMax ||
+                  std::all_of(g_regs.begin(), g_regs.end(),
+                              [e](const std::pair<const uintptr_t,
+                                                  SourceReg *> &kv) {
+                                return kv.second == e ||
+                                       kv.second->inFlight > 0;
+                              }));
+      }
+    }
+    if (e != nullptr) {
+      e->inFlight++;
+      e->lastUse = ++g_regClock;
+      *mr = e->mr;
     }
   }
-  if (e == nullptr) {
-    uintptr_t base = 0;
-    size_t n = 0;
-    if (ops->allocationBase(p, &base, &n) != 0 || a < base ||
-        a - base > n || bytes > n - (a - base))
-      return nullptr;
-    // entries over this allocation's range are of freed allocations
-    for (auto o = g_regs.lower_bound(base);
-         o != g_regs.end() && o->first < base + n;)
-      regRemove((o++)->second);
-    e = new SourceReg{base, n, id, comm_backend::registerMemory((void *)base, n),
-                      0, true, 0};
-    g_regs[base] = e;
-    while (g_regs.size() > g_regMax) {
-      SourceReg *lru = nullptr;
-      for (auto &kv : g_regs)
-        if (kv.second != e && kv.second->inFlight == 0 &&
-            (lru == nullptr || kv.second->lastUse < lru->lastUse))
-          lru = kv.second;
-      if (lru == nullptr) break;
-      regRemove(lru);
-    }
+  for (SourceReg *d : dead) {
+    comm_backend::deregisterMemory(d->mr);
+    delete d;
   }
-  e->inFlight++;
-  e->lastUse = ++g_regClock;
-  *mr = e->mr;
   return e;
 }
 
 void sourceRelease(SourceReg *e) {
   if (e == nullptr) return;
   std::lock_guard<std::mutex> g(g_regLock);
-  if (--e->inFlight == 0 && !e->inTable) g_regDead.push_back(e);
+  e->inFlight--;
 }
 
 bool deviceIpcOn() { return g_deviceIpc; }
@@ -405,11 +415,6 @@ void deviceNodeInit(char **argv) {
 }
 
 } // namespace cmi_region
-
-int CmiRegionDeviceRegistrations(void) {
-  std::lock_guard<std::mutex> g(g_regLock);
-  return (int)g_regs.size();
-}
 
 // ---------------------------------------------------------------------------
 // The mock operations: device memory is host memory, recorded with its
