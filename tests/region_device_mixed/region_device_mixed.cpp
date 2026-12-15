@@ -82,7 +82,8 @@
                registration: one allocationBase call), frees it and puts
                from a new allocation (registered again), then, with
                +region_device_reg_cache 2, from three live sources and the
-               first again (evicted: registered again); at most 2 kept
+               first again (evicted: registered again); the owner checks
+               the bytes of every put
     flush      one origin: a put without a counter (no flush), a put into a
                counter with no action (one flush, in the owner's
                CmiCounterValue that reads it complete, none in a second
@@ -1369,30 +1370,41 @@ void start() {
 
 // ------------------------------------------------------------ regcache
 namespace regc {
-// The origin (last PE) puts 4096 bytes from a series of sources, each put
-// waiting for its local counter; its process's allocationBase calls are the
-// registration cache's misses (doc: "The registration cache"). The owner's
-// counter (no action, N = 7) ends when all have landed.
+// The origin (last PE) puts 4096 bytes from a series of sources; its
+// process's allocationBase calls are the registration cache's misses (doc:
+// "The registration cache"). The owner's counter (N = 1) checks the bytes
+// of every put, the one from the reallocated source among them, and
+// acknowledges it; each put waits for that and for its local counter.
 CmiRegion r;
 CmiCounter c;
 void *mem;
-int dones;
+int dones, seen, acks;
+bool waiting;
 void *A, *A2, *B, *C, *D;
 int step, sameAddress;
 const int kPuts = 7;
 void destroyed(void *) {
   if (++dones < 2) return;
   static char what[160];
-  snprintf(what, sizeof(what), "%d puts from 5 sources, a reallocation %s "
-           "the first source's address", kPuts,
+  snprintf(what, sizeof(what), "%d puts from 5 sources, each checked, a "
+           "reallocation %s the first source's address", kPuts,
            sameAddress ? "at" : "not at");
   finish(what);
+}
+void onPut(void *, CmiCounter) {
+  expectBytes(mem, true, seen, 0, 4096, "a put's bytes");
+  int path = expectedPath(CmiNodeOf(lastPe()));
+  if (path >= 0)
+    checkFlushes(path == PATH_NET && flushExpected() ? seen + 1 : 0, t_dev,
+                 "a put's firing");
+  sendOp(lastPe(), OP_ROUND, ++seen);
 }
 void put(void *src, int round) {
   fillDev(src, round, 0, 4096);
   if (!accepted(CmiPut(t_o.att, 0, src, 4096, nullptr, localCounter(),
                        myStream()), "a device put"))
     fail("regcache needs a device path");
+  waiting = true;
   goWhenFired(round + 1);
 }
 // misses so far (registrations made); none off the network path
@@ -1401,6 +1413,47 @@ void expectRegs(int misses, const char *when) {
   if (g_allocBases.load() != (net ? misses : 0))
     fail("%s: %d registration misses, expected %d", when, g_allocBases.load(),
          net ? misses : 0);
+}
+void next() {
+  switch (++step) {
+  case 1:
+    put(A, 1);
+    break;
+  case 2:
+    expectRegs(1, "two puts from one source");
+    g_ops.freeDevice(A);
+    A2 = devAlloc(4096);
+    sameAddress = A2 == A;
+    put(A2, 2);
+    break;
+  case 3:
+    expectRegs(2, "a put from a new allocation");
+    B = devAlloc(4096);
+    C = devAlloc(4096);
+    D = devAlloc(4096);
+    put(B, 3);
+    break;
+  case 4:
+    put(C, 4);
+    break;
+  case 5:
+    put(D, 5);
+    break;
+  case 6:
+    expectRegs(5, "puts from three more sources");
+    put(B, 6);
+    break;
+  default:
+    expectRegs(g_regCacheMax == 2 ? 6 : 5, "the first of them again");
+    sendOp(0, OP_DONE, 0, sameAddress);
+    break;
+  }
+}
+// the owner acknowledged the put and its local counter fired
+void tryNext() {
+  if (!waiting || acks < step + 1 || t_o.localFired < step + 1) return;
+  waiting = false;
+  next();
 }
 void on(Msg *m) {
   switch (m->op) {
@@ -1412,50 +1465,17 @@ void on(Msg *m) {
     checkPath(true);
     put(A, 0);
     break;
-  case OP_GO: // origin: the previous put's local fired
-    switch (++step) {
-    case 1:
-      put(A, 1);
-      break;
-    case 2:
-      expectRegs(1, "two puts from one source");
-      g_ops.freeDevice(A);
-      A2 = devAlloc(4096);
-      sameAddress = A2 == A;
-      put(A2, 2);
-      break;
-    case 3:
-      expectRegs(2, "a put from a new allocation");
-      B = devAlloc(4096);
-      C = devAlloc(4096);
-      D = devAlloc(4096);
-      put(B, 3);
-      break;
-    case 4:
-      put(C, 4);
-      break;
-    case 5:
-      put(D, 5);
-      break;
-    case 6:
-      expectRegs(5, "puts from three more sources");
-      put(B, 6);
-      break;
-    default:
-      expectRegs(g_regCacheMax == 2 ? 6 : 5, "the first of them again");
-      sendOp(0, OP_DONE, 0, sameAddress, t_o.path);
-      break;
-    }
+  case OP_ROUND: // origin: the owner checked a put
+    acks = m->round;
+    tryNext();
+    break;
+  case OP_GO: // origin: the put's local fired
+    tryNext();
     break;
   case OP_DONE: // owner
     sameAddress = m->a;
-    t_o.path = m->b;
-    waitUntil([] { return CmiCounterValue(c) <= 0; }, [] {
-      expectBytes(mem, true, kPuts - 1, 0, 4096, "the piece");
-      checkFlushes(t_o.path == PATH_NET && flushExpected() ? 1 : 0, t_dev,
-                   "the owner's read of the counter");
-      sendOp(lastPe(), OP_FINISH);
-    });
+    if (seen != kPuts) fail("the owner checked %d puts of %d", seen, kPuts);
+    sendOp(lastPe(), OP_FINISH);
     break;
   case OP_FINISH: // origin
     CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
@@ -1468,7 +1488,8 @@ void on(Msg *m) {
 }
 void start() {
   mem = CmiRegionAlloc(4096, CMI_MEM_DEVICE, t_dev, 0, &r);
-  c = CmiCounterCreate(kPuts, CmiCounterActionNone(), 0);
+  c = CmiCounterCreate(1, CmiCounterActionFn(onPut, nullptr),
+                       CMI_COUNTER_AUTO_REARM);
   Msg *m = newMsg(OP_START);
   m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
   send(lastPe(), m);
