@@ -872,12 +872,13 @@ issue), and inserts it. Beyond `+region_device_reg_cache` entries (default
 An entry leaves the table only with nothing in flight, and the lookup that
 removes it deregisters it after releasing the mutex: on a PE, never inside
 a network completion. An entry of a freed allocation with transfers in
-flight aborts: the header requires a put's source and a get's destination
-to stay allocated until local's decrement, and `sourceRelease` runs before
-that decrement in both completions, so in flight means the rule was
-broken (detected only when the address has been reused meanwhile). A
-transfer whose id matches but whose range runs past the allocation keeps
-the entry. Where no registration can be obtained (`allocationId` or
+flight aborts: the header requires a device put's source and a device
+get's destination to stay allocated until local's decrement, or, without
+local, until `CmiAttachmentInFlight(a)` is 0; `sourceRelease` runs before
+that decrement and before the attachment's in-flight count drops, in both
+completions, so in flight means the rule was broken (detected only when
+the address has been reused meanwhile). A transfer whose id matches but
+whose range runs past the allocation keeps the entry. Where no registration can be obtained (`allocationId` or
 `allocationBase` fails, or the range runs past the allocation),
 `sourceAcquire` asks `pointerDevice`: host memory gets `MR_NULL` and the
 backend registers it for the transfer, as for host puts; device memory is

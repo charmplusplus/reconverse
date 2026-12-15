@@ -593,7 +593,11 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    returns; a put with signal reads src until its local completion, which
    only local shows. So without local, change src only when something else
    says the put has landed (for example the owner's next round of data,
-   design 4.5), or keep a separate buffer per round. */
+   design 4.5), or keep a separate buffer per round. A device put's src
+   and a device get's dst must stay allocated, not only unchanged, until
+   local's decrement, or, without local, until CmiAttachmentInFlight(a) is
+   0; a reply from the owner does not show it (the network registration of
+   src or dst is released at the local completion). */
 CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
                                   const void *src, size_t bytes,
                                   const CmiLayout *srcLayout, CmiCounter local,
@@ -614,8 +618,9 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
    path, where the network has no one-sided transfers, for a host region
    with a stream, where this process's device operations lack the network
    members, and for device memory as dst that the network cannot register.
-   Error-checking builds abort on device memory as dst of a get that is not
-   a device get. */
+   A device get's dst stays allocated as CmiPut states for a device put's
+   src. Error-checking builds abort on device memory as dst of a get that
+   is not a device get. */
 CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                                   const CmiLayout *dstLayout, CmiAttachment a,
                                   size_t offset, CmiCounter local,
@@ -770,8 +775,8 @@ typedef struct CmiDeviceOps {
   /* The same-host members (optional; a table without allocationBase,
      ipcGetHandle, ipcOpen or ipcClose has no same-host device path, and
      its transfers to a host peer go through the network, which needs
-     allocationBase too). Each leaves no error pending in the device runtime
-     when it fails. */
+     allocationBase and allocationId too). Each leaves no error pending in
+     the device runtime when it fails. */
   /* *base and *bytes receive the first address and the size of the
      allocation holding p; 0 on success */
   int (*allocationBase)(const void *p, uintptr_t *base, size_t *bytes);
@@ -790,9 +795,15 @@ typedef struct CmiDeviceOps {
   int (*numDevices)(void); /* devices visible to this process */
   /* The network members. */
   /* makes the writes the network has completed into device dev's memory
-     visible to device work issued after this call; called on the owner PE
-     before a counter's action runs (see "Device memory" above). Optional:
-     NULL where no flush is needed */
+     visible to device work issued after this call. Called on the PE that
+     owns a counter whose round counted such writes (puts into a device
+     region, or a get into device memory with that counter as local):
+     before the counter's action runs (see "Device memory" above), when
+     CmiCounterValue finds a counter with no action complete, and in
+     CmiCounterMove; and in the destroy of a device region. dev need not be
+     the calling PE's current device: the member makes dev current for the
+     flush and restores the previous one. Optional: NULL where no flush is
+     needed */
   void (*flushRemoteWrites)(int dev);
   /* *id receives a number naming the allocation that holds p, never reused
      for another allocation of this process; 0 on success. With

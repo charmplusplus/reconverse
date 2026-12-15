@@ -324,8 +324,10 @@ void regRemoveFreed(SourceReg *e, std::vector<SourceReg *> &dead) {
   if (e->inFlight > 0)
     CmiAbort("CmiPut/CmiGet: the device allocation at %p (%zu bytes) was "
              "freed while %d device puts from it or gets into it to another "
-             "process were in flight; a put's source and a get's destination "
-             "must stay allocated until its local counter's decrement\n",
+             "process were in flight; a device put's source and a device "
+             "get's destination must stay allocated until local's decrement, "
+             "or, without local, until CmiAttachmentInFlight(a) is 0 "
+             "(conv-region.h, CmiPut)\n",
              (void *)e->base, e->bytes, e->inFlight);
   g_regs.erase(e->base);
   dead.push_back(e);
