@@ -695,7 +695,10 @@ before any open by comparing device keys. Every call runs
 under the attach table lock, which also keeps two PEs from opening one
 handle at once (CUDA does not promise that two opens of one handle in one
 process work); an attach that opens holds the lock for the open, 0.1 to 2.7
-ms on Delta. `CmiRegionDeviceIpcMappings()` returns the table's size.
+ms on Delta, and the release holds it for the close. G2 keeps both under the
+lock (decision Q97, 2026-12-14); what that costs a batched attach of many
+allocations, and an attach after each load-balancing step, is measured at
+G5. `CmiRegionDeviceIpcMappings()` returns the table's size.
 
 **Close.** A registration's mapping is released in `releaseMappings`, which
 runs when its detach notice is built: from `oweNotice` when nothing is in
