@@ -502,8 +502,8 @@ reconverse:
   The driver API (`cuStreamGetCtx`) would answer for any stream on CUDA 12.0
   to 12.7; the library links `libcuda` since G2 (for `cuMemGetAddressRange`,
   below), but the rule above stays.
-  The same-host members are the legacy IPC calls: `allocationBase` is
-  `cuMemGetAddressRange` (the runtime has no call for it; the pointer's
+  The same-host members are the legacy IPC calls: `allocationBase` (base
+  and size) is `cuMemGetAddressRange` (the runtime has no call for it; the pointer's
   device is made current first, so that its primary context is) or
   `hipMemGetAddressRange`; `ipcGetHandle` is `cudaIpcGetMemHandle` or
   `hipIpcGetMemHandle`, always given the allocation's base: HIP's handling
@@ -639,7 +639,10 @@ which refuses `+ipc`, take the fallback below).
 
 **The handle.** At the first `CmiTargetMake` of a device region whose
 target names the shared counter area, the owner asks the operations for the
-allocation's base (`allocationBase`), exports the handle of that base
+allocation's base and size (`allocationBase`), refuses the export if the
+region runs past the allocation (a region over two adjacent allocations,
+which `checkMemory`'s check of the region's two ends accepts, would reach
+past the mapping), exports the handle of that base
 (`ipcGetHandle`), and keeps the handle, the region's offset in the
 allocation and its device's key in the region (`devHandleState`). The
 target carries them (`devHandle`, `devOffset`, `devKey`, and

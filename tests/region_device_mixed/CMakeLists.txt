@@ -64,6 +64,8 @@ if(NOT WIN32)
     "the IPC open of the owner's allocation failed" +ipc open_fail)
   region_device_fallback_test(mixed_no_export_2proc mixed
     "the owner's device operations could not export" +ipc no_export)
+  region_device_fallback_test(mixed_past_alloc_2proc mixed
+    "the owner's device operations could not export" +ipc past_alloc)
   region_device_fallback_test(mixed_hide_device_2proc mixed
     "the owner's device is not visible to this process" +ipc hide_device)
   region_device_fallback_test(sequence_noipc_2proc sequence

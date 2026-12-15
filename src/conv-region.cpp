@@ -1517,16 +1517,20 @@ namespace {
 // A device region's IPC handle, for host peers: made once, of
 // the allocation's base, never of an interior pointer (HIP). A failure is no
 // error: the region's targets carry no handle, and host peers take no device
-// path to it.
+// path to it. A region that runs past its allocation (over two adjacent
+// allocations) gets no handle: the mapping covers only the first.
 void exportDeviceHandle(CmiRegionRec *r) {
   const CmiDeviceOps *ops = deviceOps();
   uintptr_t base = 0;
+  size_t allocBytes = 0;
   r->devHandleState = -1;
   if (ops->deviceKey != nullptr) r->devKey = ops->deviceKey(r->devId);
   if (ops->allocationBase == nullptr || ops->ipcGetHandle == nullptr ||
       ops->ipcOpen == nullptr || ops->ipcClose == nullptr ||
-      ops->allocationBase(r->base, &base) != 0 ||
+      ops->allocationBase(r->base, &base, &allocBytes) != 0 ||
       base > (uintptr_t)r->base ||
+      (uintptr_t)r->base - base > allocBytes ||
+      r->bytes > allocBytes - ((uintptr_t)r->base - base) ||
       ops->ipcGetHandle(r->devHandle, (const void *)base) != 0)
     return;
   r->devOffset = (uint64_t)((uintptr_t)r->base - base);

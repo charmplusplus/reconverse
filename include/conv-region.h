@@ -712,9 +712,9 @@ typedef struct CmiDeviceOps {
      ipcGetHandle, ipcOpen or ipcClose has no same-host device path, and
      its transfers to another process return CMI_REGION_EUNSUPPORTED).
      Each leaves no error pending in the device runtime when it fails. */
-  /* *base receives the first address of the allocation holding p; 0 on
-     success */
-  int (*allocationBase)(const void *p, uintptr_t *base);
+  /* *base and *bytes receive the first address and the size of the
+     allocation holding p; 0 on success */
+  int (*allocationBase)(const void *p, uintptr_t *base, size_t *bytes);
   /* writes the IPC handle (at most 64 bytes) of the allocation at
      allocBase, which is always an allocation's base; 0 on success */
   int (*ipcGetHandle)(void *handle64, const void *allocBase);

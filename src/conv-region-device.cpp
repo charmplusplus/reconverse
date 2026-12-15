@@ -388,11 +388,12 @@ int mockPoll(void) {
   return n;
 }
 
-int mockAllocationBase(const void *p, uintptr_t *base) {
+int mockAllocationBase(const void *p, uintptr_t *base, size_t *bytes) {
   std::lock_guard<std::mutex> g(g_mockLock);
   auto it = mockFind(p);
   if (it == g_mockAllocs.end()) return -1;
   *base = it->first;
+  *bytes = it->second.bytes;
   return 0;
 }
 

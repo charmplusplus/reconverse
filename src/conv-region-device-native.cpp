@@ -188,7 +188,7 @@ static_assert(sizeof(hipIpcMemHandle_t) <= CMI_TARGET_DEVHANDLE_BYTES,
               "an IPC handle fits a target's devHandle");
 #endif
 
-int nativeAllocationBase(const void *p, uintptr_t *base) {
+int nativeAllocationBase(const void *p, uintptr_t *base, size_t *bytes) {
 #if CMK_CUDA
   // the driver API, which the runtime has no call for, needs a current
   // context: cudaSetDevice makes the pointer's device's primary one current
@@ -206,6 +206,7 @@ int nativeAllocationBase(const void *p, uintptr_t *base) {
   (void)cudaSetDevice(prev);
   if (r != CUDA_SUCCESS) return -1;
   *base = (uintptr_t)b;
+  *bytes = n;
 #else
   hipDeviceptr_t b = nullptr;
   size_t n = 0;
@@ -214,6 +215,7 @@ int nativeAllocationBase(const void *p, uintptr_t *base) {
     return -1;
   }
   *base = (uintptr_t)b;
+  *bytes = n;
 #endif
   return 0;
 }

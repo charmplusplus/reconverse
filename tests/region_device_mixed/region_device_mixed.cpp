@@ -9,7 +9,8 @@
   Runs under the mock device operations (CmiDeviceOpsMock), or, with the
   argument `native`, under CmiDeviceOpsNative in a CUDA or HIP build. The
   test installs a table that forwards to one of them; it counts IPC opens,
-  can make the open fail (open_fail), the export fail (no_export), each
+  can make the open fail (open_fail), the export fail (no_export, or
+  past_alloc: the owner's allocation ends one byte before the region), each
   process's device keys differ (hide_device: the owner's device is not
   visible), or the other processes' tables have no IPC members
   (no_ipc_ops), and can hold completions back. PE p uses device
@@ -21,7 +22,7 @@
   Whether origins in other processes take the IPC path: expect=ipc,
   expect=fallback, expect=any (either, per process; for two hosts), or by
   default ipc where the run has +ipc and none of open_fail, no_export,
-  hide_device and no_ipc_ops is given, else fallback. An origin
+  past_alloc, hide_device and no_ipc_ops is given, else fallback. An origin
   that falls back checks that a put and a get return
   CMI_REGION_EUNSUPPORTED, that nothing is in flight, and that its process
   holds no IPC mapping.
@@ -92,7 +93,7 @@ static bool g_native = false;
 static int g_rounds = -1;
 static bool g_hostRegion = false;
 static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
-static bool g_noIpcOps = false;
+static bool g_noIpcOps = false, g_pastAlloc = false;
 enum Expect { EXPECT_DEFAULT, EXPECT_IPC, EXPECT_FALLBACK, EXPECT_ANY };
 static Expect g_expect = EXPECT_DEFAULT;
 static const size_t kPiece = 65536;
@@ -117,6 +118,13 @@ static thread_local std::vector<Held> t_held;
 static void *wIpcOpen(const void *h) {
   g_opens++;
   return g_openFail ? nullptr : g_base->ipcOpen(h);
+}
+// past_alloc: the allocation ends one byte before the region does, as for
+// a region over two adjacent allocations
+static int wAllocationBase(const void *p, uintptr_t *base, size_t *bytes) {
+  int rc = g_base->allocationBase(p, base, bytes);
+  if (rc == 0 && g_pastAlloc) *bytes -= 1;
+  return rc;
 }
 static int wIpcGetHandle(void *h, const void *base) {
   return g_noExport ? -1 : g_base->ipcGetHandle(h, base);
@@ -446,7 +454,7 @@ int expectedOpens() {
   int regions = 2;
   if (g_expect == EXPECT_IPC) return regions;
   if (g_openFail && CmiIpcEnabled() && !g_noIpcOps && !g_hideDevice &&
-      !g_noExport)
+      !g_noExport && !g_pastAlloc)
     return regions;
   return g_expect == EXPECT_ANY ? -1 : 0;
 }
@@ -1068,7 +1076,7 @@ static CmiStartFn mymain(int argc, char **argv) {
     CmiRegionSetDeviceOps(&g_ops);
     if (g_expect == EXPECT_DEFAULT)
       g_expect = CmiIpcEnabled() && !g_openFail && !g_noExport &&
-                         !g_hideDevice && !g_noIpcOps
+                         !g_hideDevice && !g_noIpcOps && !g_pastAlloc
                      ? EXPECT_IPC
                      : EXPECT_FALLBACK;
   }
@@ -1114,6 +1122,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "expect=fallback") == 0) g_expect = EXPECT_FALLBACK;
     if (strcmp(argv[i], "expect=any") == 0) g_expect = EXPECT_ANY;
     if (strcmp(argv[i], "no_ipc_ops") == 0) g_noIpcOps = true;
+    if (strcmp(argv[i], "past_alloc") == 0) g_pastAlloc = true;
     for (const Case &c : kCases)
       if (g_start == nullptr && strcmp(argv[i], c.name) == 0) {
         g_mode = c.name;
@@ -1142,6 +1151,7 @@ int main(int argc, char **argv) {
   g_ops = *g_base;
   g_ops.ipcOpen = wIpcOpen;
   g_ops.ipcGetHandle = wIpcGetHandle;
+  g_ops.allocationBase = wAllocationBase;
   g_ops.deviceKey = wDeviceKey;
   g_ops.onComplete = wOnComplete;
   // a run that hangs or aborts still shows what it printed
