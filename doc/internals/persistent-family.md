@@ -958,7 +958,11 @@ network put that did not wait for the stream would carry old data.
 `allocationBase` end the allocation early, and checks that the network
 refuses those device sources and destinations while the other paths take
 them; `no_reg_ops` (a table without the network members) checks the
-fallback and its notice. With
+fallback and its notice. `freed_in_flight` frees a device source while its
+put through the network is in flight, allocates over its address and puts
+again: the CTest entry matches the cache's abort. The entries that use the
+network's one-sided transfers between processes are registered only in a
+build with LCI (LCW has none). With
 `native`, and with a kernel check in CUDA and HIP builds
 (`check_kernel.cu`), the cases run on GPUs by hand; the Delta runs and the
 Frontier recipe are in the G2 and G3 pull requests.

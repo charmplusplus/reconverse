@@ -18,6 +18,10 @@ endif()
 # through the mock's IPC mapping of the owner's region arena); and two
 # processes without +ipc (the other process's origins put and get through
 # the network: the mock's device memory is host memory, which LCI carries).
+# The entries that use the network's one-sided transfers between processes
+# (every expect=network entry, and nocounter and move with +ipc, whose
+# region's destroy flushes because the region is registered with the
+# network) need LCI: LCW has no one-sided transfers.
 set(_cases mixed get nocounter two_regions refcount qd sequence local_order
     regcache flush noreg move stream_after)
 foreach(_case ${_cases})
@@ -28,18 +32,25 @@ foreach(_case ${_cases})
     PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()
 foreach(_case ${_cases} detach_all)
+  if(NOT RECONVERSE_ENABLE_COMM_LCI2 AND _case MATCHES "^(nocounter|move)$")
+    continue()
+  endif()
   add_test(NAME region_device_mixed_${_case}_ipc_2proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
             $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 +ipc expect=ipc)
   set_tests_properties(region_device_mixed_${_case}_ipc_2proc PROPERTIES
     PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
-  add_test(NAME region_device_mixed_${_case}_net_2proc
-    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-            $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
-            +region_device_reg_cache 2)
-  set_tests_properties(region_device_mixed_${_case}_net_2proc PROPERTIES
-    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()
+if(RECONVERSE_ENABLE_COMM_LCI2)
+  foreach(_case ${_cases} detach_all)
+    add_test(NAME region_device_mixed_${_case}_net_2proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+              $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
+              +region_device_reg_cache 2)
+    set_tests_properties(region_device_mixed_${_case}_net_2proc PROPERTIES
+      PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+  endforeach()
+endif()
 
 # A host region, device sources on a stream, within one process (from
 # another process such puts and gets return CMI_REGION_EUNSUPPORTED;
@@ -60,40 +71,54 @@ foreach(_case mixed refcount)
             +randomized_msgq)
   set_tests_properties(region_device_mixed_${_case}_randomized_ipc_2proc
     PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
-  add_test(NAME region_device_mixed_${_case}_randomized_net_2proc
-    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-            $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
-            +randomized_msgq)
-  set_tests_properties(region_device_mixed_${_case}_randomized_net_2proc
-    PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
 endforeach()
-foreach(_case mixed sequence local_order flush get move)
-  add_test(NAME region_device_mixed_${_case}_emulate_2proc
-    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-            $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
-            +lci_put_signal_emulate)
-  set_tests_properties(region_device_mixed_${_case}_emulate_2proc PROPERTIES
-    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
-endforeach()
-foreach(_case mixed flush move nocounter)
-  add_test(NAME region_device_mixed_${_case}_flush_off_2proc
-    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-            $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
-            no_flush)
-  set_tests_properties(region_device_mixed_${_case}_flush_off_2proc PROPERTIES
-    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
-endforeach()
+if(RECONVERSE_ENABLE_COMM_LCI2)
+  foreach(_case mixed refcount)
+    add_test(NAME region_device_mixed_${_case}_randomized_net_2proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+              $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
+              +randomized_msgq)
+    set_tests_properties(region_device_mixed_${_case}_randomized_net_2proc
+      PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+  endforeach()
+  foreach(_case mixed sequence local_order flush get move)
+    add_test(NAME region_device_mixed_${_case}_emulate_2proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+              $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
+              +lci_put_signal_emulate)
+    set_tests_properties(region_device_mixed_${_case}_emulate_2proc PROPERTIES
+      PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+  endforeach()
+  foreach(_case mixed flush move nocounter)
+    add_test(NAME region_device_mixed_${_case}_flush_off_2proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+              $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=network
+              no_flush)
+    set_tests_properties(region_device_mixed_${_case}_flush_off_2proc PROPERTIES
+      PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+  endforeach()
 
-# Three processes with +ipc, the opens of process 2 failing: process 1's
-# origins copy through IPC and process 2's go through the network, into one
-# counter.
-if(NOT WIN32)
-  add_test(NAME region_device_mixed_mixed_paths_3proc
-    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
-            $<TARGET_FILE:region_device_mixed> mixed +pe 6 +ipc open_fail=2
-            expect=mixed_paths)
-  set_tests_properties(region_device_mixed_mixed_paths_3proc PROPERTIES
-    PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
+  # Three processes with +ipc, the opens of process 2 failing: process 1's
+  # origins copy through IPC and process 2's go through the network, into one
+  # counter.
+  if(NOT WIN32)
+    add_test(NAME region_device_mixed_mixed_paths_3proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
+              $<TARGET_FILE:region_device_mixed> mixed +pe 6 +ipc open_fail=2
+              expect=mixed_paths)
+    set_tests_properties(region_device_mixed_mixed_paths_3proc PROPERTIES
+      PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
+
+    # A device source freed, and allocated again over its address, while its
+    # put through the network is in flight: the next put from that address
+    # aborts. The output decides, as in region_counter_mixed's early tests.
+    list(JOIN RECONVERSE_TEST_LAUNCHER " " _rdm_launcher)
+    add_test(NAME region_device_mixed_freed_in_flight_2proc
+      COMMAND sh -c "${_rdm_launcher} -n 2 $<TARGET_FILE:region_device_mixed> freed_in_flight +pe 2 expect=network 2>&1; true")
+    set_tests_properties(region_device_mixed_freed_in_flight_2proc PROPERTIES
+      PASS_REGULAR_EXPRESSION "CmiPut/CmiGet: the device allocation at [0-9a-fA-Fx]+ \\(4096 bytes\\) was freed while 1 device puts from it or gets into it to another process were in flight"
+      FAIL_REGULAR_EXPRESSION "region_device_mixed [a-z_]+ FAIL" TIMEOUT 60)
+  endif()
 endif()
 
 # Same-host origins that cannot take IPC go through the network, with one
@@ -114,7 +139,7 @@ function(region_device_notice_test name case notice expect)
   set_tests_properties(region_device_mixed_${name} PROPERTIES TIMEOUT 120
     PASS_REGULAR_EXPRESSION "${_pass}")
 endfunction()
-if(NOT WIN32)
+if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
   region_device_notice_test(mixed_noipc_2proc mixed
     "${_net}this process runs without \\+ipc" network)
   region_device_notice_test(mixed_no_ipc_ops_2proc mixed
@@ -139,18 +164,13 @@ if(NOT WIN32)
   region_device_notice_test(detach_all_open_fail_2proc detach_all
     "${_net}the IPC open of the owner's allocation failed" network
     +ipc open_fail)
-  region_device_notice_test(mixed_nordma_2proc mixed
-    "${_refused}this process runs without \\+ipc" fallback +nordma)
-  region_device_notice_test(sequence_nordma_2proc sequence
-    "${_refused}this process runs without \\+ipc" fallback +nordma)
-  region_device_notice_test(detach_all_nordma_2proc detach_all
-    "${_refused}this process runs without \\+ipc" fallback +nordma)
   # gets only: the network has no put with signal
   region_device_notice_test(get_no_put_signal_2proc get
     "device gets from process 1 to a device region of process 0 go through the network, and device puts return CMI_REGION_EUNSUPPORTED \\(the network has no put with signal\\): this process runs without \\+ipc"
     network +lci_no_put_signal)
   # a table without allocationBase and allocationId has no network path for
-  # device memory
+  # device memory (under LCW the network's lack of one-sided transfers is
+  # the reason given instead)
   region_device_notice_test(mixed_no_reg_ops_2proc mixed
     "${_refused}this process runs without \\+ipc.* the network path is missing: this process's device operations have no allocationBase or allocationId"
     fallback no_reg_ops)
@@ -158,6 +178,16 @@ if(NOT WIN32)
   region_device_notice_test(noreg_notice_2proc noreg
     "CmiPut from process 1: device memory at [0-9a-fx]+ \\(4096 bytes\\) cannot be registered with the network: the device operations' allocationId failed for it"
     network)
+endif()
+# Under +nordma no transfer between processes uses the network's one-sided
+# transfers: every backend.
+if(NOT WIN32)
+  region_device_notice_test(mixed_nordma_2proc mixed
+    "${_refused}this process runs without \\+ipc" fallback +nordma)
+  region_device_notice_test(sequence_nordma_2proc sequence
+    "${_refused}this process runs without \\+ipc" fallback +nordma)
+  region_device_notice_test(detach_all_nordma_2proc detach_all
+    "${_refused}this process runs without \\+ipc" fallback +nordma)
 endif()
 
 # The CUDA or HIP operations (77: no device). Single process only: a

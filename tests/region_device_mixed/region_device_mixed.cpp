@@ -103,6 +103,9 @@
                refused through the network, nothing in flight, and goes
                ahead on the other paths; host memory with a stream goes
                ahead
+    freed_in_flight  two processes through the network, ends in CmiAbort:
+               one origin frees a device source while its put is in flight
+               and puts from an allocation over the same address
   device=N: every PE uses device N (native, for the cluster runs).
   no_flush: the forwarding table has no flushRemoteWrites (no flush).
  ****************************************************************/
@@ -1830,6 +1833,59 @@ void start() {
 }
 } // namespace noreg
 
+// ------------------------------------------------------ freed_in_flight
+namespace fif {
+// A device source freed, and another allocation made over its address,
+// while a put from it through the network is in flight: the next put from
+// that address aborts (the registration cache's entry of the freed
+// allocation still has the put in flight). The origin (last PE, another
+// process) puts from src without local; the put is issued from its
+// scheduler, so it is in flight when CmiPut returns, and the rest runs in
+// the same handler. It frees src, allocates until an allocation overlaps
+// src's range (the mock's allocations off the region arena are malloc's,
+// which hands the freed block back at once in practice), and puts from it.
+// The CTest entry matches the abort.
+CmiRegion r;
+CmiCounter c;
+void onPut(void *, CmiCounter) { fail("a put reached the owner"); }
+void on(Msg *m) {
+  if (m->op != OP_START) return;
+  t_o.att = CmiAttachTarget(&m->t);
+  void *src = devAlloc(4096);
+  fillDev(src, 0, 0, 4096);
+  int rc = CmiPut(t_o.att, 0, src, 4096, nullptr, nullptr, myStream());
+  t_o.path = myPath(rc == CMI_REGION_OK);
+  if (t_o.path != PATH_NET)
+    fail("the put took %s (rc %d), not the network", pathName(t_o.path), rc);
+  if (CmiAttachmentInFlight(t_o.att) != 1)
+    fail("%d transfers in flight after the put, expected 1",
+         CmiAttachmentInFlight(t_o.att));
+  uintptr_t old = (uintptr_t)src;
+  g_ops.freeDevice(src);
+  std::vector<void *> others;
+  void *again = nullptr;
+  for (int i = 0; i < 64 && again == nullptr; i++) {
+    void *p = devAlloc(4096);
+    if ((uintptr_t)p < old + 4096 && old < (uintptr_t)p + 4096) again = p;
+    else others.push_back(p);
+  }
+  if (again == nullptr)
+    fail("no allocation of 64 overlapped the freed source at %p", (void *)old);
+  CmiPrintf("region_device_mixed freed_in_flight: putting from %p, over the "
+            "freed source at %p\n", again, (void *)old);
+  rc = CmiPut(t_o.att, 0, again, 4096, nullptr, nullptr, myStream());
+  fail("the put from an allocation over a source in flight returned %d", rc);
+}
+void start() {
+  CmiRegionAlloc(4096, CMI_MEM_DEVICE, t_dev, 0, &r);
+  c = CmiCounterCreate(1, CmiCounterActionFn(onPut, nullptr),
+                       CMI_COUNTER_AUTO_REARM);
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  send(lastPe(), m);
+}
+} // namespace fif
+
 // --------------------------------------------------------- stream_after
 namespace sa {
 // Work the handler queues on the stream after a device put or get (the
@@ -1999,6 +2055,7 @@ static const Case kCases[] = {
     {"noreg", noreg::start, noreg::on},
     {"move", mv::start, mv::on},
     {"stream_after", sa::start, sa::on},
+    {"freed_in_flight", fif::start, fif::on},
 };
 
 int main(int argc, char **argv) {
