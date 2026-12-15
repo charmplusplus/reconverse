@@ -362,11 +362,24 @@ struct Origin {
   void *src = nullptr, *dst = nullptr;
   CmiCounter local = nullptr;
   int localFired = 0, round = 0;
+  int goAt = 0; // OP_GO to this PE when localFired reaches it
   bool able = false;
 };
 static thread_local Origin t_o;
 
-static void onLocal(void *, CmiCounter) { t_o.localFired++; }
+static void onLocal(void *, CmiCounter) {
+  t_o.localFired++;
+  if (t_o.goAt > 0 && t_o.localFired >= t_o.goAt) {
+    t_o.goAt = 0;
+    sendOp(CmiMyPe(), OP_GO);
+  }
+}
+// OP_GO to this PE once the local counter has fired `fired` times; at once
+// if it has, or if the origin has no path
+static void goWhenFired(int fired) {
+  if (!t_o.able || t_o.localFired >= fired) sendOp(CmiMyPe(), OP_GO);
+  else t_o.goAt = fired;
+}
 static CmiCounter localCounter() {
   if (t_o.local == nullptr)
     t_o.local = CmiCounterCreate(1, CmiCounterActionFn(onLocal, nullptr),
@@ -556,14 +569,10 @@ void on(Msg *m) {
                                  localCounter(), myStream()),
                           "a device get");
     if (!t_o.able) checkFallback(t_o.att);
-    sendOp(CmiMyPe(), OP_GO); // checks once the local counter has fired 4 times
+    goWhenFired(4); // checks once the four gets have completed
     break;
   }
   case OP_GO: {
-    if (t_o.able && t_o.localFired < 4) {
-      sendOp(CmiMyPe(), OP_GO);
-      break;
-    }
     int piece = (CmiMyPe() + 1) % npes();
     if (t_o.able) {
       std::vector<unsigned char> h(kPiece);
@@ -633,16 +642,14 @@ void on(Msg *m) {
     t_o.att = CmiAttachTarget(&m->t);
     t_o.src = devAlloc(kPiece);
     putNext();
-    sendOp(CmiMyPe(), OP_GO);
+    goWhenFired(t_o.round);
     break;
   case OP_GO:
     // the next put once the previous one's local counter has fired: its
     // source is free, and it has landed
-    if (t_o.able && t_o.localFired < t_o.round) {
-      sendOp(CmiMyPe(), OP_GO);
-    } else if (t_o.able && t_o.round < rounds(20)) {
+    if (t_o.able && t_o.round < rounds(20)) {
       putNext();
-      sendOp(CmiMyPe(), OP_GO);
+      goWhenFired(t_o.round);
     } else {
       CmiDetachTarget(t_o.att, detachedCb, nullptr);
     }
@@ -716,13 +723,9 @@ void on(Msg *m) {
     } else {
       checkFallback(t_o.att2);
     }
-    sendOp(CmiMyPe(), OP_GO);
+    goWhenFired(2);
     break;
   case OP_GO:
-    if (t_o.able && t_o.localFired < 2) {
-      sendOp(CmiMyPe(), OP_GO);
-      break;
-    }
     CmiDetachTarget(t_o.att, firstDone, nullptr);
     break;
   case OP_DETACHED:
@@ -916,13 +919,9 @@ void on(Msg *m) {
     t_o.able = accepted(CmiPut(t_o.att, 0, t_o.src, 4096, nullptr,
                                localCounter(), myStream()), "a device put");
     if (!t_o.able) checkFallback(t_o.att);
-    sendOp(CmiMyPe(), OP_GO);
+    goWhenFired(1);
     break;
   case OP_GO:
-    if (t_o.able && t_o.localFired < 1) {
-      sendOp(CmiMyPe(), OP_GO);
-      break;
-    }
     sendOp(0, OP_DONE, 0, t_o.able);
     break;
   case OP_DONE:
