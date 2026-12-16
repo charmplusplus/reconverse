@@ -178,8 +178,6 @@ static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
 static bool g_noIpcOps = false, g_pastAlloc = false, g_noRegOps = false;
 static int g_openFailNode = -1; // open_fail=N: only process N's opens fail
 static bool g_nordma = false, g_ipcOff = false, g_noFlush = false;
-static bool g_noPutSignal = false; // +lci_no_put_signal: staged, though
-                                   // the network has one-sided transfers
 static int g_regCacheMax = 1024;
 static int g_forceDevice = -1;
 static size_t g_seqBytes = 1 << 20;
@@ -364,11 +362,13 @@ static void checkPath(bool able) {
 }
 // flushRemoteWrites runs for rounds with a network contribution
 static bool flushExpected() { return g_ops.flushRemoteWrites != nullptr; }
-// a region in a run of several processes with one-sided transfers is
-// registered with the network: its destroy flushes its device
+// a device region in a run of several processes is registered with the
+// network where the network has put with signal (not under +nordma, LCW or
+// +lci_no_put_signal, whose entries expect staging): its destroy flushes
+// its device
 static int regionFlushes() {
-  bool rma = !g_nordma && (g_expect != EXPECT_STAGED || g_noPutSignal);
-  return CmiNumNodes() > 1 && rma && flushExpected() ? 1 : 0;
+  bool putSignal = !g_nordma && g_expect != EXPECT_STAGED;
+  return CmiNumNodes() > 1 && putSignal && flushExpected() ? 1 : 0;
 }
 // this process's flushes so far, and the device of the last one
 static void checkFlushes(int want, int dev, const char *when) {
@@ -2593,7 +2593,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "past_alloc") == 0) g_pastAlloc = true;
     if (strcmp(argv[i], "no_reg_ops") == 0) g_noRegOps = true;
     if (strcmp(argv[i], "expect=staged") == 0) g_expect = EXPECT_STAGED;
-    if (strcmp(argv[i], "+lci_no_put_signal") == 0) g_noPutSignal = true;
     for (const Case &c : kCases)
       if (g_start == nullptr && strcmp(argv[i], c.name) == 0) {
         g_mode = c.name;

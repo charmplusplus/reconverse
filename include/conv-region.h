@@ -306,7 +306,8 @@ size_t CmiRegionPieceLength(CmiRegion r, int piece);
    their detach notices report has landed; then done(arg) runs on this PE,
    and memory from CmiRegionAlloc is freed. Memory given to CmiRegionCreate
    may be freed once done has run. done may be NULL. For a device region
-   registered with the network (several processes, one-sided transfers),
+   registered with the network (several processes, one-sided transfers and
+   put with signal),
    flushRemoteWrites runs for its device before done, so device work issued
    from done sees the network writes into it.
    When to call it, one of two points:
@@ -734,10 +735,12 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    copy's completion. No flush: every copy's completion is observed. The
    process's PEs share one pool of pinned buffers, kept for reuse up to
    64 MiB of unused ones. 0-byte staged transfers are those of the
-   network path. In a run of several processes with
-   one-sided transfers, CmiRegionCreate registers every device region with
-   the network (GPUDirect), whichever path its transfers take; only +nordma
-   avoids that. The network path needs allocationBase and allocationId in
+   network path. In a run of several processes where the network has
+   one-sided transfers and put with signal, CmiRegionCreate registers every
+   device region with the network (GPUDirect), whichever path its transfers
+   take; +nordma, or a network without put with signal (+lci_no_put_signal),
+   avoids that, since no device transfer then uses the registration. The
+   network path needs allocationBase and allocationId in
    the origin's table: the source (get: destination), when it is device memory, is registered once per allocation and kept
    (+region_device_reg_cache, default 1024), checked against the
    allocation's id at every later transfer (staging registers nothing). Device memory for which no

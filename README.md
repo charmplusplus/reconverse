@@ -514,9 +514,11 @@ order them itself); a counter with no action is flushed when its owner PE's
 destroy of a device region flush as well. Work queued on the stream after
 such a put or get runs before the transfer: do not change a put's source
 before its `local` fires, and do not read a get's destination before then.
-In a run of several processes with one-sided transfers every device region
-is registered with the network when it is created, whichever path its
-transfers take; only `+nordma` avoids it. Where the network has no
+In a run of several processes where the network has one-sided transfers and
+put with signal, every device region is registered with the network when it
+is created, whichever path its transfers take; `+nordma` avoids it, and so
+does a network without put with signal (`+lci_no_put_signal`), where device
+transfers are staged and no registration is used. Where the network has no
 one-sided transfers (`+nordma`, the LCW backend), or no put with signal,
 device puts and gets to another process without the
 IPC path are staged through host memory: the origin copies a put's source

@@ -1549,7 +1549,11 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   r->generation = ps->regionGen[slot];
   r->mr = comm_backend::MR_NULL;
   memset(r->rkey, 0, sizeof(r->rkey));
-  if (g_useRma && CmiNumNodes() > 1) {
+  // A device region is registered only where the network has put with
+  // signal: without it, device puts and gets to another process are staged
+  // through host memory (deviceVia) and no transfer uses the rkey.
+  if (g_useRma && CmiNumNodes() > 1 &&
+      (kind != CMI_MEM_DEVICE || g_usePutSignal)) {
     // registered once, on this PE's network device (design 6); the backend
     // registers device memory by the pointer's kind (GPUDirect)
     r->mr = comm_backend::registerMemory(base, bytes);
@@ -2558,8 +2562,8 @@ DeviceVia cmi_region::deviceVia(const CmiTarget &t, const char **why) {
     w = "this process's device operations have no allocationBase or "
         "allocationId, which register device memory with the network";
   } else {
-    // with one-sided transfers every region is registered when there is
-    // another process (CmiRegionCreate), so its target has an rkey
+    // with put with signal every region is registered when there is another
+    // process (CmiRegionCreate), so its target has an rkey
     CmiAssert(t.flags & kTargetHasRkey);
     v = kViaNetwork;
   }

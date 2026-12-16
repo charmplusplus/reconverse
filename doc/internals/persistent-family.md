@@ -471,7 +471,10 @@ mapping (see "Host peers: IPC mappings" below), and from any other process
 through the network (see "The network path" below), or staged through host
 memory where the network lacks the transfer (see "Staging through host
 memory" below). Device regions are registered with the network as host
-regions are.
+regions are, except where the network has no put with signal: there every
+device transfer to another process is staged, no transfer uses the
+registration, and `CmiRegionCreate` does not register the region, so its
+targets carry no rkey and its destroy runs no flush.
 
 **Device operations.** Reconverse does not call CUDA or HIP for regions. It
 calls a table of function pointers, `CmiDeviceOps`, installed once per
@@ -1063,8 +1066,8 @@ the network path), with `+lci_put_signal_emulate`, `+randomized_msgq` and
 `no_flush` (a table with no `flushRemoteWrites`); three processes with `+ipc` where one process's
 opens fail (IPC and network contributions into one counter); the notices
 by each cause; and `+nordma` (every case, `expect=staged`) and
-`+lci_no_put_signal` (both staged, the regions still registered with the
-network), where device transfers to another process are staged through
+`+lci_no_put_signal` (both staged, the device regions not registered with
+the network), where device transfers to another process are staged through
 host memory. Its forwarding
 table counts `flushRemoteWrites`, `allocationBase` (the cache's misses),
 and the copies into and out of the pinned buffers it allocated: since the

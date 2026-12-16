@@ -168,7 +168,8 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
     "${_net}the IPC open of the owner's allocation failed" network
     +ipc open_fail)
   # the network has one-sided transfers but no put with signal: puts and
-  # gets staged, the regions still registered (the destroy flushes)
+  # gets staged, the device regions not registered (the destroy flushes
+  # nothing)
   region_device_notice_test(mixed_no_put_signal_2proc mixed
     "${_staged}\\(the network has no put with signal\\): this process runs without \\+ipc"
     staged +lci_no_put_signal)
