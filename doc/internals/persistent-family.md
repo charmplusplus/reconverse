@@ -888,7 +888,13 @@ device memory would reach LCI as host memory, and a transfer up to its
 buffer-copy size would be copied by the CPU from the device pointer. A
 table without `allocationBase` or `allocationId` has no network path at
 all (`deviceNetworkRefusal`), so its probes and the attach notice say so.
-Pinned host memory that the driver names is cached like device memory.
+Pinned host memory goes through the same lookup, and whether it is cached
+depends on the table's `allocationBase`. Under CUDA, `CmiDeviceOpsNative`'s
+returns -1 for anything but `cudaMemoryTypeDevice`, so pinned host memory
+misses, `pointerDevice` reports host memory, and it goes as `MR_NULL`,
+registered by the backend for the transfer as a host put's source is; under
+HIP the answer is `hipMemGetAddressRange`'s. A table whose `allocationBase`
+answers for pinned host memory gets it cached like device memory.
 Without the id check a freed and reused allocation would be written
 through a stale registration; its cost per put is measured in the cluster
 run (risk R2). A source put to many targets registers once (decision
