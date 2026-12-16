@@ -928,11 +928,14 @@ buffer is kept if the process's unused buffers, it included, stay within
 64 MiB, with no option to change that; to make room, the unused buffers of
 the other classes are freed, the class least recently taken or given back
 first; a buffer that does not fit even then is freed (`freePinned`). So
-idle pinned memory is at most 64 MiB per process, and a workload whose
-buffers in use at once fit in 64 MiB allocates and frees nothing once it
-has run a round, also after its sizes change or another PE of the process
-takes over (`staging_pool` checks these with two origin PEs of one
-process). The pinned memory must be usable by every device of the process,
+idle pinned memory is at most 64 MiB per process. A workload allocates
+and frees nothing once it has run a round if, summed over the size classes
+it uses, each class's largest number of buffers in use at once fits in
+64 MiB; this holds after a change of sizes or when another PE of the
+process takes over (`staging_pool` checks both with two origin PEs of one
+process). A workload that alternates between classes whose peaks together
+exceed 64 MiB allocates and frees on each alternation, even when less is in
+use at any one time. The pinned memory must be usable by every device of the process,
 since a buffer one PE released may serve a copy of another PE's device:
 the native table allocates it portable (`cudaHostAlloc` with
 `cudaHostAllocPortable`, `hipHostMalloc` with `hipHostMallocPortable`).
