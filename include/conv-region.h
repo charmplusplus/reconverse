@@ -736,9 +736,9 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    CmiRegionLandedUncounted those of the puts without a counter that the
    region's count includes. Device work sees a network write into a device
    region only after one of these calls, on the owner PE, that covers it; a
-   CmiSignal from another process writes no device memory and makes no
-   firing flush, so the firing of a counter fed only by signals does not
-   make a put without a counter visible to device work. A get without local
+   CmiSignal from another process writes no device memory and sets no
+   device for a firing to flush, so the firing of a counter fed only by
+   signals does not make a put without a counter visible to device work. A get without local
    is never flushed:
    device work may not see the data in dst even once CmiAttachmentInFlight
    is 0. Where the network path is missing (no one-sided transfers, or
