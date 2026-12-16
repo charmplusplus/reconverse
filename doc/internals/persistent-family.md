@@ -707,7 +707,7 @@ unique across hosts, so the key needs no host part, unlike
 **When the IPC path is not taken.** A handle that does not take the IPC
 path keeps `kDataNetwork`, and its device puts and gets go through the
 network (next section) where the target has a network path
-(`deviceNetworkRefusal` returns null: a device region with an `rkey`, a put
+(`deviceVia` returns `kViaNetwork`: a device region with an `rkey`, a put
 with signal for puts, one-sided gets for gets, and device operations here
 with `allocationBase` and `allocationId`). The first such handle in a process
 prints one notice (every build; every time under `+region_verbose`)
@@ -829,7 +829,7 @@ copy within the process or through IPC, which completes with its batch.
 The header names this exception.
 
 **Completion.** `batchDone` issues each network entry first
-(`issueDeviceNetwork`: `issueRputSignal` with the cached registration, to
+(`deviceEntryDone`: `issueRputSignal` with the cached registration, to
 the target's displacement, `rkey`, signal kind and value; or `issueRget` into
 the destination), then processes the batch's QD count, so QD never sees the
 transfer uncounted in between. Network entries skip the batch's
@@ -988,7 +988,7 @@ anything is counted, with one notice per process. Passed on as `MR_NULL`,
 device memory would reach LCI as host memory, and a transfer up to its
 buffer-copy size would be copied by the CPU from the device pointer. A
 table without `allocationBase` or `allocationId` has no network path at
-all (`deviceNetworkRefusal`), so its probes and the attach notice say so.
+all (`deviceVia`), so its probes and the attach notice say so.
 Pinned host memory that the driver names is cached like device memory.
 Without the id check a freed and reused allocation would be written
 through a stale registration; its cost per put is measured in the cluster

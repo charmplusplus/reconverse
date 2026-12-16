@@ -594,9 +594,9 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    decremented once src may be overwritten; a completion that comes before
    the local counter's re-arm is not an error, and counts toward its next
    round. Without local: within the owner's process, from a host peer
-   through shared memory, and to another process when the put travels as a
-   message (CmiRegionPutMessageMaxBytes), src may be reused when CmiPut
-   returns; a put with signal reads src until its local completion, which
+   through shared memory, and to another process when a put that is not a
+   device put travels as a message (CmiRegionPutMessageMaxBytes), src may be
+   reused when CmiPut returns; a put with signal reads src until its local completion, which
    only local shows. So without local, change src only when something else
    says the put has landed (for example the owner's next round of data,
    design 4.5), or keep a separate buffer per round. A device put's src
@@ -643,7 +643,8 @@ CMI_WARN_UNUSED_RESULT int CmiSignal(CmiAttachment a);
    source is read until then), and a get from another process until its data
    is in dst. A transfer that is complete when its call returns is never
    counted: one within the owner's process, one from a host peer through
-   shared memory, a put or signal that travels as a message, and one the
+   shared memory, a signal or a put that is not a device put that travels
+   as a message, and one the
    network completes during the call (a put it copies into its own buffer;
    any transfer through libfabric's shared-memory provider, which LCI's ofi
    backend uses between two processes of one node). The count is a's
