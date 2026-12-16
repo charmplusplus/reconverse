@@ -818,8 +818,11 @@ typedef struct CmiDeviceOps {
      owns a counter whose round counted such writes (puts into a device
      region, or a get into device memory with that counter as local):
      before the counter's action runs (see "Device memory" above), when
-     CmiCounterValue finds a counter with no action complete, and in
-     CmiCounterMove; and in the destroy of a device region. dev need not be
+     CmiCounterValue finds a counter with no action complete, in
+     CmiCounterLanded, and in CmiCounterMove; on the PE that owns a device
+     region, in CmiRegionLandedUncounted when network puts without a counter
+     have landed in it, and in the destroy of a device region registered
+     with the network. dev need not be
      the calling PE's current device: the member makes dev current for the
      flush and restores the previous one. Optional: NULL where no flush is
      needed */
