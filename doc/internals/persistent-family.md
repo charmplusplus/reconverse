@@ -1511,3 +1511,9 @@ as within a process.
 The hook is called from the scheduler and from completion callbacks at poll
 time, on any PE of the process; it must be installed before the first
 contribution, or created and processed never balance.
+For a device region, quiescence flushes nothing: after it, and before
+device work uses the data, the owner calls `CmiRegionLandedUncounted` for
+puts without a counter, or `CmiCounterLanded` for a counter (see "The
+GPUDirect flush"); a `CmiCounterValue` that returns 0 or less on a counter
+with no action also flushes, and a counter with an action is flushed at its
+firing.

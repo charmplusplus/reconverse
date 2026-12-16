@@ -505,7 +505,11 @@ CmiCounter CmiCounterCreateFrom(const CmiCounterState *s,
    data is in place at its completion; the detach notice waits for it. When the owner must know
    during the run, give the target a counter: one with no action costs the
    same, one atomic decrement where the put lands, and CmiCounterValue
-   shows it. */
+   shows it. For a device region, quiescence flushes nothing: after it, and
+   before device work uses the data, the owner calls
+   CmiRegionLandedUncounted (puts without a counter) or CmiCounterLanded (a
+   counter); a CmiCounterValue that returns 0 or less flushes a counter with
+   no action, and a counter with an action is flushed at its firing. */
 CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c);
 
 /* Origins (any PE). An attachment is one origin's handle on a target; the
