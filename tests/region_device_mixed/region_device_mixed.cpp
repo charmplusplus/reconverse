@@ -119,12 +119,13 @@
                ahead on the other paths; host memory with a stream goes
                ahead
     staging_pool  two origins of one process take turns, each round three
-               pieces put from one handler: 24 MiB, 24 MiB, 12 MiB, 12 MiB.
-               Staged, each process's PEs share one pool with at most
-               64 MiB of unused buffers: round 0 allocates three pinned
-               buffers and frees one, round 1 (the other PE) reuses the two
-               kept, round 2 frees them to keep its three, and round 3 (the
-               other PE) reuses those
+               pieces put from one handler: 24 MiB, 24 MiB, 12 MiB, 12 MiB,
+               24 MiB, 12 MiB. Staged, each process's PEs share one pool
+               with at most 64 MiB of unused buffers: round 0 allocates
+               three pinned buffers and frees one, round 1 (the other PE)
+               reuses the two kept, round 2 frees them to keep its three,
+               round 3 (the other PE) reuses those, and round 5 (the other
+               PE) frees two buffers that round 4's PE allocated
     owner_hold  staged only: the owner holds its copies' completions; a
                reader's local does not fire, and an origin's puts, one into
                a counter and three without, do not land and keep the
@@ -137,6 +138,12 @@
                and puts from an allocation over the same address
   device=N: every PE uses device N (native, for the cluster runs).
   no_flush: the forwarding table has no flushRemoteWrites (no flush).
+  region_dev=other (mixed): the regions are on the device that is not
+  current on the owner's PE (with two devices).
+  show_dev: prints the current device at IPC opens and closes, at pinned
+  frees by a PE other than the allocating one, at runtimeStream calls and
+  staged copies for a device that is not current, and at flushes; and a
+  summary of their counts, over the processes, after the PASS line.
  ****************************************************************/
 
 #include <algorithm>
@@ -186,6 +193,44 @@ static bool g_nordma = false, g_ipcOff = false, g_noFlush = false;
 static int g_regCacheMax = 1024;
 static int g_forceDevice = -1;
 static size_t g_seqBytes = 1 << 20;
+static bool g_showDev = false, g_regionOtherDev = false;
+static thread_local int t_dev = 0; // this PE's device (myDev)
+
+// The device current on this PE: the runtime's answer (native), else the
+// test's choice for the PE (the mock has no current device to read).
+static int curDev() {
+#if CMK_CUDA
+  if (g_native) {
+    int d = -1;
+    if (cudaGetDevice(&d) != cudaSuccess) return -1;
+    return d;
+  }
+#elif CMK_HIP
+  if (g_native) {
+    int d = -1;
+    if (hipGetDevice(&d) != hipSuccess) return -1;
+    return d;
+  }
+#endif
+  return t_dev;
+}
+static void fail(const char *fmt, ...);
+// show_dev: a line per event, at most `limit` per counter and process.
+static void showDev(std::atomic<int> &shown, int limit, const char *fmt, ...) {
+  if (!g_showDev || shown++ >= limit) return;
+  char s[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(s, sizeof(s), fmt, ap);
+  va_end(ap);
+  CmiPrintf("region_device_mixed show_dev: process %d PE %d: %s\n",
+            CmiMyNode(), CmiMyPe(), s);
+}
+// counts of this process, summed at the end (show_dev's summary)
+static std::atomic<int> g_crossFrees{0}, g_otherDevCopies{0},
+    g_otherDevStreams{0}, g_otherDevCloses{0};
+static std::atomic<int> g_shownOpen{0}, g_shownClose{0}, g_shownFree{0},
+    g_shownStream{0}, g_shownCopy{0}, g_shownFlush{0};
 enum Expect { EXPECT_DEFAULT, EXPECT_IPC, EXPECT_NETWORK, EXPECT_FALLBACK,
               EXPECT_MIXED_PATHS, EXPECT_ANY, EXPECT_STAGED };
 static Expect g_expect = EXPECT_DEFAULT;
@@ -221,13 +266,49 @@ static thread_local std::vector<Held> t_held;
 static bool openFailsHere() {
   return g_openFail && (g_openFailNode < 0 || g_openFailNode == CmiMyNode());
 }
+// the device current at each open, by mapping (show_dev)
+static std::mutex g_openDevLock;
+static std::map<void *, int> g_openDev;
 static void *wIpcOpen(const void *h) {
   g_opens++;
-  return openFailsHere() ? nullptr : g_base->ipcOpen(h);
+  if (openFailsHere()) return nullptr;
+  int cur = curDev();
+  void *p = g_base->ipcOpen(h);
+  if (p != nullptr) {
+    {
+      std::lock_guard<std::mutex> g(g_openDevLock);
+      g_openDev[p] = cur;
+    }
+    showDev(g_shownOpen, 8, "IPC open of mapping %p with device %d current", p,
+            cur);
+  }
+  return p;
+}
+static void wIpcClose(void *p) {
+  int opened = -1, cur = curDev();
+  {
+    std::lock_guard<std::mutex> g(g_openDevLock);
+    auto it = g_openDev.find(p);
+    if (it != g_openDev.end()) {
+      opened = it->second;
+      g_openDev.erase(it);
+    }
+  }
+  if (opened >= 0 && opened != cur) g_otherDevCloses++;
+  g_base->ipcClose(p);
+  int after = curDev();
+  showDev(g_shownClose, 8,
+          "IPC close of mapping %p (opened with device %d current) with "
+          "device %d current; device %d current after the close",
+          p, opened, cur, after);
+  if (after != cur)
+    fail("the IPC close left device %d current, not %d", after, cur);
 }
 static void wFlush(int dev) {
   g_flushes++;
   g_flushDev = dev;
+  showDev(g_shownFlush, 8, "flushRemoteWrites(%d) with device %d current", dev,
+          curDev());
   g_base->flushRemoteWrites(dev);
 }
 // past_alloc: the owner's allocation ends one byte before the region does,
@@ -254,7 +335,11 @@ static uint64_t wDeviceKey(int dev) {
 // The pinned buffers allocPinned gave this process, and the copies into
 // them (out of device memory or a stream's source) and out of them.
 static std::mutex g_pinnedLock;
-static std::map<uintptr_t, size_t> g_pinned;
+struct PinnedBuf {
+  size_t n;
+  int pe, dev; // the allocating PE and its current device
+};
+static std::map<uintptr_t, PinnedBuf> g_pinned;
 static std::atomic<int> g_stagedIn{0}, g_stagedOut{0};
 static std::atomic<int> g_pinnedAllocs{0}, g_pinnedFrees{0};
 static bool isPinned(const void *p) {
@@ -262,24 +347,51 @@ static bool isPinned(const void *p) {
   auto it = g_pinned.upper_bound((uintptr_t)p);
   if (it == g_pinned.begin()) return false;
   --it;
-  return (uintptr_t)p - it->first < it->second;
+  return (uintptr_t)p - it->first < it->second.n;
 }
 static void *wAllocPinned(size_t n) {
   void *p = g_base->allocPinned(n);
   if (p != nullptr) {
     g_pinnedAllocs++;
     std::lock_guard<std::mutex> g(g_pinnedLock);
-    g_pinned[(uintptr_t)p] = n;
+    g_pinned[(uintptr_t)p] = PinnedBuf{n, CmiMyPe(), curDev()};
   }
   return p;
 }
 static void wFreePinned(void *p) {
   g_pinnedFrees++;
+  PinnedBuf b{0, -1, -1};
   {
     std::lock_guard<std::mutex> g(g_pinnedLock);
-    g_pinned.erase((uintptr_t)p);
+    auto it = g_pinned.find((uintptr_t)p);
+    if (it != g_pinned.end()) {
+      b = it->second;
+      g_pinned.erase(it);
+    }
+  }
+  if (b.pe >= 0 && b.pe != CmiMyPe()) {
+    g_crossFrees++;
+    showDev(g_shownFree, 8,
+            "frees pinned buffer %p (%zu bytes) with device %d current; PE %d "
+            "allocated it with device %d current",
+            p, b.n, curDev(), b.pe, b.dev);
   }
   g_base->freePinned(p);
+}
+static void *wRuntimeStream(int dev) {
+  int cur = curDev();
+  void *s = g_base->runtimeStream(dev);
+  if (dev >= 0 && dev != cur) {
+    g_otherDevStreams++;
+    int after = curDev();
+    showDev(g_shownStream, 4,
+            "runtimeStream(%d) with device %d current: stream %p; device %d "
+            "current after", dev, cur, s, after);
+    if (after != cur)
+      fail("runtimeStream(%d) left device %d current, not %d", dev, after,
+           cur);
+  }
+  return s;
 }
 static void fail(const char *fmt, ...);
 static int wCopyAsync(void *dst, const void *src, size_t n, void *stream) {
@@ -297,6 +409,15 @@ static int wCopyAsync(void *dst, const void *src, size_t n, void *stream) {
     fail("a copy of %zu bytes through a pinned buffer ran on stream %p, not "
          "on the runtime stream of device %d, which holds its device memory",
          n, stream, d);
+  int cur = curDev();
+  if (d >= 0 && d != cur) {
+    g_otherDevCopies++;
+    showDev(g_shownCopy, 6,
+            "%s: %zu bytes %s a pinned buffer on the runtime stream %p of "
+            "device %d, with device %d current",
+            CmiMyNode() == 0 ? "owner" : "reader", n,
+            out ? "out of" : "into", stream, d, cur);
+  }
   return g_base->copyAsync(dst, src, n, stream);
 }
 static void wOnComplete(void *st, int dev, void (*fn)(void *), void *arg) {
@@ -407,7 +528,6 @@ static unsigned char pat(int round, int origin, size_t i) {
 }
 
 static int g_devices = 2;
-static thread_local int t_dev = 0;
 static int myDev() {
   return g_forceDevice >= 0 ? g_forceDevice
                             : (CmiMyNode() + CmiMyRank()) % g_devices;
@@ -510,7 +630,7 @@ enum Op { OP_START, OP_PROBED, OP_ROUND, OP_FINISH, OP_DETACHED, OP_GO,
           OP_WAIT };
 struct Msg {
   char core[CmiMsgHeaderSizeBytes];
-  int op, round, from, a, b, c, d, e;
+  int op, round, from, a, b, c, d, e, f, g;
   long long created, processed;
   CmiTarget t, t2;
 };
@@ -543,6 +663,8 @@ static long long g_sumCreated = 0, g_sumProcessed = 0;
 // the pinned copies (in, out) and allocations, of process 0 and of the
 // others
 static long long g_ownerIn, g_ownerOut, g_othersIn, g_othersOut, g_allocs;
+static long long g_sumCross, g_sumOtherCopies, g_sumOtherStreams,
+    g_sumOtherCloses;
 static long long stagedCopies() {
   return g_ownerIn + g_ownerOut + g_othersIn + g_othersOut;
 }
@@ -634,6 +756,10 @@ static void msgHandler(void *v) {
     r->a = g_stagedIn.load();
     r->b = g_stagedOut.load();
     r->c = g_pinnedAllocs.load();
+    r->d = g_crossFrees.load();
+    r->e = g_otherDevCopies.load();
+    r->f = g_otherDevStreams.load();
+    r->g = g_otherDevCloses.load();
     send(m->from, r);
   } else if (m->op == OP_QDA) {
     g_sumCreated += m->created;
@@ -641,6 +767,10 @@ static void msgHandler(void *v) {
     (CmiNodeOf(m->from) == 0 ? g_ownerIn : g_othersIn) += m->a;
     (CmiNodeOf(m->from) == 0 ? g_ownerOut : g_othersOut) += m->b;
     g_allocs += m->c;
+    g_sumCross += m->d;
+    g_sumOtherCopies += m->e;
+    g_sumOtherStreams += m->f;
+    g_sumOtherCloses += m->g;
     if (++g_qdAnswers == CmiNumNodes()) {
       if (g_sumCreated != g_sumProcessed)
         fail("QD: created %lld, processed %lld over %d processes",
@@ -649,6 +779,14 @@ static void msgHandler(void *v) {
       CmiPrintf("region_device_mixed %s PASS: %d processes, %d PEs; %s; QD "
                 "balanced at %lld\n", g_mode, CmiNumNodes(), CmiNumPes(),
                 g_passWhat, g_sumCreated);
+      if (g_showDev)
+        CmiPrintf("region_device_mixed show_dev summary: pinned frees by a "
+                  "PE other than the allocating one %lld; staged copies on "
+                  "the runtime stream of a device not current %lld; "
+                  "runtimeStream calls for a device not current %lld; IPC "
+                  "closes with a device current other than the open's %lld\n",
+                  g_sumCross, g_sumOtherCopies, g_sumOtherStreams,
+                  g_sumOtherCloses);
       CmiExit(0);
     }
   } else {
@@ -719,6 +857,8 @@ int n, rr, probed, dones;
 std::vector<char> able;
 bool anyNet; // an origin with a path takes the network
 size_t size(int k) { return kSizes[k % kNumSizes]; }
+// region_dev=other: the device not current on the owner's PE
+int regionDev() { return g_regionOtherDev ? (t_dev + 1) % g_devices : t_dev; }
 void sendRound() {
   for (int pe = 0; pe < npes(); pe++) {
     if (!able[pe]) continue;
@@ -736,7 +876,7 @@ void onRound(void *, CmiCounter) {
     if (able[pe])
       expectBytes((char *)mem + pe * kPiece, !g_hostRegion, rr, pe, bytes,
                   "the owner's piece");
-  checkFlushes(anyNet && flushExpected() ? rr + 1 : 0, t_dev,
+  checkFlushes(anyNet && flushExpected() ? rr + 1 : 0, regionDev(),
                "a round's firing");
   if (++rr < rounds(30)) {
     CmiCounterRearm(c, n);
@@ -846,11 +986,14 @@ void on(Msg *m) {
 void start() {
   able.assign(npes(), 0);
   mem = CmiRegionAlloc(kPiece * npes(), g_hostRegion ? CMI_MEM_HOST : CMI_MEM_DEVICE,
-                       g_hostRegion ? 0 : t_dev, 0, &r);
+                       g_hostRegion ? 0 : regionDev(), 0, &r);
   for (int pe = 0; pe < npes(); pe++)
     if (CmiRegionAddPiece(r, pe * kPiece, kPiece, nullptr, 0) != pe)
       fail("CmiRegionAddPiece");
-  CmiRegionAlloc(4096, CMI_MEM_DEVICE, t_dev, 0, &r2);
+  CmiRegionAlloc(4096, CMI_MEM_DEVICE, regionDev(), 0, &r2);
+  if (g_regionOtherDev)
+    CmiPrintf("region_device_mixed mixed: the regions are on device %d, the "
+              "owner's PE has device %d current\n", regionDev(), curDev());
   for (int pe = 0; pe < npes(); pe++) {
     Msg *m = newMsg(OP_START);
     m->t = CmiTargetMake(r, pe, nullptr);
@@ -2105,6 +2248,10 @@ namespace pool {
 //     4 and 2 (a pool per PE would allocate three, and keep 128 MiB)
 //   round 2: three 16 MiB taken; the two 32 MiB freed to keep them: 7, 4
 //   round 3, the other PE: the three kept reused: 7 and 4
+//   round 4: three 32 MiB taken; the three 16 MiB freed to keep two of
+//     them, the third freed: 10 and 8
+//   round 5, the other PE: three 16 MiB taken; the two 32 MiB, which the
+//     first PE allocated, freed by this PE to keep them: 13 and 10
 // Checked in the origins' process once a round's local counters have
 // fired, and in the owner's at each firing; the owner holds its copies'
 // completions until the round's three copies are issued, so that it takes
@@ -2112,9 +2259,11 @@ namespace pool {
 // every byte. The region is on the device that is not current on the
 // owner's PE (with two), so the owner's copies run on that device's runtime
 // stream.
-const int kRounds = 4;
-const int kAllocs[kRounds] = {3, 4, 7, 7}, kFrees[kRounds] = {1, 2, 4, 4};
-size_t bytes(int round) { return (size_t)(round < 2 ? 24 : 12) << 20; }
+const int kRounds = 6;
+const int kAllocs[kRounds] = {3, 4, 7, 7, 10, 13};
+const int kFrees[kRounds] = {1, 2, 4, 4, 8, 10};
+const int kMiB[kRounds] = {24, 24, 12, 12, 24, 12};
+size_t bytes(int round) { return (size_t)kMiB[round] << 20; }
 int originPe(int round) { return lastPe() - 1 + round % 2; }
 CmiRegion r;
 CmiCounter c;
@@ -2126,7 +2275,8 @@ bool staged() { return g_expect == EXPECT_STAGED; }
 void destroyed(void *) {
   if (++dones == 2)
     finish("two origins of one process take turns: three 24 MiB puts from "
-           "one handler each, then three 12 MiB puts each");
+           "one handler each, then three 12 MiB puts each, then 24 MiB and "
+           "12 MiB again");
 }
 // this process's pinned allocations and frees once round `round` is done
 void checkPool(int round, const char *who) {
@@ -2136,6 +2286,12 @@ void checkPool(int round, const char *who) {
     fail("the %s's process after round %d: %d pinned buffers allocated and "
          "%d freed, expected %d and %d", who, round, g_pinnedAllocs.load(),
          g_pinnedFrees.load(), allocs, frees);
+  // round 5's origin freed the two buffers round 4's origin allocated
+  if (staged() && round == kRounds - 1 && strcmp(who, "origin") == 0 &&
+      g_crossFrees.load() != 2)
+    fail("the origins' process after round %d: %d pinned buffers freed by a "
+         "PE other than the allocating one, expected 2", round,
+         g_crossFrees.load());
 }
 // owner: hold the completions of round `round`'s three copies until all
 // three are issued
@@ -2551,6 +2707,18 @@ static CmiStartFn mymain(int argc, char **argv) {
       g_ops.allocationId = nullptr;
     }
     CmiRegionSetDeviceOps(&g_ops);
+#if CMK_CUDA && defined(CUDART_VERSION) && CUDART_VERSION >= 11030
+    // the GPUDirect write ordering per device: below Owner, the native
+    // table's flushRemoteWrites calls cudaDeviceFlushGPUDirectRDMAWrites
+    for (int d = 0; g_showDev && g_native && d < g_devices; d++) {
+      int o = -1;
+      (void)cudaDeviceGetAttribute(&o, cudaDevAttrGPUDirectRDMAWritesOrdering,
+                                   d);
+      CmiPrintf("region_device_mixed show_dev: process %d device %d "
+                "GPUDirectRDMAWritesOrdering %d (Owner is %d)\n", CmiMyNode(),
+                d, o, (int)cudaGPUDirectRDMAWritesOrderingOwner);
+    }
+#endif
     if (g_expect == EXPECT_DEFAULT)
       g_expect = CmiIpcEnabled() && !g_openFail && !g_noExport &&
                          !g_hideDevice && !g_noIpcOps && !g_pastAlloc &&
@@ -2622,6 +2790,8 @@ int main(int argc, char **argv) {
         strcmp(argv[i + 1], "off") == 0)
       g_ipcOff = true;
     if (strcmp(argv[i], "no_flush") == 0) g_noFlush = true;
+    if (strcmp(argv[i], "show_dev") == 0) g_showDev = true;
+    if (strcmp(argv[i], "region_dev=other") == 0) g_regionOtherDev = true;
     if (i + 1 < argc && strcmp(argv[i], "+region_device_reg_cache") == 0)
       g_regCacheMax = atoi(argv[i + 1]);
     if (strncmp(argv[i], "device=", 7) == 0) g_forceDevice = atoi(argv[i] + 7);
@@ -2670,6 +2840,8 @@ int main(int argc, char **argv) {
   g_ops.onComplete = wOnComplete;
   g_ops.copyAsync = wCopyAsync;
   g_ops.allocPinned = wAllocPinned;
+  g_ops.runtimeStream = wRuntimeStream;
+  g_ops.ipcClose = g_base->ipcClose ? wIpcClose : nullptr;
   g_ops.freePinned = wFreePinned;
   g_ops.flushRemoteWrites =
       g_base->flushRemoteWrites && !g_noFlush ? wFlush : nullptr;

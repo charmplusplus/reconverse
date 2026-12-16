@@ -204,6 +204,14 @@ if(NOT WIN32)
     set_tests_properties(region_device_mixed_${_case}_nordma_2proc PROPERTIES
       PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
   endforeach()
+  # the owner's region on the device that is not current on its PE: the
+  # owner's staged copies run on that device's runtime stream
+  add_test(NAME region_device_mixed_mixed_region_other_dev_nordma_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_device_mixed> mixed +pe 4 expect=staged
+            +nordma region_dev=other show_dev)
+  set_tests_properties(region_device_mixed_mixed_region_other_dev_nordma_2proc
+    PROPERTIES PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
   region_device_notice_test(mixed_staged_notice_2proc mixed
     "${_staged}\\(the network has no one-sided transfers\\): this process runs without \\+ipc"
     staged +nordma)
