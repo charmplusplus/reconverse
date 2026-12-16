@@ -524,16 +524,15 @@ into pinned memory on its stream and sends the put message, and the owner
 copies it into the region on a stream of its own and decrements the
 counter once that copy has completed; a get is the get request, a copy out
 of the region at the owner and the reply, copied into device memory at the
-reader. Both processes' device operations need `allocPinned`, `freePinned`
-and `runtimeStream` (the native and mock tables have them; an owner
-without them aborts at the first staged put into its device region). The
-process's PEs share one pool of pinned buffers, kept for reuse up to
-64 MiB of unused ones. A
+reader. Every device operations table must have `allocPinned`,
+`freePinned` and `runtimeStream` (`CmiRegionSetDeviceOps` aborts without
+them; the native and mock tables have them). The process's PEs share one
+pool of pinned buffers, kept for reuse up to 64 MiB of unused ones. A
 process that stages says so once. For a host region with a stream, where
-the device operations lack the members of the path the transfer would
-take, and for device memory the network cannot register (one notice), a
-device put or get to another process without the IPC path returns
-`CMI_REGION_EUNSUPPORTED`.
+the device operations lack `allocationBase` or `allocationId` and the
+transfer would take the network, and for device memory the network cannot
+register (one notice), a device put or get to another process without the
+IPC path returns `CMI_REGION_EUNSUPPORTED`.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`

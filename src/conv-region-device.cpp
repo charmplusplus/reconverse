@@ -262,9 +262,12 @@ void stagingRelease(void *p, size_t n) {
 void CmiRegionSetDeviceOps(const CmiDeviceOps *ops) {
   if (ops == nullptr || ops->pointerDevice == nullptr ||
       ops->copyAsync == nullptr || ops->onComplete == nullptr ||
-      ops->allocDevice == nullptr || ops->freeDevice == nullptr)
+      ops->allocDevice == nullptr || ops->freeDevice == nullptr ||
+      ops->allocPinned == nullptr || ops->freePinned == nullptr ||
+      ops->runtimeStream == nullptr)
     CmiAbort("CmiRegionSetDeviceOps: the table needs pointerDevice, "
-             "copyAsync, onComplete, allocDevice and freeDevice\n");
+             "copyAsync, onComplete, allocDevice, freeDevice, allocPinned, "
+             "freePinned and runtimeStream\n");
   const CmiDeviceOps *old = nullptr;
   if (!g_ops.compare_exchange_strong(old, ops, std::memory_order_acq_rel) &&
       old != ops)

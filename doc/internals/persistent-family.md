@@ -50,7 +50,7 @@ attachment.
 | device put or get, host peer, `+ipc`, device region | an asynchronous copy on the stream through the registration's IPC mapping, batched as above | the origin's PE at the batch's completion, k at once, through the counter area | push onto the owner PE's fired list |
 | device put or get, any other process, into or from a device region | a put with signal or a one-sided get (GPUDirect), issued from the origin's scheduler at its batch's completion | at the owner, where the network is polled (a get: `local`, at the origin's local completion) | `CmiPushPE` there, after the GPUDirect flush |
 | device put or get, any other process, where the network has no one-sided transfers (`+nordma`, LCW) or, for a put, no put with signal | staged through host memory: the origin's copy on its stream into a pinned buffer, the put message (a get: the request, the owner's copy out on its runtime stream, the reply, and a copy into device `dst` on the reader's runtime stream) | at the owner, at its copy's completion on the runtime stream of the region's device (a get: `local`, at the reader's copy's completion) | `CmiPushPE` there, no flush |
-| device put or get to another process with no path (the origin's table lacks the network members where the network has the transfer, or the staging members where it has not), or device memory the network cannot register | none: `CMI_REGION_EUNSUPPORTED` | | |
+| device put or get to another process with no path (the origin's table lacks the network members where the network has the transfer), or device memory the network cannot register | none: `CMI_REGION_EUNSUPPORTED` | | |
 
 A host peer uses the shared memory only when every piece it needs is there:
 a put or get through shared memory needs the piece (arena or xpmem) and the
@@ -489,8 +489,8 @@ GPUDirect flush, NULL where none is needed) and `allocationId(p, &id)` (a
 number naming the allocation that holds `p`, never reused in the process),
 which the registration cache needs with `allocationBase`; without them every
 network transfer registers its own source or destination. G3b appends the
-staging members, `allocPinned`, `freePinned` and `runtimeStream(dev)` (see
-"Staging through host memory" below).
+staging members, `allocPinned`, `freePinned` and `runtimeStream(dev)`,
+required at install (see "Staging through host memory" below).
 Charm++ will install a table built on HAPI (G5: `hapiAllocationBase`,
 `hapiIpcGetMemHandle`, `hapiIpcOpenMemHandle`, `hapiIpcCloseMemHandle` and
 a per-device variant of `hapiMyDeviceKey`). Two tables come with
@@ -874,9 +874,7 @@ direction. `deviceVia` (`conv-region.cpp`) decides, for puts and gets
 separately: the network where it has the transfer, the region is
 registered and the origin's table has `allocationBase` and `allocationId`;
 staging where the network lacks the transfer (or the region is not
-registered with it) and the origin's table has the staging members
-(`allocPinned`, `freePinned`, `runtimeStream`); otherwise
-`CMI_REGION_EUNSUPPORTED`. Device memory the network cannot register,
+registered with it); otherwise `CMI_REGION_EUNSUPPORTED`. Device memory the network cannot register,
 where the network has the transfer, stays refused (decision Q106): it is
 not staged around. Staging does not depend on the size: a small device put
 across hosts takes the network's write where it exists (decision P4: G0's
@@ -903,8 +901,7 @@ it as for any put through the network: the landed counts rise at the
 copy's completion. The data is in the region before the decrement the
 firing acquires, and the copy's completion was observed, so no GPUDirect
 flush runs (`contributeArrived` sets no bits). A 0-byte put is the message
-at the call on both paths, and lands in the handler with no copy, so an
-owner without the staging members accepts the network path's 0-byte puts.
+at the call on both paths, and lands in the handler with no copy.
 
 **Get.** `getDeviceNetwork` with `staged` counts as the network get and
 waits on the stream the same way (an entry of kind `kStagedGet`, whose
@@ -948,10 +945,14 @@ or `hipHostMalloc`; `runtimeStream` makes one non-blocking stream per PE and
 device on first use, and its `copyAsync` returns that device for it (the
 NULL-stream rule of CUDA before 12.8 does not apply). The mock's pinned
 memory is `malloc` (not device memory), and its runtime streams are one
-address per device, for which `copyAsync` returns that device. An owner
-whose table lacks the staging members aborts at the first staged put into
-or get from its device region (`stagingOpsAt`); an origin without them gets
-`CMI_REGION_EUNSUPPORTED` and the attach notice says why.
+address per device, for which `copyAsync` returns that device. The three
+staging members are required: `CmiRegionSetDeviceOps` aborts unless
+every table has them (decision Q112), so every process can stage, and an
+origin and an owner never disagree about it. The HAPI table at G5 must
+supply them, also where the network has one-sided transfers, for example
+`allocPinned` from `hapiMallocHost` (without HAPI's own pool, or the
+memory is pooled twice), `freePinned` from `hapiFreeHost`, and a stream
+of HAPI's per device as `runtimeStream`.
 
 **Notices.** A process that reaches another process's device region
 without the IPC path, and does not take the network for both puts and
@@ -1069,10 +1070,9 @@ one happened, and that runs on other paths made none. `staging_pool` has two
 origin PEs of one process take turns putting three pieces from one handler
 (24 MiB, then 12 MiB) and checks each process's pinned allocations and
 frees after every round: one buffer of three freed at 64 MiB kept, the
-other PE reusing the two kept, and the size change freeing them; `no_stage_ops` (the
-origins' tables without the staging members) checks the refusal and its
-notice, `no_stage_ops_owner` the owner's abort under `+nordma` and, through
-the network, that a 0-byte put still lands. `sequence` writes the origin's
+other PE reusing the two kept, and the size change freeing them.
+`region_device_local`'s `no_stage_members` checks the install's abort for
+a table without `runtimeStream`. `sequence` writes the origin's
 source on the put's own stream (a kernel, or the mock's queued copy), so a
 network put that did not wait for the stream would carry old data.
 `noreg` makes the forwarding table's `allocationId` fail and its

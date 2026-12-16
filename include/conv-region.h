@@ -18,9 +18,9 @@
     the network (GPUDirect), or, where the network has no one-sided
     transfers (+nordma, LCW) or no put with signal (puts), staged through
     host memory in the put and get messages. Where neither exists (device
-    operations without the network or the staging members), a device put
-    or get to another process without the IPC path returns
-    CMI_REGION_EUNSUPPORTED.
+    operations without the network members where the network has the
+    transfer), a device put or get to another process without the IPC path
+    returns CMI_REGION_EUNSUPPORTED.
   * Origins on the owner's PE, on other PEs of its process, and in other
     processes. With +ipc, a process on the owner's host decrements the
     counter through shared memory, and copies into a region from
@@ -587,8 +587,8 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    memory as src of a put that is not a device put. A device put to another
    process without the IPC path returns CMI_REGION_EUNSUPPORTED for a host
    region with a stream, where this process's device operations lack the
-   network members (staged: the staging members), and for device memory
-   as src that the network cannot register when the put would take the
+   network members and the put would take the network, and for device
+   memory as src that the network cannot register when the put would take the
    network (see "Device memory" below).
    When src may be reused: local, if not NULL, is a counter of this process
    decremented once src may be overwritten; a completion that comes before
@@ -625,8 +625,8 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
    through the network and staged it runs before the read is issued. It
    returns CMI_REGION_EUNSUPPORTED, from another process without the IPC
    path, for a host region with a stream, where this process's device
-   operations lack the network members (staged: the staging members), and
-   for device memory as dst that the network cannot register when the get
+   operations lack the network members and the get would take the network,
+   and for device memory as dst that the network cannot register when the get
    would take the network.
    A device get's dst stays allocated as CmiPut states for a device put's
    src. Error-checking builds abort on device memory as dst of a get that
@@ -722,8 +722,7 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    counter when its message lands).
    Where the network has no one-sided transfers (+nordma, a backend without
    them, as LCW), or, for puts, no put with signal, device puts and gets
-   are staged through host memory, with the staging members in both
-   processes' tables: a put copies src on stream into a pinned buffer (a
+   are staged through host memory: a put copies src on stream into a pinned buffer (a
    batch entry), and the batch's completion sends the put message from it
    (local then); the owner copies the message into a pinned buffer and
    into its region on runtimeStream of the region's device, and decrements
@@ -734,11 +733,8 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    in on runtimeStream of dst's device, and local is decremented at that
    copy's completion. No flush: every copy's completion is observed. The
    process's PEs share one pool of pinned buffers, kept for reuse up to
-   64 MiB of unused ones. An
-   owner whose table lacks the staging members aborts at the first staged
-   put or get into or from its device region; an origin whose table lacks
-   them gets CMI_REGION_EUNSUPPORTED. 0-byte staged transfers are those of
-   the network path. In a run of several processes with
+   64 MiB of unused ones. 0-byte staged transfers are those of the
+   network path. In a run of several processes with
    one-sided transfers, CmiRegionCreate registers every device region with
    the network (GPUDirect), whichever path its transfers take; only +nordma
    avoids that. The network path needs allocationBase and allocationId in
@@ -761,8 +757,7 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    device work may not see the data in dst even once CmiAttachmentInFlight
    is 0. Where neither path exists (this process has no device operations,
    a table without allocationBase or allocationId where the network has
-   the transfer, or without the staging members where it has not), such
-   device puts and gets return CMI_REGION_EUNSUPPORTED, with one notice.
+   the transfer), such device puts and gets return CMI_REGION_EUNSUPPORTED, with one notice.
    CmiPut and CmiGet issue a device copy with copyAsync on the caller's
    stream before they return, and abort if it fails. The completions are
    batched: a PE's device puts and gets on one stream of one device (the
@@ -842,7 +837,9 @@ typedef struct CmiDeviceOps {
      without either has none, and its device puts and gets to another
      process without the IPC path return CMI_REGION_EUNSUPPORTED */
   int (*allocationId)(const void *p, uint64_t *id);
-  /* The staging members (all three, or none: no staging). */
+  /* The staging members, required: staging through host memory uses them
+     where the network has no one-sided transfers (or no put with signal),
+     and the layer above cannot know which network a run will have. */
   /* n bytes of page-locked host memory, which copyAsync reads and writes
      asynchronously on a stream of any device of the process (the process's
      PEs share these buffers); NULL on failure */
@@ -855,8 +852,8 @@ typedef struct CmiDeviceOps {
 } CmiDeviceOps;
 /* Installs ops for the process, from any PE; the table must outlive the
    run. Installing the same table again is allowed; another one aborts.
-   Aborts if pointerDevice, copyAsync, onComplete, allocDevice or
-   freeDevice is NULL. */
+   Aborts if pointerDevice, copyAsync, onComplete, allocDevice,
+   freeDevice, allocPinned, freePinned or runtimeStream is NULL. */
 void CmiRegionSetDeviceOps(const CmiDeviceOps *ops);
 /* The IPC mappings of other processes' device allocations that this
    process holds: one per allocation an attachment reaches, closed once the

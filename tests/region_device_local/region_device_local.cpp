@@ -75,6 +75,7 @@
     alloc_device    CmiRegionAlloc on a device that does not exist
     no_ops          a device region with no device operations installed
     ops_change      another table installed
+    no_stage_members  a table without runtimeStream installed
     managed_host    managed memory given as CMI_MEM_HOST
     past_alloc      a device region whose last byte is past its allocation
     copy_fails      copyAsync fails
@@ -1551,6 +1552,13 @@ void deviceDstHost() {
   (void)CmiGet(devAlloc(64, 1), 64, nullptr, a, 0, nullptr, nullptr);
   fail("not refused");
 }
+CmiDeviceOps partial;
+void noStageMembers() { // installs no table first (g_noOps)
+  partial = g_ops;
+  partial.runtimeStream = nullptr;
+  CmiRegionSetDeviceOps(&partial);
+  fail("not refused");
+}
 CmiDeviceOps other;
 void opsChange() {
   CmiRegion r;
@@ -1618,6 +1626,7 @@ static const Case kCases[] = {
     {"alloc_device", aborts::allocDevice},
     {"no_ops", aborts::noOps},
     {"ops_change", aborts::opsChange},
+    {"no_stage_members", aborts::noStageMembers},
     {"managed_host", aborts::managedHost},
     {"past_alloc", aborts::pastAlloc},
     {"copy_fails", aborts::copyFails},
@@ -1642,7 +1651,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, " (and `native` for CmiDeviceOpsNative)\n");
     return 1;
   }
-  g_noOps = strcmp(g_mode, "no_ops") == 0 || strcmp(g_mode, "no_ops_stream") == 0;
+  g_noOps = strcmp(g_mode, "no_ops") == 0 ||
+            strcmp(g_mode, "no_ops_stream") == 0 ||
+            strcmp(g_mode, "no_stage_members") == 0;
   if (g_start == remote::start) g_on = remote::on; // every process
   g_base = g_native ? CmiDeviceOpsNative() : CmiDeviceOpsMock();
   if (g_base == nullptr) {

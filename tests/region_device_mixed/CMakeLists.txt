@@ -179,14 +179,6 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
     set_tests_properties(region_device_mixed_${_case}_no_put_signal_2proc
       PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
   endforeach()
-  # the owner's table has no staging members: a 0-byte put through the
-  # network (a message) lands with no copy
-  add_test(NAME region_device_mixed_mixed_no_stage_ops_owner_net_2proc
-    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-            $<TARGET_FILE:region_device_mixed> mixed +pe 4 expect=network
-            no_stage_ops_owner)
-  set_tests_properties(region_device_mixed_mixed_no_stage_ops_owner_net_2proc
-    PROPERTIES PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
   # a table without allocationBase and allocationId has no network path for
   # device memory (under LCW the network's lack of one-sided transfers is
   # the reason given instead)
@@ -201,8 +193,6 @@ endif()
 # Under +nordma no transfer between processes uses the network's one-sided
 # transfers, on every backend: device puts and gets to the other process are
 # staged through host memory (the test counts the pinned buffers' copies).
-# Without the staging members in the origins' table they are refused; in
-# the owner's, the first staged put aborts there.
 if(NOT WIN32)
   foreach(_case ${_cases} detach_all staging_pool owner_hold)
     add_test(NAME region_device_mixed_${_case}_nordma_2proc
@@ -215,9 +205,6 @@ if(NOT WIN32)
   region_device_notice_test(mixed_staged_notice_2proc mixed
     "${_staged}\\(the network has no one-sided transfers\\): this process runs without \\+ipc"
     staged +nordma)
-  region_device_notice_test(mixed_no_stage_ops_2proc mixed
-    "${_refused}this process runs without \\+ipc.*, and the network path is missing: the network has no one-sided transfers, and this process's device operations have no allocPinned, freePinned or runtimeStream"
-    fallback +nordma no_stage_ops)
   # LCW has no one-sided transfers: staged without +nordma (+backend lcw;
   # CI's LCW step also builds LCI2, the default backend)
   if(RECONVERSE_ENABLE_COMM_LCW)
@@ -234,11 +221,6 @@ if(NOT WIN32)
     endforeach()
   endif()
   list(JOIN RECONVERSE_TEST_LAUNCHER " " _rdm_launcher2)
-  add_test(NAME region_device_mixed_no_stage_ops_owner_2proc
-    COMMAND sh -c "${_rdm_launcher2} -n 2 $<TARGET_FILE:region_device_mixed> mixed +pe 4 expect=staged +nordma no_stage_ops_owner 2>&1; true")
-  set_tests_properties(region_device_mixed_no_stage_ops_owner_2proc PROPERTIES
-    PASS_REGULAR_EXPRESSION "CmiPut: a transfer from PE [0-9]+ staged through host memory reached a device region of PE 0, whose process's device operations have no allocPinned, freePinned or runtimeStream"
-    FAIL_REGULAR_EXPRESSION "region_device_mixed [a-z_]+ FAIL" TIMEOUT 60)
   # a counter moved before a staged put into it landed lets the region's
   # destroy complete: the owner's copy's completion aborts
   add_test(NAME region_device_mixed_move_early_nordma_2proc

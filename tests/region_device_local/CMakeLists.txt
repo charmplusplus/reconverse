@@ -92,6 +92,8 @@ region_device_abort_test(copy_fails
   "CmiPut: a device copy of 64 bytes from [0-9a-fA-Fx]+ to [0-9a-fA-Fx]+ on stream [0-9a-fA-Fx()nil]+ failed")
 region_device_abort_test(ops_change
   "CmiRegionSetDeviceOps: another table is installed already")
+region_device_abort_test(no_stage_members
+  "CmiRegionSetDeviceOps: the table needs pointerDevice, copyAsync, onComplete, allocDevice, freeDevice, allocPinned, freePinned and runtimeStream")
 if(RECONVERSE_REGION_CHECKS)
   region_device_abort_test(device_src_host
     "CmiPut: src [0-9a-fA-Fx]+ is memory of device 0; with a host region, device memory needs a stream")

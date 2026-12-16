@@ -917,45 +917,32 @@ struct StagedOwner {
   void *reply; // the reader's GetCtx
 };
 
-// The owner's operations, with the staging members, for a staged transfer
-// from PE fromPe.
-const CmiDeviceOps *stagingOpsAt(int fromPe, const char *call) {
-  const CmiDeviceOps *ops = deviceOps();
-  if (ops == nullptr || ops->allocPinned == nullptr ||
-      ops->freePinned == nullptr || ops->runtimeStream == nullptr)
-    CmiAbort("%s: a transfer from PE %d staged through host memory reached a "
-             "device region of PE %d, whose process's device operations have "
-             "no allocPinned, freePinned or runtimeStream; install a table "
-             "with them (CmiRegionSetDeviceOps)\n", call, fromPe, CmiMyPe());
-  return ops;
-}
-
 // Issues the owner's copy on the runtime stream of the region's device, as
 // a batch entry of kind kind (deviceEntryDone).
-void ownerStagedCopy(const CmiDeviceOps *ops, const CmiRegionRec *r,
-                     void *dst, const void *src, StagedOwner *s, uint8_t kind) {
+void ownerStagedCopy(const CmiRegionRec *r, void *dst, const void *src,
+                     StagedOwner *s, uint8_t kind) {
   DeviceCopy c{};
   c.put = kind == kStagedArrival;
   c.kind = kind;
   c.net = s;
-  deviceIssue(dst, src, s->bytes, ops->runtimeStream(r->devId), c);
+  deviceIssue(dst, src, s->bytes, deviceOps()->runtimeStream(r->devId), c);
 }
 
 // A put into a device region lands at the owner's copy's completion; one of
-// 0 bytes (a device put through the network sends those) lands here.
+// 0 bytes (a device put through the network sends those) has nothing to
+// copy and lands here.
 void putDataHandler(void *vmsg) {
   auto *m = static_cast<PutDataMsg *>(vmsg);
   CmiRegionRec *r = liveRegion(m->regionSlot, m->regionGen, m->fromPe, "CmiPut");
   checkInRegion(r, m->pieceAddr + m->offset, m->bytes, m->fromPe, "CmiPut");
   char *dst = (char *)(uintptr_t)m->pieceAddr + m->offset;
   if (r->kind == CMI_MEM_DEVICE && m->bytes > 0) {
-    const CmiDeviceOps *ops = stagingOpsAt(m->fromPe, "CmiPut");
     auto *s = new StagedOwner{stagingAcquire(m->bytes, "CmiPut"), m->bytes,
                               m->counterIndex, m->counterGen, m->regionSlot,
                               m->regionGen, m->flags, m->fromPe, nullptr};
     memcpy(s->bounce, m + 1, m->bytes);
     CmiFree(m);
-    ownerStagedCopy(ops, r, dst, s->bounce, s, kStagedArrival);
+    ownerStagedCopy(r, dst, s->bounce, s, kStagedArrival);
     return;
   }
   memcpy(dst, m + 1, m->bytes);
@@ -1017,11 +1004,10 @@ void getRequestHandler(void *vmsg) {
   checkInRegion(reg, m->src, m->bytes, m->replyPe, "CmiGet");
   const void *src = (const void *)(uintptr_t)m->src;
   if (reg->kind == CMI_MEM_DEVICE) {
-    const CmiDeviceOps *ops = stagingOpsAt(m->replyPe, "CmiGet");
     auto *s = new StagedOwner{stagingAcquire(m->bytes, "CmiGet"), m->bytes, 0,
                               0, 0, 0, 0, m->replyPe, m->ctx};
     CmiFree(m);
-    ownerStagedCopy(ops, reg, s->bounce, src, s, kStagedReply);
+    ownerStagedCopy(reg, s->bounce, src, s, kStagedReply);
     return;
   }
   sendGetReply(m->replyPe, m->ctx, src, m->bytes);
@@ -2558,16 +2544,8 @@ void cmi_region::deviceEntryDone(const DeviceCopy &c) {
 
 DeviceVia cmi_region::deviceVia(const CmiTarget &t, bool put,
                                 const char **why) {
-  // the network's reasons, alone and with no staging members
-  static const char *const kNet[2][2] = {
-      {"the network has no one-sided transfers",
-       "the network has no one-sided transfers, and this process's device "
-       "operations have no allocPinned, freePinned or runtimeStream, which "
-       "staging through host memory needs"},
-      {"the network has no put with signal",
-       "the network has no put with signal, and this process's device "
-       "operations have no allocPinned, freePinned or runtimeStream, which "
-       "staging through host memory needs"}};
+  static const char *const kNet[2] = {"the network has no one-sided transfers",
+                                      "the network has no put with signal"};
   const char *w = nullptr;
   DeviceVia v = kViaNone;
   const CmiDeviceOps *ops = deviceOps();
@@ -2577,10 +2555,8 @@ DeviceVia cmi_region::deviceVia(const CmiTarget &t, bool put,
   } else if (ops == nullptr) {
     w = "this process has no device operations (CmiRegionSetDeviceOps)";
   } else if (net >= 0) {
-    bool stage = ops->allocPinned != nullptr && ops->freePinned != nullptr &&
-                 ops->runtimeStream != nullptr;
-    w = kNet[net][stage ? 0 : 1];
-    if (stage) v = kViaStaged;
+    w = kNet[net];
+    v = kViaStaged;
   } else if (ops->allocationBase == nullptr || ops->allocationId == nullptr) {
     w = "this process's device operations have no allocationBase or "
         "allocationId, which register device memory with the network";

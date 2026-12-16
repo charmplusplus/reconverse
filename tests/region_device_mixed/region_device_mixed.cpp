@@ -17,8 +17,7 @@
   process's device keys differ (hide_device: the owner's device is not
   visible), or the other processes' tables have no IPC open and close
   (no_ipc_ops) or no allocationBase and allocationId (no_reg_ops: no
-  network path for device memory) or no staging members (no_stage_ops; the
-  owner's process: no_stage_ops_owner), and can hold completions back. It
+  network path for device memory), and can hold completions back. It
   counts the copies into and out of the pinned buffers it allocated
   (allocPinned), and their allocations and frees. PE p uses device
   (process + rank) % devices, and a stream of its own (PE 0 the NULL
@@ -179,7 +178,6 @@ static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
 static bool g_noIpcOps = false, g_pastAlloc = false, g_noRegOps = false;
 static int g_openFailNode = -1; // open_fail=N: only process N's opens fail
 static bool g_nordma = false, g_ipcOff = false, g_noFlush = false;
-static bool g_noStageOps = false, g_noStageOpsOwner = false;
 static bool g_stageGets = true; // expect=staged: gets too (not with
                                 // +lci_no_put_signal)
 static int g_regCacheMax = 1024;
@@ -292,8 +290,7 @@ static int wCopyAsync(void *dst, const void *src, size_t n, void *stream) {
   // stream).
   const void *dev = out ? dst : in && CmiMyNode() == 0 ? src : nullptr;
   int d = dev != nullptr ? g_base->pointerDevice(dev) : -1;
-  if (d >= 0 && g_base->runtimeStream != nullptr &&
-      stream != g_base->runtimeStream(d))
+  if (d >= 0 && stream != g_base->runtimeStream(d))
     fail("a copy of %zu bytes through a pinned buffer ran on stream %p, not "
          "on the runtime stream of device %d, which holds its device memory",
          n, stream, d);
@@ -301,7 +298,7 @@ static int wCopyAsync(void *dst, const void *src, size_t n, void *stream) {
 }
 static void wOnComplete(void *st, int dev, void (*fn)(void *), void *arg) {
   // the mock's runtime streams: each completion on its own device
-  for (int d = 0; !g_native && g_base->runtimeStream != nullptr && d < 2; d++)
+  for (int d = 0; !g_native && d < 2; d++)
     if (st == g_base->runtimeStream(d) && dev != d)
       fail("a completion on device %d's runtime stream was recorded on "
            "device %d", d, dev);
@@ -2513,19 +2510,13 @@ static CmiStartFn mymain(int argc, char **argv) {
       g_ops.allocationBase = nullptr;
       g_ops.allocationId = nullptr;
     }
-    if ((g_noStageOps && CmiMyNode() != 0) ||
-        (g_noStageOpsOwner && CmiMyNode() == 0)) {
-      g_ops.allocPinned = nullptr;
-      g_ops.freePinned = nullptr;
-      g_ops.runtimeStream = nullptr;
-    }
     CmiRegionSetDeviceOps(&g_ops);
     if (g_expect == EXPECT_DEFAULT)
       g_expect = CmiIpcEnabled() && !g_openFail && !g_noExport &&
                          !g_hideDevice && !g_noIpcOps && !g_pastAlloc &&
                          !g_ipcOff
                      ? EXPECT_IPC
-                 : g_noRegOps || (g_nordma && g_noStageOps) ? EXPECT_FALLBACK
+                 : g_noRegOps ? EXPECT_FALLBACK
                  : g_nordma ? EXPECT_STAGED
                             : EXPECT_NETWORK;
   }
@@ -2604,8 +2595,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "no_ipc_ops") == 0) g_noIpcOps = true;
     if (strcmp(argv[i], "past_alloc") == 0) g_pastAlloc = true;
     if (strcmp(argv[i], "no_reg_ops") == 0) g_noRegOps = true;
-    if (strcmp(argv[i], "no_stage_ops") == 0) g_noStageOps = true;
-    if (strcmp(argv[i], "no_stage_ops_owner") == 0) g_noStageOpsOwner = true;
     if (strcmp(argv[i], "expect=staged") == 0) g_expect = EXPECT_STAGED;
     if (strcmp(argv[i], "+lci_no_put_signal") == 0) g_stageGets = false;
     for (const Case &c : kCases)
@@ -2641,8 +2630,8 @@ int main(int argc, char **argv) {
   g_ops.deviceKey = wDeviceKey;
   g_ops.onComplete = wOnComplete;
   g_ops.copyAsync = wCopyAsync;
-  g_ops.allocPinned = g_base->allocPinned ? wAllocPinned : nullptr;
-  g_ops.freePinned = g_base->freePinned ? wFreePinned : nullptr;
+  g_ops.allocPinned = wAllocPinned;
+  g_ops.freePinned = wFreePinned;
   g_ops.flushRemoteWrites =
       g_base->flushRemoteWrites && !g_noFlush ? wFlush : nullptr;
   // a run that hangs or aborts still shows what it printed
