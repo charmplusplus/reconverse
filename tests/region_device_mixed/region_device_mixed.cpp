@@ -1515,8 +1515,10 @@ int netFlushes(int k) {
 }
 void destroyed(void *) {
   if (++dones == 3)
-    finish("flushes: none for a put without a counter, one at a read of a "
-           "counter with no action, one before an action");
+    finish(flushExpected()
+               ? "flushes: none for a put without a counter, one at a read of a "
+                 "counter with no action, one before an action"
+               : "no flush is set in this device table; none was called");
 }
 void put(int piece) {
   fillDev(t_o.src, piece, 0, 4096);

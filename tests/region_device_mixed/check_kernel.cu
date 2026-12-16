@@ -59,8 +59,14 @@ extern "C" long long rdmCheck(const void *p, size_t words, unsigned long long v,
                               void *stream, unsigned long long *first,
                               unsigned long long *seen) {
   if (t_out == nullptr) {
-    if (GPU(HostAlloc)((void **)&t_out, 3 * sizeof(unsigned long long),
-                       GPU(HostAllocMapped)) != GPU(Success) ||
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    // HIP has no hipHostAllocMapped (ROCm 6.2.4)
+    if (hipHostMalloc((void **)&t_out, 3 * sizeof(unsigned long long),
+                      hipHostMallocMapped) != hipSuccess ||
+#else
+    if (cudaHostAlloc((void **)&t_out, 3 * sizeof(unsigned long long),
+                      cudaHostAllocMapped) != cudaSuccess ||
+#endif
         GPU(HostGetDevicePointer)((void **)&t_outDev, t_out, 0) != GPU(Success))
       return -1;
   }
