@@ -243,7 +243,7 @@ RegionSlot *allocSlot(PeState *ps, uint32_t slot) {
     for (uint32_t i = 0; i < g_slotsPerChunk; i++) {
       chunk[i].landed.store(0, std::memory_order_relaxed);
       chunk[i].generation.store(0, std::memory_order_relaxed);
-      chunk[i].pad = 0;
+      chunk[i].flush.store(0, std::memory_order_relaxed);
     }
     entry.store(chunk, std::memory_order_release);
   }
@@ -814,13 +814,18 @@ void counterSignalHandler(void *, int destRank, uint16_t signal, int, size_t) {
   contributeArrived(L, "CmiPut");
 }
 
-// Put with signal, kind kSignalRegion: a put without a counter landed.
+// Put with signal, kind kSignalRegion: a put without a counter landed. Into a
+// device region, the flag for the owner's flush is set before the count is
+// raised, so that a reader of the count sees the flag
+// (CmiRegionLandedUncounted).
 void regionSignalHandler(void *, int destRank, uint16_t signal, int, size_t) {
   RegionSlot *rs = regionSlotOf(destRank, signal);
   if (rs == nullptr)
     CmiAbort("CmiPut: a put from another process reached region slot %u of "
              "PE %d, which never existed\n", signal,
              CmiNodeFirst(CmiMyNode()) + destRank);
+  if (rs->flush.load(std::memory_order_relaxed) & kSlotDevice)
+    rs->flush.fetch_or(kSlotFlushPending, std::memory_order_release);
   rs->landed.fetch_add(1, std::memory_order_release);
   qdCount(0, 1);
 }
@@ -1399,9 +1404,16 @@ void CmiCounterContribute(CmiCounter c, int32_t k) {
   contribute(c->line, k, "CmiCounterContribute", c->inTarget);
 }
 
+// The network writes into device regions that the counted contributions made
+// are flushed before the count is returned: each arrival records its
+// devices in devPending before its decrement (counterSignalHandler), and
+// landedOf's acquire load of the word synchronizes with the decrement of
+// every contribution it counts.
 int64_t CmiCounterLanded(CmiCounter c) {
   checkOwner(c->ownerPe, "CmiCounterLanded", "counter");
-  return landedOf(c);
+  int64_t n = landedOf(c);
+  flushPending(c->line);
+  return n;
 }
 
 void CmiCounterDestroy(CmiCounter c, int flags, CmiDoneFn done, void *arg) {
@@ -1452,6 +1464,8 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   // puts had landed; the generation is already this region's
   RegionSlot *rs = allocSlot(ps, slot);
   rs->landed.store(0, std::memory_order_relaxed);
+  rs->flush.store(kind == CMI_MEM_DEVICE ? kSlotDevice : 0,
+                  std::memory_order_relaxed);
   rs->generation.store(ps->regionGen[slot], std::memory_order_release);
   auto *r = new CmiRegionRec();
   r->base = base;
@@ -1540,10 +1554,25 @@ int CmiRegionAddPiece(CmiRegion r, size_t offset, size_t bytes,
 // processes (design 10.2): the network's (regionSignalHandler,
 // putDataHandler) and a host peer's through the area (putSameHost), each
 // incremented with release after the data is in place.
+// Into a device region, the network's puts are flushed before the count is
+// returned. regionSignalHandler sets kSlotFlushPending before it raises the
+// count, so the load of the flag after the acquire load of the count sees
+// the flag of every network put the count includes, unless an earlier call
+// on this PE cleared it, and that call's flush came after the put's arrival.
+// The flag is cleared before the flush, so that an arrival after the clear
+// sets it again for the next call.
 uint64_t CmiRegionLandedUncounted(CmiRegion r) {
   checkOwner(r->ownerPe, "CmiRegionLandedUncounted", "region");
-  return regionSlotOf(peState()->rank, r->slot)
-      ->landed.load(std::memory_order_acquire);
+  RegionSlot *rs = regionSlotOf(peState()->rank, r->slot);
+  uint64_t n = rs->landed.load(std::memory_order_acquire);
+  if ((rs->flush.load(std::memory_order_relaxed) & kSlotFlushPending) &&
+      (rs->flush.fetch_and(~kSlotFlushPending, std::memory_order_acq_rel) &
+       kSlotFlushPending)) {
+    const CmiDeviceOps *ops = deviceOps();
+    if (ops != nullptr && ops->flushRemoteWrites != nullptr)
+      ops->flushRemoteWrites(r->devId);
+  }
+  return n;
 }
 
 size_t CmiRegionPieceLength(CmiRegion r, int piece) {

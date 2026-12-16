@@ -50,8 +50,10 @@
                offsets into device memory
     nocounter  puts without a counter, rounds= of them per origin, each
                waiting for its local counter; the region's landed count
-               shows the other processes' puts, and its destroy, on the
-               origins' detach callbacks' messages, waits for them all
+               shows the other processes' puts, and flushes the region's
+               device when it counts network puts (none otherwise), and its
+               destroy, on the origins' detach callbacks' messages, waits
+               for them all
     two_regions  two regions in one allocation: an origin of the last
                process attaches to both, which share one mapping; it stays
                open after the first detach and is closed by the second
@@ -84,11 +86,14 @@
                +region_device_reg_cache 2, from three live sources and the
                first again (evicted: registered again); the owner checks
                the bytes of every put
-    flush      one origin: a put without a counter (no flush), a put into a
-               counter with no action (one flush, in the owner's
-               CmiCounterValue that reads it complete, none in a second
-               read), and one into a counter with an action (one flush
-               before the action), each for a network origin only
+    flush      one origin: a put without a counter (one flush, in the
+               owner's CmiRegionLandedUncounted that counts it), a put into
+               a counter with no action (one flush, in the owner's
+               CmiCounterValue that reads it complete), one into a counter
+               with an action (one flush before the action), and one into a
+               counter whose round does not complete (one flush, in the
+               owner's CmiCounterLanded that counts it); none in a second
+               call of each; each flush for a network origin only
     move       one origin puts twice into a counter with N = 4; the owner
                destroys the region and moves the counter: the move
                flushes the network writes, and the region's destroy
@@ -801,10 +806,12 @@ CmiRegion r;
 void *mem;
 int reports;
 long long peerPuts; // puts the other processes' origins made
+int landedFlushes;  // the flushes of the owner's landed counts
+bool netPuts;       // an origin put through the network
 std::vector<char> able;
 void destroyed(void *) {
   // puts without a counter are flushed by the destroy, before done runs
-  checkFlushes(regionFlushes(), t_dev, "the region's destroy");
+  checkFlushes(landedFlushes + regionFlushes(), t_dev, "the region's destroy");
   for (int pe = 0; pe < npes(); pe++)
     if (able[pe])
       expectBytes((char *)mem + pe * kPiece, true, rounds(20) - 1, pe, kPiece,
@@ -813,7 +820,7 @@ void destroyed(void *) {
   finish("the destroy waited for every put without a counter");
 }
 void detachedCb(void *) {
-  sendOp(0, OP_DETACHED, 0, t_o.able ? t_o.localFired : 0);
+  sendOp(0, OP_DETACHED, 0, t_o.able ? t_o.localFired : 0, t_o.path);
 }
 void destroy() { CmiRegionDestroy(r, 0, destroyed, nullptr); }
 void putNext() {
@@ -822,7 +829,10 @@ void putNext() {
                              nullptr, localCounter(), myStream()),
                       "a device put without a counter");
   if (!t_o.able) checkFallback(t_o.att);
-  if (t_o.round == 0) checkPath(t_o.able);
+  if (t_o.round == 0) {
+    checkPath(t_o.able);
+    t_o.path = myPath(t_o.able);
+  }
   t_o.round++;
 }
 void on(Msg *m) {
@@ -846,6 +856,7 @@ void on(Msg *m) {
   case OP_DETACHED:
     if (CmiNodeOf(m->from) != 0) peerPuts += m->a;
     able[m->from] = m->a > 0;
+    if (m->a > 0 && m->b == PATH_NET) netPuts = true;
     if (++reports < npes()) break;
     waitUntil([] { return (long long)CmiRegionLandedUncounted(r) >= peerPuts; },
               [] {
@@ -854,6 +865,14 @@ void on(Msg *m) {
                        "processes put %lld",
                        (unsigned long long)CmiRegionLandedUncounted(r),
                        peerPuts);
+                // the landed counts flushed the network's puts: at least
+                // once where the other processes put through the network
+                landedFlushes = g_flushes.load();
+                if (netPuts && flushExpected() ? landedFlushes == 0
+                                               : landedFlushes != 0)
+                  fail("%d flushes at the landed counts of %lld puts without "
+                       "a counter (through the network: %s)", landedFlushes,
+                       peerPuts, netPuts ? "yes" : "no");
                 checkNoMappings(destroy);
               });
     break;
@@ -1501,23 +1520,29 @@ void start() {
 
 // --------------------------------------------------------------- flush
 namespace fl {
-// Owner: a device region of three pieces, counter A (an action) and Z (no
-// action). The origin (last PE) puts into piece 0 without a counter, then
-// into piece 1 with Z, then into piece 2 with A; the owner checks this
-// process's flushes after each (doc: "The GPUDirect flush").
+// Owner: a device region of four pieces, counter A (an action), Z (no
+// action) and Y (no action, N = 2, which never fires). The origin (last PE)
+// puts into piece 0 without a counter, then into piece 1 with Z, then into
+// piece 2 with A, then into piece 3 with Y; the owner checks this process's
+// flushes after each (doc: "The GPUDirect flush"): one in the
+// CmiRegionLandedUncounted that counts the put without a counter, one in
+// the CmiCounterValue that finds Z complete, one before A's action, and one
+// in the CmiCounterLanded that counts Y's put; none in a second call of
+// each.
 CmiRegion r;
-CmiCounter A, Z;
+CmiCounter A, Z, Y;
 void *mem;
 int path, dones;
-CmiAttachment att[3];
+CmiAttachment att[4];
 int netFlushes(int k) {
   return path == PATH_NET && flushExpected() ? k : 0;
 }
 void destroyed(void *) {
-  if (++dones == 3)
+  if (++dones == 4)
     finish(flushExpected()
-               ? "flushes: none for a put without a counter, one at a read of a "
-                 "counter with no action, one before an action"
+               ? "flushes: one at a landed count of a put without a counter, "
+                 "one at a read of a counter with no action, one before an "
+                 "action, one at a counter's landed count"
                : "no flush is set in this device table; none was called");
 }
 void put(int piece) {
@@ -1528,9 +1553,11 @@ void put(int piece) {
   goWhenFired(piece + 1);
 }
 void onA(void *, CmiCounter) {
-  checkFlushes(netFlushes(2), t_dev, "counter A's action");
+  checkFlushes(netFlushes(3), t_dev, "counter A's action");
   expectBytes((char *)mem + 2 * 4096, true, 2, 0, 4096, "piece 2");
-  sendOp(lastPe(), OP_FINISH);
+  Msg *r3 = newMsg(OP_ROUND, 3);
+  r3->t = CmiTargetMake(r, 3, Y);
+  send(lastPe(), r3);
 }
 void on(Msg *m) {
   switch (m->op) {
@@ -1549,45 +1576,59 @@ void on(Msg *m) {
     path = m->a;
     if (m->round == 1) {
       // a put without a counter: landed (through another process: counted
-      // where it lands), and never flushed
+      // where it lands); the call that counts a network put flushes
       waitUntil([] {
         return path == PATH_LOCAL || CmiRegionLandedUncounted(r) >= 1;
       }, [] {
+        checkFlushes(netFlushes(1), t_dev,
+                     "the landed count of a put without a counter");
+        (void)CmiRegionLandedUncounted(r);
+        checkFlushes(netFlushes(1), t_dev, "a second landed count");
         expectBytes(mem, true, 0, 0, 4096, "piece 0");
-        checkFlushes(0, t_dev, "a put without a counter");
         sendOp(lastPe(), OP_ROUND, 1);
       });
     } else if (m->round == 2) {
       waitUntil([] { return CmiCounterValue(Z) <= 0; }, [] {
-        checkFlushes(netFlushes(1), t_dev, "the read that found Z complete");
+        checkFlushes(netFlushes(2), t_dev, "the read that found Z complete");
         (void)CmiCounterValue(Z);
-        checkFlushes(netFlushes(1), t_dev, "a second read of Z");
+        checkFlushes(netFlushes(2), t_dev, "a second read of Z");
         expectBytes((char *)mem + 4096, true, 1, 0, 4096, "piece 1");
         Msg *r2 = newMsg(OP_ROUND, 2);
         r2->t = CmiTargetMake(r, 2, A);
         send(lastPe(), r2);
       });
+    } else if (m->round == 4) {
+      // Y's round never completes; its landed count shows the put
+      waitUntil([] { return CmiCounterLanded(Y) >= 1; }, [] {
+        checkFlushes(netFlushes(4), t_dev, "the landed count of Y");
+        (void)CmiCounterLanded(Y);
+        checkFlushes(netFlushes(4), t_dev, "a second landed count of Y");
+        expectBytes((char *)mem + 3 * 4096, true, 3, 0, 4096, "piece 3");
+        sendOp(lastPe(), OP_FINISH);
+      });
     }
     break;
   case OP_ROUND: // origin
-    if (m->round == 2) att[2] = CmiAttachTarget(&m->t);
+    if (m->round >= 2) att[m->round] = CmiAttachTarget(&m->t);
     put(m->round);
     break;
   case OP_FINISH: // origin
-    CmiDetachTargets(att, 3, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
+    CmiDetachTargets(att, 4, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
     break;
   case OP_DETACHED:
     CmiRegionDestroy(r, 0, destroyed, nullptr);
     CmiCounterDestroy(A, 0, destroyed, nullptr);
     CmiCounterDestroy(Z, 0, destroyed, nullptr);
+    CmiCounterDestroy(Y, 0, destroyed, nullptr);
     break;
   }
 }
 void start() {
-  mem = CmiRegionAlloc(3 * 4096, CMI_MEM_DEVICE, t_dev, 0, &r);
-  for (int i = 0; i < 3; i++) CmiRegionAddPiece(r, i * 4096, 4096, nullptr, 0);
+  mem = CmiRegionAlloc(4 * 4096, CMI_MEM_DEVICE, t_dev, 0, &r);
+  for (int i = 0; i < 4; i++) CmiRegionAddPiece(r, i * 4096, 4096, nullptr, 0);
   A = CmiCounterCreate(1, CmiCounterActionFn(onA, nullptr), 0);
   Z = CmiCounterCreate(1, CmiCounterActionNone(), 0);
+  Y = CmiCounterCreate(2, CmiCounterActionNone(), 0);
   Msg *m = newMsg(OP_START);
   m->t = CmiTargetMake(r, 0, nullptr);
   m->t2 = CmiTargetMake(r, 1, Z);
@@ -1651,7 +1692,9 @@ void on(Msg *m) {
   case OP_DONE: // owner
     path = m->a;
     CmiCounterDestroy(P, 0, destroyed, nullptr);
-    waitUntil([] { return CmiCounterLanded(c) >= 2; }, [] {
+    // CmiCounterValue, not CmiCounterLanded, which would flush: c has an
+    // action, and its value flushes nothing
+    waitUntil([] { return CmiCounterValue(c) <= 2; }, [] {
       CmiRegionDestroy(r, 0, regionDone, nullptr);
       CmiCounterState st;
       CmiCounterMove(c, &st);
