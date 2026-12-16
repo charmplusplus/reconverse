@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -240,8 +242,18 @@ int nativeIpcGetHandle(void *handle64, const void *allocBase) {
   return 0;
 }
 
+// The device that was current at each open, by mapped base, for the close.
+// The PEs of a process share it.
+std::mutex g_ipcDevLock;
+std::unordered_map<void *, int> g_ipcDev;
+
 void *nativeIpcOpen(const void *handle64) {
   void *p = nullptr;
+  int dev = -1;
+  if (GPU(GetDevice)(&dev) != GPU(Success)) {
+    (void)GPU(GetLastError)();
+    dev = -1;
+  }
 #if CMK_CUDA
   cudaIpcMemHandle_t h;
   memcpy(&h, handle64, sizeof(h));
@@ -259,31 +271,45 @@ void *nativeIpcOpen(const void *handle64) {
     return nullptr;
   }
 #endif
+  std::lock_guard<std::mutex> g(g_ipcDevLock);
+  g_ipcDev[p] = dev;
   return p;
 }
 
-// The close runs with the mapping's device current, as the open did: the
-// PE that closes a mapping need not be the one that opened it, and its
-// current device may be another. The device is the one the runtime reports
-// for the mapped pointer; where that query fails, the close runs on the
-// current device. The previous device is made current again after, as in
+// The device the close runs on: the one current at the open, recorded by
+// nativeIpcOpen and erased here before the close (after it, another PE's
+// open may return the same base); for a base it did not record, the one
+// the runtime reports for the pointer; -1 if neither is known.
+int ipcCloseDevice(void *mapped) {
+  {
+    std::lock_guard<std::mutex> g(g_ipcDevLock);
+    auto it = g_ipcDev.find(mapped);
+    if (it != g_ipcDev.end()) {
+      int dev = it->second;
+      g_ipcDev.erase(it);
+      return dev;
+    }
+  }
+#if CMK_CUDA
+  cudaPointerAttributes a;
+  if (cudaPointerGetAttributes(&a, mapped) == cudaSuccess) return a.device;
+  (void)cudaGetLastError();
+#else
+  hipPointerAttribute_t a;
+  if (hipPointerGetAttributes(&a, mapped) == hipSuccess) return a.device;
+  (void)hipGetLastError();
+#endif
+  return -1;
+}
+
+// The close runs with the device of the open current: the PE that closes a
+// mapping need not be the one that opened it, and its current device may
+// be another. Where that device is not known, the close runs on the current
+// device. The previous device is made current again after, as in
 // nativeAllocationBase. A failed close should not happen; it is printed
 // every time (the Delta and Frontier scripts fail a run that prints it).
 void nativeIpcClose(void *mapped) {
-  int dev = -1;
-#if CMK_CUDA
-  cudaPointerAttributes a;
-  if (cudaPointerGetAttributes(&a, mapped) == cudaSuccess)
-    dev = a.device;
-  else
-    (void)cudaGetLastError();
-#else
-  hipPointerAttribute_t a;
-  if (hipPointerGetAttributes(&a, mapped) == hipSuccess)
-    dev = a.device;
-  else
-    (void)hipGetLastError();
-#endif
+  int dev = ipcCloseDevice(mapped);
   int prev = -1;
   bool switched = false;
   if (dev >= 0 && GPU(GetDevice)(&prev) == GPU(Success) && prev != dev) {
