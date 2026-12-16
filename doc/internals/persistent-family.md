@@ -1065,7 +1065,8 @@ CTest: one process; two processes with `+ipc`; two without it (`_net_2proc`:
 the network path), with `+lci_put_signal_emulate`, `+randomized_msgq` and
 `no_flush` (a table with no `flushRemoteWrites`); three processes with `+ipc` where one process's
 opens fail (IPC and network contributions into one counter); the notices
-by each cause; and `+nordma` (every case, `expect=staged`) and
+by each cause; and `+nordma` (every case, `expect=staged`; `mixed` also
+with `+randomized_msgq`) and
 `+lci_no_put_signal` (both staged, the device regions not registered with
 the network), where device transfers to another process are staged through
 host memory. Its forwarding

@@ -207,6 +207,14 @@ if(NOT WIN32)
   region_device_notice_test(mixed_staged_notice_2proc mixed
     "${_staged}\\(the network has no one-sided transfers\\): this process runs without \\+ipc"
     staged +nordma)
+  # staged puts in other message orders (the name matches CI's
+  # _nordma_2proc pattern)
+  add_test(NAME region_device_mixed_mixed_randomized_nordma_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_device_mixed> mixed +pe 4 expect=staged
+            +nordma +randomized_msgq)
+  set_tests_properties(region_device_mixed_mixed_randomized_nordma_2proc
+    PROPERTIES PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
   # LCW has no one-sided transfers: staged without +nordma (+backend lcw;
   # CI's LCW step also builds LCI2, the default backend)
   if(RECONVERSE_ENABLE_COMM_LCW)
