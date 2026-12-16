@@ -24,11 +24,13 @@ network. Device memory and streams work within the owner's process
 (phase 6, milestone G1), from a host peer through a CUDA or HIP IPC mapping
 of the owner's allocation, with `+ipc` (milestone G2), and from any other
 process through the network, GPUDirect (milestone G3a; see "Device memory"
-below). Strided pieces, variable-size pieces, and device puts and gets to
-another process with neither the IPC nor the network path (`+nordma`, a
-network without one-sided transfers, an origin whose device operations
-lack the network members) or from or into device memory the network cannot
-register are refused where they would be given (`CMI_REGION_EUNSUPPORTED`). For a runtime that migrates the owners
+below), or, where the network has no one-sided transfers or no put with
+signal, staged through host memory in the put and get messages (G3b).
+Strided pieces, variable-size pieces, and device puts and gets to another
+process with none of these paths (an origin whose device operations lack
+the members of the path the transfer would take) or from or into device
+memory the network cannot register are refused where they would be given
+(`CMI_REGION_EUNSUPPORTED`). For a runtime that migrates the owners
 and origins of regions and counters (Charm++, design 10.3) there are
 owner-side contributions, landed counts, the migration of a counter's state
 to another PE, and a count of the transfers in flight through each
@@ -47,7 +49,8 @@ attachment.
 | device put or get, owner's process | an asynchronous copy on the stream, its completion batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
 | device put or get, host peer, `+ipc`, device region | an asynchronous copy on the stream through the registration's IPC mapping, batched as above | the origin's PE at the batch's completion, k at once, through the counter area | push onto the owner PE's fired list |
 | device put or get, any other process, into or from a device region | a put with signal or a one-sided get (GPUDirect), issued from the origin's scheduler at its batch's completion | at the owner, where the network is polled (a get: `local`, at the origin's local completion) | `CmiPushPE` there, after the GPUDirect flush |
-| device put or get to another process with no network path (`+nordma`, no one-sided transfers, no network members in the origin's table), or device memory the network cannot register | none: `CMI_REGION_EUNSUPPORTED` | | |
+| device put or get, any other process, where the network has no one-sided transfers (`+nordma`, LCW) or, for a put, no put with signal | staged through host memory: the origin's copy on its stream into a pinned buffer, the put message (a get: the request, the owner's copy out on its runtime stream, the reply, and a copy into device `dst` on the reader's runtime stream) | at the owner, at its copy's completion on the runtime stream of the region's device (a get: `local`, at the reader's copy's completion) | `CmiPushPE` there, no flush |
+| device put or get to another process with no path (the origin's table lacks the network members where the network has the transfer, or the staging members where it has not), or device memory the network cannot register | none: `CMI_REGION_EUNSUPPORTED` | | |
 
 A host peer uses the shared memory only when every piece it needs is there:
 a put or get through shared memory needs the piece (arena or xpmem) and the
@@ -465,8 +468,10 @@ A region of kind `CMI_MEM_DEVICE` holds device memory, and a put or get is a
 device put or get when its target's region is device memory or its stream
 is not NULL. Within the owner's process, from a host peer through an IPC
 mapping (see "Host peers: IPC mappings" below), and from any other process
-through the network (see "The network path" below). Device regions are
-registered with the network as host regions are.
+through the network (see "The network path" below), or staged through host
+memory where the network lacks the transfer (see "Staging through host
+memory" below). Device regions are registered with the network as host
+regions are.
 
 **Device operations.** Reconverse does not call CUDA or HIP for regions. It
 calls a table of function pointers, `CmiDeviceOps`, installed once per
@@ -483,7 +488,9 @@ path. G3 appends the network members: `flushRemoteWrites(dev)` (the
 GPUDirect flush, NULL where none is needed) and `allocationId(p, &id)` (a
 number naming the allocation that holds `p`, never reused in the process),
 which the registration cache needs with `allocationBase`; without them every
-network transfer registers its own source or destination.
+network transfer registers its own source or destination. G3b appends the
+staging members, `allocPinned`, `freePinned` and `runtimeStream(dev)` (see
+"Staging through host memory" below).
 Charm++ will install a table built on HAPI (G5: `hapiAllocationBase`,
 `hapiIpcGetMemHandle`, `hapiIpcOpenMemHandle`, `hapiIpcCloseMemHandle` and
 a per-device variant of `hapiMyDeviceKey`). Two tables come with
@@ -854,6 +861,94 @@ and `CmiAttachmentInFlight`, can come before the owner has handled the
 signal: a program, or a test, that wants the contribution counted waits for
 the counter.
 
+### Staging through host memory
+
+Where the network has no one-sided transfers (`+nordma`, a backend without
+them, as LCW), and for puts where it has no put with signal, a device put or
+get to another process without the IPC path is staged through host memory,
+in the existing put and get messages (decision Q99), instead of the ring of
+pinned slots of the plan's section 5.4: no new protocol, the messages are
+already counted for QD and for a rescale (`CmiSyncSendAndFree`), and the
+path is for correctness, with three transfers and two host copies per
+direction. `deviceVia` (`conv-region.cpp`) decides, for puts and gets
+separately: the network where it has the transfer, the region is
+registered and the origin's table has `allocationBase` and `allocationId`;
+staging where the network lacks the transfer (or the region is not
+registered with it) and the origin's table has the staging members
+(`allocPinned`, `freePinned`, `runtimeStream`); otherwise
+`CMI_REGION_EUNSUPPORTED`. Device memory the network cannot register,
+where the network has the transfer, stays refused (decision Q106): it is
+not staged around. Staging does not depend on the size: a small device put
+across hosts takes the network's write where it exists (decision P4: G0's
+E1 measured 9.7-13.6 us one way up to 64 KiB for the device write, against
+7-11 us for a host message plus two GPU copies).
+
+**Put.** `putDeviceNetwork` with `staged` makes the checks and counts of
+the network put (no registration), takes a pinned buffer, and calls
+`deviceIssue` with the copy from `src` into it on the caller's stream and
+an entry of kind `kStagedPut`. So the copy runs after the work queued on
+the stream and before work queued later, as within the process: an
+overwrite of `src` queued after the call does not reach the owner. At the
+batch's completion (`deviceEntryDone`) the put message is made from the
+buffer (`sendPutMessage`, as `putRemote`'s message), the buffer goes back,
+and `putDone` decrements `local`, lowers the attachment's in-flight count
+and ends the operation on its registration, as a put message at the call
+does. The owner's `putDataHandler`, for a device region and more than 0
+bytes, copies the message into a pinned buffer of its own, frees the
+message, and issues the copy into the region on `runtimeStream(devId)` as
+an entry of kind `kStagedArrival` (created for QD as every batch entry);
+its completion decrements the counter, or counts the put landed in the
+region's slot (`putLanded`, as for a host put message). A destroy waits for
+it as for any put through the network: the landed counts rise at the
+copy's completion. The data is in the region before the decrement the
+firing acquires, and the copy's completion was observed, so no GPUDirect
+flush runs (`contributeArrived` sets no bits). A 0-byte put is the message
+at the call on both paths, and lands in the handler with no copy, so an
+owner without the staging members accepts the network path's 0-byte puts.
+
+**Get.** `getDeviceNetwork` with `staged` counts as the network get and
+waits on the stream the same way (an entry of kind `kStagedGet`, whose
+completion sends the get request), so later work on the stream runs before
+the read, as through the network. `getRequestHandler`, for a device region,
+copies out of it into a pinned buffer on its runtime stream (`kStagedReply`)
+and sends the reply at that copy's completion. `getReplyHandler` copies a
+reply into device memory (`stageDst`, from `pointerDevice(dst)` at the
+call) into a pinned buffer and then into `dst` on `runtimeStream` of dst's
+device (`kStagedGetDone`), whose completion runs `getDone`; host memory is
+copied in the handler, as for a host get. The caller's stream is not used
+after the call, so it needs to exist only until the batch closes, as on
+every other path.
+
+**Pinned buffers.** Each PE keeps its own pool (`stagingAcquire`,
+`stagingRelease` in `conv-region-device.cpp`), by power-of-two size class
+from 4 KiB; a buffer is taken and given back on the same PE (the origin's
+put, the owner's arrival and reply, the reader's reply). A released buffer
+is kept while the PE keeps at most 64 MiB of unused buffers, and freed
+otherwise (`freePinned`; `cudaFreeHost` synchronizes the device, so the
+steady state allocates and frees nothing). There is no budget for buffers
+in use: as with a put message, which holds its bytes in host memory too,
+the application's puts in flight bound them. A message holds at most
+`INT_MAX` bytes, so a staged put or get larger than that aborts, as a host
+one through a message does.
+
+**Tables.** The native table's `allocPinned` is `cudaMallocHost` or
+`hipHostMalloc`; `runtimeStream` makes one non-blocking stream per PE and
+device on first use, and its `copyAsync` returns that device for it (the
+NULL-stream rule of CUDA before 12.8 does not apply). The mock's pinned
+memory is `malloc` (not device memory), and its runtime streams are one
+address per device, for which `copyAsync` returns that device. An owner
+whose table lacks the staging members aborts at the first staged put into
+or get from its device region (`stagingOpsAt`); an origin without them gets
+`CMI_REGION_EUNSUPPORTED` and the attach notice says why.
+
+**Notices.** A process that reaches another process's device region
+without the IPC path, and does not take the network for both puts and
+gets, says once how they travel: "are staged through host memory (the
+network has no one-sided transfers)", "device gets ... go through the
+network, and device puts are staged through host memory (the network has
+no put with signal)", or the refusal. `+region_verbose` prints one line per
+direction the first time each staged path is used.
+
 ### The registration cache
 
 The network registration of a device source (a get's destination) is kept
@@ -949,9 +1044,21 @@ CTest: one process; two processes with `+ipc`; two without it (`_net_2proc`:
 the network path), with `+lci_put_signal_emulate`, `+randomized_msgq` and
 `no_flush` (a table with no `flushRemoteWrites`); three processes with `+ipc` where one process's
 opens fail (IPC and network contributions into one counter); the notices
-by each cause; and `+nordma`, where device transfers to another process
-are refused. Its forwarding table counts `flushRemoteWrites` and
-`allocationBase` (the cache's misses). `sequence` writes the origin's
+by each cause; and `+nordma` (every case, `expect=staged`) and
+`+lci_no_put_signal` (puts staged, gets through the network), where device
+transfers to another process are staged through host memory. Its forwarding
+table counts `flushRemoteWrites`, `allocationBase` (the cache's misses),
+and the copies into and out of the pinned buffers it allocated: since the
+mock's device memory is host memory, a put message copied straight into
+the region would pass every byte check, so each staged run checks at the
+end that one copy into a pinned buffer at each origin matches one out of
+one at the owner per staged put (and the reverse for gets), that at least
+one happened, and that runs on other paths made none. `staging_pool` puts
+three 24 MiB pieces in one handler and checks that the origin's process
+frees exactly one pinned buffer (two kept: 64 MiB); `no_stage_ops` (the
+origins' tables without the staging members) checks the refusal and its
+notice, `no_stage_ops_owner` the owner's abort under `+nordma` and, through
+the network, that a 0-byte put still lands. `sequence` writes the origin's
 source on the put's own stream (a kernel, or the mock's queued copy), so a
 network put that did not wait for the stream would carry old data.
 `noreg` makes the forwarding table's `allocationId` fail and its
