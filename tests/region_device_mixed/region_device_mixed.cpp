@@ -124,6 +124,9 @@
                reader's local does not fire, and an origin's puts, one into
                a counter and three without, do not land and keep the
                region's destroy waiting, until they are released
+    move_early  staged only, ends in CmiAbort: a counter moved before a put
+               into it has landed lets the region's destroy complete; the
+               owner's copy's completion aborts
     freed_in_flight  two processes through the network, ends in CmiAbort:
                one origin frees a device source while its put is in flight
                and puts from an allocation over the same address
@@ -1425,6 +1428,57 @@ void start() {
 }
 } // namespace ohold
 
+// ----------------------------------------------------------- move_early
+namespace mearly {
+// Staged only, ends in CmiAbort: the owner holds its copies' completions;
+// the origin (last PE) puts 4096 bytes into counter c (N = 2) and detaches.
+// Once the owner's copy is issued, it destroys the region and moves c
+// before the put has landed (forbidden: CmiCounterLanded is 0), so the
+// destroy completes; the copy's completion, released then, aborts naming
+// the move.
+CmiRegion r;
+CmiCounter c;
+void *mem;
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START: // origin
+    t_o.att = CmiAttachTarget(&m->t);
+    t_o.able = true;
+    t_o.src = devAlloc(4096);
+    fillDev(t_o.src, 1, 1, 4096);
+    if (CmiPut(t_o.att, 0, t_o.src, 4096, nullptr, localCounter(),
+               myStream()) != CMI_REGION_OK)
+      fail("move_early: the put was refused");
+    goWhenFired(1);
+    break;
+  case OP_GO: // origin
+    CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DONE); }, nullptr);
+    break;
+  case OP_DONE: // owner
+    waitUntil([] { return g_stagedOut.load() >= 1; }, [] {
+      CmiRegionDestroy(r, 0, [](void *) {
+        CmiPrintf("move_early: the region's destroy completed\n");
+      }, nullptr);
+      CmiCounterState st;
+      CmiCounterMove(c, &st);
+      releaseHeld();
+    });
+    break;
+  }
+}
+void start() {
+  if (g_expect != EXPECT_STAGED || CmiNumNodes() < 2)
+    fail("needs staging and two processes");
+  mem = devAlloc(4096);
+  r = CmiRegionCreate(mem, 4096, CMI_MEM_DEVICE, t_dev, 0);
+  c = CmiCounterCreate(2, CmiCounterActionNone(), 0);
+  t_hold = true;
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  send(lastPe(), m);
+}
+} // namespace mearly
+
 // ------------------------------------------------------------------ qd
 namespace qd {
 CmiRegion r;
@@ -2486,6 +2540,7 @@ static const Case kCases[] = {
     {"stream_after", sa::start, sa::on},
     {"staging_pool", pool::start, pool::on},
     {"owner_hold", ohold::start, ohold::on},
+    {"move_early", mearly::start, mearly::on},
     {"freed_in_flight", fif::start, fif::on},
 };
 

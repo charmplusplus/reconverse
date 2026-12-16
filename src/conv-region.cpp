@@ -911,7 +911,7 @@ void putLanded(uint16_t flags, uint32_t counterIndex, uint32_t counterGen,
 struct StagedOwner {
   void *bounce;
   uint64_t bytes;
-  uint32_t counterIndex, counterGen, regionSlot;
+  uint32_t counterIndex, counterGen, regionSlot, regionGen;
   uint16_t flags;
   int32_t pe;  // the origin, or the reader
   void *reply; // the reader's GetCtx
@@ -952,7 +952,7 @@ void putDataHandler(void *vmsg) {
     const CmiDeviceOps *ops = stagingOpsAt(m->fromPe, "CmiPut");
     auto *s = new StagedOwner{stagingAcquire(m->bytes, "CmiPut"), m->bytes,
                               m->counterIndex, m->counterGen, m->regionSlot,
-                              m->flags, m->fromPe, nullptr};
+                              m->regionGen, m->flags, m->fromPe, nullptr};
     memcpy(s->bounce, m + 1, m->bytes);
     CmiFree(m);
     ownerStagedCopy(ops, r, dst, s->bounce, s, kStagedArrival);
@@ -1019,7 +1019,7 @@ void getRequestHandler(void *vmsg) {
   if (reg->kind == CMI_MEM_DEVICE) {
     const CmiDeviceOps *ops = stagingOpsAt(m->replyPe, "CmiGet");
     auto *s = new StagedOwner{stagingAcquire(m->bytes, "CmiGet"), m->bytes, 0,
-                              0, 0, 0, m->replyPe, m->ctx};
+                              0, 0, 0, 0, m->replyPe, m->ctx};
     CmiFree(m);
     ownerStagedCopy(ops, reg, s->bounce, src, s, kStagedReply);
     return;
@@ -2520,6 +2520,19 @@ void cmi_region::deviceEntryDone(const DeviceCopy &c) {
     return;
   case kStagedArrival: { // the owner's copy into its region
     auto *s = static_cast<StagedOwner *>(c.net);
+    // the destroy waits for the copy, unless the counter it waited on was
+    // moved before the put landed (CmiCounterMove)
+    PeState *ps = peState();
+    if (s->regionSlot >= ps->regions.size() ||
+        ps->regions[s->regionSlot] == nullptr ||
+        ps->regions[s->regionSlot]->generation != s->regionGen)
+      CmiAbort("CmiPut: a put from PE %d staged through host memory was "
+               "copied into region slot %u (generation %u) of PE %d after "
+               "the region's destroy had completed. A counter moved "
+               "(CmiCounterMove) before every contribution to it had landed "
+               "lets the destroy complete; move it once CmiCounterLanded "
+               "shows them all\n",
+               s->pe, s->regionSlot, s->regionGen, CmiMyPe());
     stagingRelease(s->bounce, s->bytes);
     putLanded(s->flags, s->counterIndex, s->counterGen, s->regionSlot);
     delete s;

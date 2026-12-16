@@ -239,6 +239,13 @@ if(NOT WIN32)
   set_tests_properties(region_device_mixed_no_stage_ops_owner_2proc PROPERTIES
     PASS_REGULAR_EXPRESSION "CmiPut: a transfer from PE [0-9]+ staged through host memory reached a device region of PE 0, whose process's device operations have no allocPinned, freePinned or runtimeStream"
     FAIL_REGULAR_EXPRESSION "region_device_mixed [a-z_]+ FAIL" TIMEOUT 60)
+  # a counter moved before a staged put into it landed lets the region's
+  # destroy complete: the owner's copy's completion aborts
+  add_test(NAME region_device_mixed_move_early_nordma_2proc
+    COMMAND sh -c "${_rdm_launcher2} -n 2 $<TARGET_FILE:region_device_mixed> move_early +pe 4 expect=staged +nordma 2>&1; true")
+  set_tests_properties(region_device_mixed_move_early_nordma_2proc PROPERTIES
+    PASS_REGULAR_EXPRESSION "CmiPut: a put from PE [0-9]+ staged through host memory was copied into region slot [0-9]+ \\(generation [0-9]+\\) of PE 0 after the region's destroy had completed"
+    FAIL_REGULAR_EXPRESSION "region_device_mixed [a-z_]+ FAIL" TIMEOUT 60)
 endif()
 
 # The CUDA or HIP operations (77: no device). Single process only: a
