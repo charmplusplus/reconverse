@@ -956,8 +956,9 @@ signalled after that put. The mechanism:
   the header says so. Flushing when the in-flight count drops to 0 is left
   for the origin's migration (G5).
   A put without a counter sets no counter's bit. Its region slot's `flush`
-  word holds `kSlotDevice` for a device region (set by the owner PE at
-  `CmiRegionCreate`) and `kSlotFlushPending`, which `regionSignalHandler`
+  word holds `kSlotDevice` for a device region where the table has
+  `flushRemoteWrites` (set by the owner PE at `CmiRegionCreate`, as
+  `CmiTargetMake` sets `devMask`) and `kSlotFlushPending`, which `regionSignalHandler`
   sets (a release `fetch_or`) before it raises the slot's landed count.
   `CmiRegionLandedUncounted` loads the count (acquire), then, if the flag
   is set, clears it (`fetch_and`) and calls `flushRemoteWrites` for the

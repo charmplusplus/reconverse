@@ -1465,7 +1465,11 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   // puts had landed; the generation is already this region's
   RegionSlot *rs = allocSlot(ps, slot);
   rs->landed.store(0, std::memory_order_relaxed);
-  rs->flush.store(kind == CMI_MEM_DEVICE ? kSlotDevice : 0,
+  // as CmiTargetMake's devMask: no flag work where the table has no flush
+  rs->flush.store(kind == CMI_MEM_DEVICE && deviceOps() != nullptr &&
+                          deviceOps()->flushRemoteWrites != nullptr
+                      ? kSlotDevice
+                      : 0,
                   std::memory_order_relaxed);
   rs->generation.store(ps->regionGen[slot], std::memory_order_release);
   auto *r = new CmiRegionRec();
