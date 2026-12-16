@@ -517,8 +517,8 @@ before its `local` fires, and do not read a get's destination before then.
 In a run of several processes with one-sided transfers every device region
 is registered with the network when it is created, whichever path its
 transfers take; only `+nordma` avoids it. Where the network has no
-one-sided transfers (`+nordma`, the LCW backend), and for puts where it has
-no put with signal, device puts and gets to another process without the
+one-sided transfers (`+nordma`, the LCW backend), or no put with signal,
+device puts and gets to another process without the
 IPC path are staged through host memory: the origin copies a put's source
 into pinned memory on its stream and sends the put message, and the owner
 copies it into the region on a stream of its own and decrements the

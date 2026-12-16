@@ -292,14 +292,14 @@ void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
 // work has completed: issues a network transfer, sends a staged transfer's
 // message, or ends a staged transfer's copy.
 void deviceEntryDone(const DeviceCopy &c);
-// How device puts (gets) from this process to t's device region in another
-// process travel where they do not take the IPC path: a put with signal (a
-// one-sided get) through the network; staged through host memory where the
-// network has none (no one-sided transfers, or no put with signal for a
-// put); or not at all. *why, if not null, receives the reason
-// they do not take the network (kViaStaged, kViaNone), else null.
+// How device puts and gets from this process to t's device region in
+// another process travel where they do not take the IPC path, both the
+// same way: through the network (a put with signal, a one-sided get) where
+// it has put with signal; staged through host memory where it has not (or
+// no one-sided transfers); or not at all. *why, if not null, receives the
+// reason they do not take the network (kViaStaged, kViaNone), else null.
 enum DeviceVia : uint8_t { kViaNone, kViaNetwork, kViaStaged };
-DeviceVia deviceVia(const CmiTarget &t, bool put, const char **why = nullptr);
+DeviceVia deviceVia(const CmiTarget &t, const char **why = nullptr);
 // A pinned buffer of at least n bytes (allocPinned), from the process's
 // pool; aborts if none can be allocated. stagingRelease gives it back, from
 // any PE of the process, with the same n.

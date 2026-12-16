@@ -711,33 +711,25 @@ namespace {
 // A device target of another process that this attachment cannot reach
 // through an IPC mapping: its device puts and gets go through the network,
 // are staged through host memory, or return CMI_REGION_EUNSUPPORTED
-// (deviceVia), puts and gets judged separately. One notice per process.
+// (deviceVia). One notice per process.
 void deviceFallback(const CmiTarget &t, const char *why) {
-  const char *pw = nullptr;
-  DeviceVia p = deviceVia(t, true, &pw), g = deviceVia(t, false);
-  if (p == kViaNetwork)
+  const char *w = nullptr;
+  DeviceVia v = deviceVia(t, &w);
+  if (v == kViaNetwork)
     warn(g_deviceWarned,
          "device puts and gets from process %d to a device region of process "
          "%d go through the network: %s", CmiMyNode(), t.ownerNode, why);
-  else if (g == kViaNetwork)
-    warn(g_deviceWarned,
-         "device gets from process %d to a device region of process %d go "
-         "through the network, and device puts %s (%s): %s", CmiMyNode(),
-         t.ownerNode,
-         p == kViaStaged ? "are staged through host memory"
-                         : "return CMI_REGION_EUNSUPPORTED",
-         pw, why);
-  else if (p == kViaStaged && g == kViaStaged)
+  else if (v == kViaStaged)
     warn(g_deviceWarned,
          "device puts and gets from process %d to a device region of process "
          "%d are staged through host memory (%s): %s", CmiMyNode(),
-         t.ownerNode, pw, why);
+         t.ownerNode, w, why);
   else
     warn(g_deviceWarned,
          "device puts and gets from process %d to a device region of process "
          "%d return CMI_REGION_EUNSUPPORTED: %s, and the network path is "
          "missing: %s",
-         CmiMyNode(), t.ownerNode, why, pw);
+         CmiMyNode(), t.ownerNode, why, w);
 }
 
 // Whether the target's owner runs on this host; true where the topology is
@@ -823,7 +815,7 @@ void attachSameHost(CmiAttachmentRec *a) {
   bool device = t.memKind == CMI_MEM_DEVICE && (t.flags & kTargetHasRegion);
   if (t.ownerPid == 0 || !CmiIpcReaches(t.ownerNode)) {
     // another host: the network is the device path, with no notice
-    if (device && !(deviceVia(t, true) == kViaNetwork && !ownerOnThisHost(t)))
+    if (device && !(deviceVia(t) == kViaNetwork && !ownerOnThisHost(t)))
       deviceFallback(t, CmiIpcEnabled()
                             ? "the owner is on another host, or runs "
                               "without +ipc"

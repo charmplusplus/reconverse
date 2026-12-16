@@ -5,7 +5,7 @@
   reach a device region through a CUDA or HIP IPC mapping (+ipc), through
   the network (a put with signal or an RDMA get, issued once the stream's
   work has completed), or, where the network has no such transfer (+nordma,
-  LCW, +lci_no_put_signal for puts), staged through host memory (the put and
+  LCW, +lci_no_put_signal), staged through host memory (the put and
   get messages, through pinned buffers), or, where none of these exists, get
   CMI_REGION_EUNSUPPORTED from every device put and get (the fallback).
 
@@ -26,7 +26,7 @@
   processes, balanced.
 
   The path origins in other processes take: expect=ipc, expect=network,
-  expect=staged (gets too, unless +lci_no_put_signal), expect=fallback,
+  expect=staged (puts and gets), expect=fallback,
   expect=mixed_paths (IPC on the owner's host, except
   the process named by open_fail=N, whose opens fail; the network from
   other hosts and from that process), expect=any (any path, per process); by default ipc where the run has +ipc and none of open_fail,
@@ -178,8 +178,8 @@ static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
 static bool g_noIpcOps = false, g_pastAlloc = false, g_noRegOps = false;
 static int g_openFailNode = -1; // open_fail=N: only process N's opens fail
 static bool g_nordma = false, g_ipcOff = false, g_noFlush = false;
-static bool g_stageGets = true; // expect=staged: gets too (not with
-                                // +lci_no_put_signal)
+static bool g_noPutSignal = false; // +lci_no_put_signal: staged, though
+                                   // the network has one-sided transfers
 static int g_regCacheMax = 1024;
 static int g_forceDevice = -1;
 static size_t g_seqBytes = 1 << 20;
@@ -367,7 +367,7 @@ static bool flushExpected() { return g_ops.flushRemoteWrites != nullptr; }
 // a region in a run of several processes with one-sided transfers is
 // registered with the network: its destroy flushes its device
 static int regionFlushes() {
-  bool rma = !g_nordma && !(g_expect == EXPECT_STAGED && g_stageGets);
+  bool rma = !g_nordma && (g_expect != EXPECT_STAGED || g_noPutSignal);
   return CmiNumNodes() > 1 && rma && flushExpected() ? 1 : 0;
 }
 // this process's flushes so far, and the device of the last one
@@ -557,16 +557,13 @@ static void checkStaging() {
   if (g_ownerIn < g_othersOut)
     fail("%lld copies into pinned buffers at the owner, %lld out of them at "
          "the readers", g_ownerIn, g_othersOut);
-  if (!g_stageGets && (g_ownerIn != 0 || g_othersOut != 0))
-    fail("gets were staged (%lld, %lld copies) under +lci_no_put_signal",
-         g_ownerIn, g_othersOut);
   bool puts = strcmp(g_mode, "get") != 0;
   // get: each origin's four gets into device memory are copied in at the
   // reader, its fifth (into host memory) is not
-  if (!puts && g_stageGets && g_othersOut * 5 != g_ownerIn * 4)
+  if (!puts && g_othersOut * 5 != g_ownerIn * 4)
     fail("%lld staged gets, %lld copied into device memory; expected 4 of "
          "every 5", g_ownerIn, g_othersOut);
-  if ((puts && g_othersIn == 0) || (g_stageGets && g_ownerIn + g_ownerOut == 0))
+  if ((puts && g_othersIn == 0) || g_ownerIn + g_ownerOut == 0)
     fail("staging was expected and %lld copies went through pinned buffers",
          stagedCopies());
   // the buffers are reused
@@ -2596,7 +2593,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "past_alloc") == 0) g_pastAlloc = true;
     if (strcmp(argv[i], "no_reg_ops") == 0) g_noRegOps = true;
     if (strcmp(argv[i], "expect=staged") == 0) g_expect = EXPECT_STAGED;
-    if (strcmp(argv[i], "+lci_no_put_signal") == 0) g_stageGets = false;
+    if (strcmp(argv[i], "+lci_no_put_signal") == 0) g_noPutSignal = true;
     for (const Case &c : kCases)
       if (g_start == nullptr && strcmp(argv[i], c.name) == 0) {
         g_mode = c.name;

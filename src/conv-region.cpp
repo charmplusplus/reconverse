@@ -2254,7 +2254,7 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   // another process without the IPC path: the network, or staged through
   // host memory, for a device region
   bool net = peer && !sameHostDevice(a);
-  DeviceVia via = net ? deviceVia(tg, true) : kViaNone;
+  DeviceVia via = net ? deviceVia(tg) : kViaNone;
   if (srcLayout != nullptr || (net && via == kViaNone))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
@@ -2303,7 +2303,7 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
   bool net = peer && !sameHostDevice(a); // as in CmiPut
-  DeviceVia via = net ? deviceVia(tg, false) : kViaNone;
+  DeviceVia via = net ? deviceVia(tg) : kViaNone;
   if (dstLayout != nullptr || (net && via == kViaNone))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
@@ -2542,20 +2542,17 @@ void cmi_region::deviceEntryDone(const DeviceCopy &c) {
   }
 }
 
-DeviceVia cmi_region::deviceVia(const CmiTarget &t, bool put,
-                                const char **why) {
-  static const char *const kNet[2] = {"the network has no one-sided transfers",
-                                      "the network has no put with signal"};
+DeviceVia cmi_region::deviceVia(const CmiTarget &t, const char **why) {
   const char *w = nullptr;
   DeviceVia v = kViaNone;
   const CmiDeviceOps *ops = deviceOps();
-  int net = !g_useRma ? 0 : put && !g_usePutSignal ? 1 : -1;
   if (t.memKind != CMI_MEM_DEVICE) {
     w = "the region is host memory";
   } else if (ops == nullptr) {
     w = "this process has no device operations (CmiRegionSetDeviceOps)";
-  } else if (net >= 0) {
-    w = kNet[net];
+  } else if (!g_usePutSignal) { // false also without one-sided transfers
+    w = !g_useRma ? "the network has no one-sided transfers"
+                  : "the network has no put with signal";
     v = kViaStaged;
   } else if (ops->allocationBase == nullptr || ops->allocationId == nullptr) {
     w = "this process's device operations have no allocationBase or "

@@ -167,11 +167,12 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
   region_device_notice_test(detach_all_open_fail_2proc detach_all
     "${_net}the IPC open of the owner's allocation failed" network
     +ipc open_fail)
-  # the network has no put with signal: gets through it, puts staged
+  # the network has one-sided transfers but no put with signal: puts and
+  # gets staged, the regions still registered (the destroy flushes)
   region_device_notice_test(mixed_no_put_signal_2proc mixed
-    "device gets from process 1 to a device region of process 0 go through the network, and device puts are staged through host memory \\(the network has no put with signal\\): this process runs without \\+ipc"
+    "${_staged}\\(the network has no put with signal\\): this process runs without \\+ipc"
     staged +lci_no_put_signal)
-  foreach(_case sequence nocounter move local_order)
+  foreach(_case get sequence nocounter move local_order)
     add_test(NAME region_device_mixed_${_case}_no_put_signal_2proc
       COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
               $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=staged

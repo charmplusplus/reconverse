@@ -16,7 +16,7 @@
     owner's process, from a host peer through a CUDA or HIP IPC mapping of
     the owner's allocation (with +ipc), and from any other process through
     the network (GPUDirect), or, where the network has no one-sided
-    transfers (+nordma, LCW) or no put with signal (puts), staged through
+    transfers (+nordma, LCW) or no put with signal, staged through
     host memory in the put and get messages. Where neither exists (device
     operations without the network members where the network has the
     transfer), a device put or get to another process without the IPC path
@@ -615,8 +615,8 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
    not touched. A device get (from a device region, or with a stream)
    copies on stream and decrements local once the copy has completed, as a
    device put does; from another process without the IPC path it is a
-   one-sided get through the network, or, where the network has no
-   one-sided transfers, a staged get (the get request, the owner's copy
+   one-sided get through the network, or, where the network has no put
+   with signal or no one-sided transfers, a staged get (the get request, the owner's copy
    out of the region, the reply, and for device memory as dst a copy into
    it on a stream of the runtime's), issued once the work queued on stream
    has completed (including work the handler queues there after CmiGet),
@@ -721,8 +721,8 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    wait for the stream, and local is decremented at the call (a put's
    counter when its message lands).
    Where the network has no one-sided transfers (+nordma, a backend without
-   them, as LCW), or, for puts, no put with signal, device puts and gets
-   are staged through host memory: a put copies src on stream into a pinned buffer (a
+   them, as LCW), or no put with signal, device puts and gets are staged
+   through host memory: a put copies src on stream into a pinned buffer (a
    batch entry), and the batch's completion sends the put message from it
    (local then); the owner copies the message into a pinned buffer and
    into its region on runtimeStream of the region's device, and decrements
