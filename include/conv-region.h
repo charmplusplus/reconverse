@@ -804,7 +804,8 @@ typedef struct CmiDeviceOps {
   void *(*ipcOpen)(const void *handle64);
   /* unmaps a base ipcOpen returned; it may run on another PE of the process
      than the open did, whose current device may differ, so a table whose
-     runtime needs the opening device current makes it current itself */
+     runtime needs it makes current the device that was current when the
+     mapping was opened (CmiDeviceOpsNative records it at the open) */
   void (*ipcClose)(void *mappedBase);
   /* a 64-bit key of device dev, equal in every process that sees the
      device (a hash of its UUID), and unequal between devices; 0 if
