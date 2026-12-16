@@ -272,12 +272,25 @@ static void wFreePinned(void *p) {
   }
   g_base->freePinned(p);
 }
+static void fail(const char *fmt, ...);
 static int wCopyAsync(void *dst, const void *src, size_t n, void *stream) {
-  if (n > 0 && isPinned(dst)) g_stagedIn++;
-  if (n > 0 && isPinned(src)) g_stagedOut++;
+  bool in = n > 0 && isPinned(dst), out = n > 0 && isPinned(src);
+  if (in) g_stagedIn++;
+  if (out) g_stagedOut++;
+  // The runtime's copies through a pinned buffer run on the runtime stream
+  // of the device memory's device: out of a buffer (the owner's arrival,
+  // the reader's reply) and, in process 0, which owns every region, into
+  // one (the owner's copy out of its region; an origin copies on its own
+  // stream).
+  const void *dev = out ? dst : in && CmiMyNode() == 0 ? src : nullptr;
+  int d = dev != nullptr ? g_base->pointerDevice(dev) : -1;
+  if (d >= 0 && g_base->runtimeStream != nullptr &&
+      stream != g_base->runtimeStream(d))
+    fail("a copy of %zu bytes through a pinned buffer ran on stream %p, not "
+         "on the runtime stream of device %d, which holds its device memory",
+         n, stream, d);
   return g_base->copyAsync(dst, src, n, stream);
 }
-static void fail(const char *fmt, ...);
 static void wOnComplete(void *st, int dev, void (*fn)(void *), void *arg) {
   // the mock's runtime streams: each completion on its own device
   for (int d = 0; !g_native && g_base->runtimeStream != nullptr && d < 2; d++)
@@ -849,13 +862,16 @@ void startHost() {
 // ---------------------------------------------------------------- get
 namespace getm {
 // The owner's region holds pattern (0, piece) in every piece; each origin
-// reads the next PE's piece at four sizes and offsets.
+// reads the next PE's piece at four sizes and offsets into device memory,
+// the fourth into the device that is not current on its PE (with two), and
+// a fifth range into host memory.
 CmiRegion r;
 int reports, dones;
 // {bytes, offset}; the last into host memory
 const size_t kGets[5][2] = {{1, 0}, {100, 3}, {4096, 4096}, {32768, 32768},
                             {4096, 8192}};
 std::vector<unsigned char> t_host[64]; // by PE
+void *t_dev2[64];                      // by PE
 void destroyed(void *) {
   finish("every origin with a path read five ranges of another PE's piece");
 }
@@ -866,12 +882,17 @@ void on(Msg *m) {
   case OP_START: {
     t_o.att = CmiAttachTarget(&m->t);
     t_o.dst = devAlloc(kPiece);
+    // the fourth range into the other device (with two): not current here
+    t_dev2[CmiMyPe()] = g_ops.allocDevice(kGets[3][0], (t_dev + 1) % g_devices);
+    if (t_dev2[CmiMyPe()] == nullptr) fail("allocDevice on the other device");
     int piece = (CmiMyPe() + 1) % npes();
     t_o.able = true;
     std::vector<unsigned char> &host = t_host[CmiMyPe()];
     host.assign(kGets[4][0], 0);
     for (int i = 0; i < 5 && t_o.able; i++) {
-      char *dst = i < 4 ? (char *)t_o.dst + kGets[i][1] : (char *)host.data();
+      char *dst = i == 3  ? (char *)t_dev2[CmiMyPe()]
+                  : i < 4 ? (char *)t_o.dst + kGets[i][1]
+                          : (char *)host.data();
       t_o.able = accepted(CmiGet(dst, kGets[i][0], nullptr, t_o.att,
                                  piece * kPiece + kGets[i][1], localCounter(),
                                  myStream()),
@@ -895,6 +916,7 @@ void on(Msg *m) {
     if (t_o.able) {
       std::vector<unsigned char> h(kPiece);
       devCopy(h.data(), t_o.dst, kPiece);
+      devCopy(h.data() + kGets[3][1], t_dev2[CmiMyPe()], kGets[3][0]);
       for (int i = 0; i < 4; i++)
         for (size_t j = 0; j < kGets[i][0]; j++) {
           size_t at = kGets[i][1] + j;
