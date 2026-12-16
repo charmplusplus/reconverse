@@ -1,0 +1,257 @@
+// Zero-byte zero-copy operations between two processes. LCI refuses a put of
+// 0 bytes (an assertion in every put function since LCI #247), and a 0-byte
+// get from a source whose owner has not registered it reaches the owner as a
+// put. A zero-length operation must complete without a network put, with the
+// same acknowledgement a transfer would raise, and write nothing.
+//
+// Every PE pairs with the PE of the same rank in the other process and starts
+// these operations on its peer's buffers:
+//   1. get from a 0-byte unregistered source (the owner would put 0 bytes)
+//   2. get of 0 bytes (the destination handle is empty) from a registered
+//      16-byte source
+//   3. put of 0 bytes into an unregistered 16-byte destination
+//   4. put of 0 bytes into a registered 16-byte destination
+//   5. put with signal of 0 bytes into that registered destination
+//   6. CmiRdmaPutRaw of 0 bytes into it
+// Operations 1-5 must each raise exactly one acknowledgement, operation 5
+// must raise its signal on the peer once, and when every PE has finished, no
+// byte of any buffer may have changed.
+//
+// Usage: <launcher> -n 2 ./rdma_zero_bytes +pe 2R
+#include "conv-rdma.h"
+#include <converse.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { kOps = 5, kBytes = 16, kSignal = 7 };
+
+// Carried as the operation's ack. A get from an unregistered source completes
+// on the source's process when it is a real transfer, so the ack is routed
+// back to the initiator by message wherever it runs.
+struct Ack {
+  int op;
+  int initiator;
+};
+
+struct ExchangeMsg {
+  char core[CmiMsgHeaderSizeBytes];
+  CmiNcpyBuffer srcEmptyUnreg; // 0 bytes, unregistered
+  CmiNcpyBuffer srcReg;        // 16 bytes, registered
+  CmiNcpyBuffer dstUnreg;      // 16 bytes, unregistered
+  CmiNcpyBuffer dstReg;        // 16 bytes, registered
+};
+
+struct AckMsg {
+  char core[CmiMsgHeaderSizeBytes];
+  Ack ack;
+};
+
+struct SignalMsg {
+  char core[CmiMsgHeaderSizeBytes];
+  int signal;
+  int srcNode;
+  size_t size;
+};
+
+static int exchangeIdx, ackIdx, signalIdx, doneIdx, checkIdx, reportIdx;
+static int kind = -1;
+
+CpvStaticDeclare(int, peer);
+CpvStaticDeclare(char *, owned);  // 4 x 16 bytes the peer reads or writes
+CpvStaticDeclare(char *, local);  // 16 bytes behind this PE's empty handles
+CpvStaticDeclare(CmiNcpyBuffer, srcEmptyUnregH);
+CpvStaticDeclare(CmiNcpyBuffer, srcRegH);
+CpvStaticDeclare(CmiNcpyBuffer, dstUnregH);
+CpvStaticDeclare(CmiNcpyBuffer, dstRegH);
+CpvStaticDeclare(CmiNcpyBuffer, emptyH);
+CpvStaticDeclare(unsigned, acked); // bit op-1 for each ack received
+CpvStaticDeclare(int, signals);
+CpvStaticDeclare(int, pesDone);
+CpvStaticDeclare(int, reports);
+
+static char pattern(int owner, size_t i) {
+  return (char)((owner * 31 + i + 1) & 0xff);
+}
+
+static void fill(char *buf, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    buf[i] = pattern(CmiMyPe(), i);
+}
+
+static void check(const char *what, const char *buf, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    if (buf[i] != pattern(CmiMyPe(), i))
+      CmiAbort("rdma_zero_bytes: PE %d: byte %zu of %s is %d, expected %d: a "
+               "zero-byte operation wrote it\n", CmiMyPe(), i, what, buf[i],
+               pattern(CmiMyPe(), i));
+}
+
+static void maybeDone() {
+  if (CpvAccess(acked) != (1u << kOps) - 1 || CpvAccess(signals) != 1)
+    return;
+  void *done = CmiAlloc(CmiMsgHeaderSizeBytes);
+  CmiSetHandler(done, doneIdx);
+  CmiSyncSendAndFree(0, CmiMsgHeaderSizeBytes, done);
+}
+
+static void exchangeHandler(void *msg) {
+  ExchangeMsg *m = (ExchangeMsg *)msg;
+  CmiNcpyBuffer srcEmptyUnreg = m->srcEmptyUnreg, srcReg = m->srcReg;
+  CmiNcpyBuffer dstUnreg = m->dstUnreg, dstReg = m->dstReg;
+  CmiFree(msg);
+  if (srcEmptyUnreg.isRegistered || dstUnreg.isRegistered ||
+      !srcReg.isRegistered || !dstReg.isRegistered)
+    CmiAbort("rdma_zero_bytes: the peer's handles are not registered as "
+             "expected\n");
+  CmiNcpyBuffer &empty = CpvAccess(emptyH);
+  Ack a[kOps];
+  for (int op = 0; op < kOps; op++)
+    a[op] = Ack{op + 1, CmiMyPe()};
+  empty.rdmaGet(srcEmptyUnreg, sizeof(Ack), (char *)&a[0], (char *)&a[0]);
+  empty.rdmaGet(srcReg, sizeof(Ack), (char *)&a[1], (char *)&a[1]);
+  empty.rdmaPut(dstUnreg, sizeof(Ack), (char *)&a[2], (char *)&a[2]);
+  empty.rdmaPut(dstReg, sizeof(Ack), (char *)&a[3], (char *)&a[3]);
+  NcpyOperationInfo *info = empty.createNcpyOpInfo(
+      empty, dstReg, sizeof(Ack), (char *)&a[4], (char *)&a[4], -1,
+      CMK_DIRECT_API, nullptr);
+  CmiIssueRputSignal(info, CpvAccess(peer), kind, kSignal);
+  CmiRdmaPutRaw(empty, dstReg, 0);
+}
+
+// Runs where the operation completed; routes the ack to its initiator.
+static void ncpyAckHandler(void *context) {
+  NcpyOperationInfo *info = (NcpyOperationInfo *)context;
+  AckMsg *m = (AckMsg *)CmiAlloc(sizeof(AckMsg));
+  CmiSetHandler(m, ackIdx);
+  memcpy(&m->ack, info->srcAck, sizeof(Ack));
+  CmiSyncSendAndFree(m->ack.initiator, sizeof(AckMsg), m);
+}
+
+static void ackHandler(void *msg) {
+  Ack ack = ((AckMsg *)msg)->ack;
+  CmiFree(msg);
+  if (ack.op < 1 || ack.op > kOps || ack.initiator != CmiMyPe())
+    CmiAbort("rdma_zero_bytes: PE %d got an ack for op %d of PE %d\n",
+             CmiMyPe(), ack.op, ack.initiator);
+  unsigned bit = 1u << (ack.op - 1);
+  if (CpvAccess(acked) & bit)
+    CmiAbort("rdma_zero_bytes: PE %d: op %d acknowledged twice\n", CmiMyPe(),
+             ack.op);
+  CpvAccess(acked) |= bit;
+  maybeDone();
+}
+
+// The put with signal's handler, in the destination's process.
+static void signalHandler(void *, int destPe, uint16_t signal, int srcNode,
+                          size_t size) {
+  SignalMsg *m = (SignalMsg *)CmiAlloc(sizeof(SignalMsg));
+  CmiSetHandler(m, signalIdx);
+  m->signal = signal;
+  m->srcNode = srcNode;
+  m->size = size;
+  CmiSyncSendAndFree(destPe, sizeof(SignalMsg), m);
+}
+
+static void signalArrived(void *msg) {
+  SignalMsg *m = (SignalMsg *)msg;
+  if (m->signal != kSignal || m->size != 0)
+    CmiAbort("rdma_zero_bytes: PE %d: signal %d of %zu bytes, expected %d of "
+             "0 bytes\n", CmiMyPe(), m->signal, m->size, (int)kSignal);
+  CmiFree(msg);
+  if (++CpvAccess(signals) > 1)
+    CmiAbort("rdma_zero_bytes: PE %d: the signal arrived twice\n", CmiMyPe());
+  maybeDone();
+}
+
+// On PE 0: every operation of every PE has completed.
+static void doneHandler(void *msg) {
+  CmiFree(msg);
+  if (++CpvAccess(pesDone) < CmiNumPes())
+    return;
+  void *m = CmiAlloc(CmiMsgHeaderSizeBytes);
+  CmiSetHandler(m, checkIdx);
+  CmiSyncBroadcastAllAndFree(CmiMsgHeaderSizeBytes, m);
+}
+
+static void checkHandler(void *msg) {
+  CmiFree(msg);
+  check("the buffers the peer used", CpvAccess(owned), 4 * kBytes);
+  check("the buffer behind the empty handles", CpvAccess(local), kBytes);
+  void *r = CmiAlloc(CmiMsgHeaderSizeBytes);
+  CmiSetHandler(r, reportIdx);
+  CmiSyncSendAndFree(0, CmiMsgHeaderSizeBytes, r);
+}
+
+static void reportHandler(void *msg) {
+  CmiFree(msg);
+  if (++CpvAccess(reports) < CmiNumPes())
+    return;
+  CmiPrintf("rdma_zero_bytes: %d PEs: every zero-byte get and put "
+            "acknowledged once, nothing written PASS\n", CmiNumPes());
+  CmiExit(0);
+}
+
+static void mymain(int argc, char **argv) {
+  exchangeIdx = CmiRegisterHandler(exchangeHandler);
+  ackIdx = CmiRegisterHandler(ackHandler);
+  signalIdx = CmiRegisterHandler(signalArrived);
+  doneIdx = CmiRegisterHandler(doneHandler);
+  checkIdx = CmiRegisterHandler(checkHandler);
+  reportIdx = CmiRegisterHandler(reportHandler);
+  // Peers in the same process would take the memcpy shortcut.
+  if (CmiNumNodes() != 2)
+    CmiAbort("rdma_zero_bytes: needs exactly 2 processes\n");
+
+  CpvInitialize(int, peer);
+  CpvInitialize(char *, owned);
+  CpvInitialize(char *, local);
+  CpvInitialize(CmiNcpyBuffer, srcEmptyUnregH);
+  CpvInitialize(CmiNcpyBuffer, srcRegH);
+  CpvInitialize(CmiNcpyBuffer, dstUnregH);
+  CpvInitialize(CmiNcpyBuffer, dstRegH);
+  CpvInitialize(CmiNcpyBuffer, emptyH);
+  CpvInitialize(unsigned, acked);
+  CpvInitialize(int, signals);
+  CpvInitialize(int, pesDone);
+  CpvInitialize(int, reports);
+  CpvAccess(acked) = 0;
+  CpvAccess(signals) = CpvAccess(pesDone) = CpvAccess(reports) = 0;
+  CpvAccess(peer) = CmiNodeFirst(1 - CmiMyNode()) + CmiMyRank();
+
+  char *owned = (char *)malloc(4 * kBytes);
+  char *local = (char *)malloc(kBytes);
+  fill(owned, 4 * kBytes);
+  fill(local, kBytes);
+  CpvAccess(owned) = owned;
+  CpvAccess(local) = local;
+  CpvAccess(srcEmptyUnregH) =
+      CmiNcpyBuffer(owned, 0, CMK_BUFFER_UNREG, CMK_BUFFER_NODEREG);
+  CpvAccess(srcRegH) = CmiNcpyBuffer(owned + kBytes, kBytes, CMK_BUFFER_REG,
+                                     CMK_BUFFER_NODEREG);
+  CpvAccess(dstUnregH) = CmiNcpyBuffer(owned + 2 * kBytes, kBytes,
+                                       CMK_BUFFER_UNREG, CMK_BUFFER_NODEREG);
+  CpvAccess(dstRegH) = CmiNcpyBuffer(owned + 3 * kBytes, kBytes,
+                                     CMK_BUFFER_REG, CMK_BUFFER_NODEREG);
+  CpvAccess(emptyH) =
+      CmiNcpyBuffer(local, 0, CMK_BUFFER_UNREG, CMK_BUFFER_NODEREG);
+  CmiSetDirectNcpyAckHandler(ncpyAckHandler);
+  if (CmiMyRank() == 0)
+    kind = CmiRegisterRputSignalKind(signalHandler, nullptr);
+
+  // every PE of both processes registers its handlers and the signal kind
+  // before anyone sends
+  CmiBarrier();
+
+  ExchangeMsg *m = (ExchangeMsg *)CmiAlloc(sizeof(ExchangeMsg));
+  CmiSetHandler(m, exchangeIdx);
+  m->srcEmptyUnreg = CpvAccess(srcEmptyUnregH);
+  m->srcReg = CpvAccess(srcRegH);
+  m->dstUnreg = CpvAccess(dstUnregH);
+  m->dstReg = CpvAccess(dstRegH);
+  CmiSyncSendAndFree(CpvAccess(peer), sizeof(ExchangeMsg), m);
+}
+
+int main(int argc, char **argv) {
+  ConverseInit(argc, argv, (CmiStartFn)mymain, 0, 0);
+  return 0;
+}
