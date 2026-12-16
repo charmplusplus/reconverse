@@ -26,7 +26,8 @@ foreach(_case local qd stream_change detach_inflight detach_inflight_create
 endforeach()
 
 # Two processes: device targets and streams from the other process, through
-# the network, from a host peer (+ipc), and with no network path (+nordma).
+# the network, from a host peer (+ipc), and staged through host memory
+# (+nordma).
 add_test(NAME region_device_local_remote_2proc
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
           $<TARGET_FILE:region_device_local> remote +pe 4)

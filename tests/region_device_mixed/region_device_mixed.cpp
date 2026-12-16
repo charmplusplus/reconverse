@@ -2,9 +2,11 @@
   Device regions with origins in every locality (conv-region.h, "Device
   memory"): PE 0 owns the regions and counters, and the origins are PE 0,
   the other PEs of its process, and the PEs of the other processes, which
-  reach a device region through a CUDA or HIP IPC mapping (+ipc) or through
+  reach a device region through a CUDA or HIP IPC mapping (+ipc), through
   the network (a put with signal or an RDMA get, issued once the stream's
-  work has completed), or, where neither exists (+nordma), get
+  work has completed), or, where the network has no such transfer (+nordma,
+  LCW, +lci_no_put_signal for puts), staged through host memory (the put and
+  get messages, through pinned buffers), or, where none of these exists, get
   CMI_REGION_EUNSUPPORTED from every device put and get (the fallback).
 
   Runs under the mock device operations (CmiDeviceOpsMock), or, with the
@@ -15,19 +17,27 @@
   process's device keys differ (hide_device: the owner's device is not
   visible), or the other processes' tables have no IPC open and close
   (no_ipc_ops) or no allocationBase and allocationId (no_reg_ops: no
-  network path for device memory), and can hold completions back. PE p uses device
+  network path for device memory) or no staging members (no_stage_ops; the
+  owner's process: no_stage_ops_owner), and can hold completions back. It
+  counts the copies into and out of the pinned buffers it allocated
+  (allocPinned), and their allocations and frees. PE p uses device
   (process + rank) % devices, and a stream of its own (PE 0 the NULL
   stream). The argument names the case; it prints "<case> PASS" or aborts.
   Every passing case ends with the QD hook's counts, summed over the
   processes, balanced.
 
   The path origins in other processes take: expect=ipc, expect=network,
-  expect=fallback, expect=mixed_paths (IPC on the owner's host, except
+  expect=staged (gets too, unless +lci_no_put_signal), expect=fallback,
+  expect=mixed_paths (IPC on the owner's host, except
   the process named by open_fail=N, whose opens fail; the network from
   other hosts and from that process), expect=any (any path, per process); by default ipc where the run has +ipc and none of open_fail,
   no_export, past_alloc, hide_device, no_ipc_ops and +region_device_ipc off
-  is given, fallback under +nordma and no_reg_ops, else network. Each origin checks the
-  path it took (network: its process holds no IPC mapping). An origin that
+  is given, staged under +nordma, fallback under no_reg_ops, else network.
+  Each origin checks the path it took (network: its process holds no IPC
+  mapping). At the end, staged runs check the pinned buffers' copies: one
+  into a buffer at each origin and one out of it at the owner per staged
+  put, the reverse per staged get into device memory, at least one, and
+  none in any other run. An origin that
   falls back checks that a put and a get return CMI_REGION_EUNSUPPORTED,
   that nothing is in flight, and that its process holds no IPC mapping.
   The table also counts flushRemoteWrites: where a counter's round had a
@@ -47,7 +57,8 @@
                region=host (one process): the region is host memory from
                CmiRegionAlloc, the source device memory on a stream
     get        every origin reads the next PE's piece at four sizes and
-               offsets into device memory
+               offsets into device memory, and a fifth range into host
+               memory with its stream
     nocounter  puts without a counter, rounds= of them per origin, each
                waiting for its local counter; the region's landed count
                shows the other processes' puts, and its destroy, on the
@@ -103,6 +114,9 @@
                refused through the network, nothing in flight, and goes
                ahead on the other paths; host memory with a stream goes
                ahead
+    staging_pool  one origin puts three 24 MiB pieces in one handler: staged,
+               its process allocates three pinned buffers, keeps two (64 MiB
+               of unused buffers per PE) and frees the third
     freed_in_flight  two processes through the network, ends in CmiAbort:
                one origin frees a device source while its put is in flight
                and puts from an allocation over the same address
@@ -117,6 +131,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <vector>
 
 #include "converse.h"
@@ -152,17 +168,22 @@ static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
 static bool g_noIpcOps = false, g_pastAlloc = false, g_noRegOps = false;
 static int g_openFailNode = -1; // open_fail=N: only process N's opens fail
 static bool g_nordma = false, g_ipcOff = false, g_noFlush = false;
+static bool g_noStageOps = false, g_noStageOpsOwner = false;
+static bool g_stageGets = true; // expect=staged: gets too (not with
+                                // +lci_no_put_signal)
 static int g_regCacheMax = 1024;
 static int g_forceDevice = -1;
 static size_t g_seqBytes = 1 << 20;
 enum Expect { EXPECT_DEFAULT, EXPECT_IPC, EXPECT_NETWORK, EXPECT_FALLBACK,
-              EXPECT_MIXED_PATHS, EXPECT_ANY };
+              EXPECT_MIXED_PATHS, EXPECT_ANY, EXPECT_STAGED };
 static Expect g_expect = EXPECT_DEFAULT;
 // The path an origin's device puts and gets take.
-enum Path { PATH_NONE, PATH_LOCAL, PATH_IPC, PATH_NET };
+// PATH_NET: a put with signal or an RDMA get; PATH_STAGED: through host
+// memory, with the put and get messages
+enum Path { PATH_NONE, PATH_LOCAL, PATH_IPC, PATH_NET, PATH_STAGED };
 static const char *pathName(int p) {
   static const char *n[] = {"the fallback", "within the process", "IPC",
-                            "the network"};
+                            "the network", "staging through host memory"};
   return n[p];
 }
 static const size_t kPiece = 65536;
@@ -218,7 +239,48 @@ static uint64_t wDeviceKey(int dev) {
   return g_hideDevice ? k ^ (0x9e3779b97f4a7c15ull * (uint64_t)(CmiMyNode() + 1))
                       : k;
 }
+// The pinned buffers allocPinned gave this process, and the copies into
+// them (out of device memory or a stream's source) and out of them.
+static std::mutex g_pinnedLock;
+static std::map<uintptr_t, size_t> g_pinned;
+static std::atomic<int> g_stagedIn{0}, g_stagedOut{0};
+static std::atomic<int> g_pinnedAllocs{0}, g_pinnedFrees{0};
+static bool isPinned(const void *p) {
+  std::lock_guard<std::mutex> g(g_pinnedLock);
+  auto it = g_pinned.upper_bound((uintptr_t)p);
+  if (it == g_pinned.begin()) return false;
+  --it;
+  return (uintptr_t)p - it->first < it->second;
+}
+static void *wAllocPinned(size_t n) {
+  void *p = g_base->allocPinned(n);
+  if (p != nullptr) {
+    g_pinnedAllocs++;
+    std::lock_guard<std::mutex> g(g_pinnedLock);
+    g_pinned[(uintptr_t)p] = n;
+  }
+  return p;
+}
+static void wFreePinned(void *p) {
+  g_pinnedFrees++;
+  {
+    std::lock_guard<std::mutex> g(g_pinnedLock);
+    g_pinned.erase((uintptr_t)p);
+  }
+  g_base->freePinned(p);
+}
+static int wCopyAsync(void *dst, const void *src, size_t n, void *stream) {
+  if (n > 0 && isPinned(dst)) g_stagedIn++;
+  if (n > 0 && isPinned(src)) g_stagedOut++;
+  return g_base->copyAsync(dst, src, n, stream);
+}
+static void fail(const char *fmt, ...);
 static void wOnComplete(void *st, int dev, void (*fn)(void *), void *arg) {
+  // the mock's runtime streams: each completion on its own device
+  for (int d = 0; !g_native && g_base->runtimeStream != nullptr && d < 2; d++)
+    if (st == g_base->runtimeStream(d) && dev != d)
+      fail("a completion on device %d's runtime stream was recorded on "
+           "device %d", d, dev);
   if (t_hold) t_held.push_back({st, dev, fn, arg});
   else g_base->onComplete(st, dev, fn, arg);
 }
@@ -247,6 +309,7 @@ static int expectedPath(int node) {
   switch (g_expect) {
   case EXPECT_IPC: return PATH_IPC;
   case EXPECT_NETWORK: return PATH_NET;
+  case EXPECT_STAGED: return PATH_STAGED;
   case EXPECT_FALLBACK: return PATH_NONE;
   case EXPECT_MIXED_PATHS: // IPC on the owner's host, unless its opens fail
     return g_openFailNode == node ||
@@ -257,11 +320,14 @@ static int expectedPath(int node) {
   }
 }
 // The path this origin took, from whether its call went ahead (able); with
-// it attached, so that an IPC registration holds its mapping.
+// it attached, so that an IPC registration holds its mapping. Staging and
+// the network are told apart by the run (the pinned copies, checked at the
+// end).
 static int myPath(bool able) {
   if (!able) return PATH_NONE;
   if (CmiMyNode() == 0) return PATH_LOCAL;
-  return CmiRegionDeviceIpcMappings() > 0 ? PATH_IPC : PATH_NET;
+  if (CmiRegionDeviceIpcMappings() > 0) return PATH_IPC;
+  return g_expect == EXPECT_STAGED ? PATH_STAGED : PATH_NET;
 }
 static void checkPath(bool able) {
   int want = expectedPath(CmiMyNode()), got = myPath(able);
@@ -274,7 +340,8 @@ static bool flushExpected() { return g_ops.flushRemoteWrites != nullptr; }
 // a region in a run of several processes with one-sided transfers is
 // registered with the network: its destroy flushes its device
 static int regionFlushes() {
-  return CmiNumNodes() > 1 && !g_nordma && flushExpected() ? 1 : 0;
+  bool rma = !g_nordma && !(g_expect == EXPECT_STAGED && g_stageGets);
+  return CmiNumNodes() > 1 && rma && flushExpected() ? 1 : 0;
 }
 // this process's flushes so far, and the device of the last one
 static void checkFlushes(int want, int dev, const char *when) {
@@ -411,7 +478,7 @@ enum Op { OP_START, OP_PROBED, OP_ROUND, OP_FINISH, OP_DETACHED, OP_GO,
           OP_WAIT };
 struct Msg {
   char core[CmiMsgHeaderSizeBytes];
-  int op, round, from, a, b, c;
+  int op, round, from, a, b, c, d, e;
   long long created, processed;
   CmiTarget t, t2;
 };
@@ -441,6 +508,44 @@ static void sendOp(int pe, int op, int round = 0, int a = 0, int b = 0,
 static const char *g_passWhat = "";
 static int g_qdAnswers = 0;
 static long long g_sumCreated = 0, g_sumProcessed = 0;
+// the pinned copies (in, out) and allocations, of process 0 and of the
+// others
+static long long g_ownerIn, g_ownerOut, g_othersIn, g_othersOut, g_allocs;
+static long long stagedCopies() {
+  return g_ownerIn + g_ownerOut + g_othersIn + g_othersOut;
+}
+// Staged puts copy into a pinned buffer at the origin and out of one at the
+// owner; staged gets into device memory, the reverse (into host memory: no
+// copy at the reader). The cases with no put: get.
+static void checkStaging() {
+  if (g_expect != EXPECT_STAGED) {
+    if (stagedCopies() != 0)
+      fail("%lld copies through pinned buffers where nothing is staged",
+           stagedCopies());
+    return;
+  }
+  if (g_othersIn != g_ownerOut)
+    fail("%lld copies into pinned buffers at the origins, %lld out of them "
+         "at the owner", g_othersIn, g_ownerOut);
+  if (g_ownerIn < g_othersOut)
+    fail("%lld copies into pinned buffers at the owner, %lld out of them at "
+         "the readers", g_ownerIn, g_othersOut);
+  if (!g_stageGets && (g_ownerIn != 0 || g_othersOut != 0))
+    fail("gets were staged (%lld, %lld copies) under +lci_no_put_signal",
+         g_ownerIn, g_othersOut);
+  bool puts = strcmp(g_mode, "get") != 0;
+  // get: each origin's four gets into device memory are copied in at the
+  // reader, its fifth (into host memory) is not
+  if (!puts && g_stageGets && g_othersOut * 5 != g_ownerIn * 4)
+    fail("%lld staged gets, %lld copied into device memory; expected 4 of "
+         "every 5", g_ownerIn, g_othersOut);
+  if ((puts && g_othersIn == 0) || (g_stageGets && g_ownerIn + g_ownerOut == 0))
+    fail("staging was expected and %lld copies went through pinned buffers",
+         stagedCopies());
+  // the buffers are reused
+  if (strcmp(g_mode, "mixed") == 0 && g_allocs >= stagedCopies())
+    fail("%lld pinned allocations for %lld copies", g_allocs, stagedCopies());
+}
 static void finish(const char *what) {
   g_passWhat = what;
   for (int n = 0; n < CmiNumNodes(); n++) send(CmiNodeFirst(n), newMsg(OP_QD));
@@ -497,14 +602,21 @@ static void msgHandler(void *v) {
     Msg *r = newMsg(OP_QDA);
     r->created = g_qdCreated.load();
     r->processed = g_qdProcessed.load();
+    r->a = g_stagedIn.load();
+    r->b = g_stagedOut.load();
+    r->c = g_pinnedAllocs.load();
     send(m->from, r);
   } else if (m->op == OP_QDA) {
     g_sumCreated += m->created;
     g_sumProcessed += m->processed;
+    (CmiNodeOf(m->from) == 0 ? g_ownerIn : g_othersIn) += m->a;
+    (CmiNodeOf(m->from) == 0 ? g_ownerOut : g_othersOut) += m->b;
+    g_allocs += m->c;
     if (++g_qdAnswers == CmiNumNodes()) {
       if (g_sumCreated != g_sumProcessed)
         fail("QD: created %lld, processed %lld over %d processes",
              g_sumCreated, g_sumProcessed, CmiNumNodes());
+      checkStaging();
       CmiPrintf("region_device_mixed %s PASS: %d processes, %d PEs; %s; QD "
                 "balanced at %lld\n", g_mode, CmiNumNodes(), CmiNumPes(),
                 g_passWhat, g_sumCreated);
@@ -632,6 +744,10 @@ void on(Msg *m) {
     if (t_o.dst == nullptr) t_o.dst = devAlloc(kPiece);
     t_o.able = accepted(CmiGet(t_o.dst, 0, nullptr, t_o.probe, 0, nullptr,
                                myStream()), "a 0-byte device get");
+    // to another process a message, which lands with no copy
+    if (t_o.able && CmiPut(t_o.probe, 0, t_o.src, 0, nullptr, nullptr,
+                           myStream()) != CMI_REGION_OK)
+      fail("a 0-byte device put");
     if (!t_o.able) checkFallback(t_o.probe);
     checkPath(t_o.able);
     sendOp(0, OP_PROBED, 0, t_o.able, CmiRegionDeviceIpcMappings(),
@@ -727,9 +843,12 @@ namespace getm {
 // reads the next PE's piece at four sizes and offsets.
 CmiRegion r;
 int reports, dones;
-const size_t kGets[4][2] = {{1, 0}, {100, 3}, {4096, 4096}, {32768, 32768}};
+// {bytes, offset}; the last into host memory
+const size_t kGets[5][2] = {{1, 0}, {100, 3}, {4096, 4096}, {32768, 32768},
+                            {4096, 8192}};
+std::vector<unsigned char> t_host[64]; // by PE
 void destroyed(void *) {
-  finish("every origin with a path read four ranges of another PE's piece");
+  finish("every origin with a path read five ranges of another PE's piece");
 }
 void detachedCb(void *) { sendOp(0, OP_DETACHED); }
 void destroy() { CmiRegionDestroy(r, 0, destroyed, nullptr); }
@@ -740,15 +859,19 @@ void on(Msg *m) {
     t_o.dst = devAlloc(kPiece);
     int piece = (CmiMyPe() + 1) % npes();
     t_o.able = true;
-    for (int i = 0; i < 4 && t_o.able; i++)
-      t_o.able = accepted(CmiGet((char *)t_o.dst + kGets[i][1], kGets[i][0],
-                                 nullptr, t_o.att, piece * kPiece + kGets[i][1],
-                                 localCounter(), myStream()),
-                          "a device get");
+    std::vector<unsigned char> &host = t_host[CmiMyPe()];
+    host.assign(kGets[4][0], 0);
+    for (int i = 0; i < 5 && t_o.able; i++) {
+      char *dst = i < 4 ? (char *)t_o.dst + kGets[i][1] : (char *)host.data();
+      t_o.able = accepted(CmiGet(dst, kGets[i][0], nullptr, t_o.att,
+                                 piece * kPiece + kGets[i][1], localCounter(),
+                                 myStream()),
+                          i < 4 ? "a device get" : "a get into host memory");
+    }
     if (!t_o.able) checkFallback(t_o.att);
     checkPath(t_o.able);
     t_o.path = myPath(t_o.able);
-    goWhenFired(4); // checks once the four gets have completed
+    goWhenFired(5); // checks once the five gets have completed
     break;
   }
   case OP_GO: {
@@ -770,6 +893,11 @@ void on(Msg *m) {
             fail("get %d: byte %zu is %d, expected %d", i, at, h[at],
                  pat(0, piece, at));
         }
+      const std::vector<unsigned char> &host = t_host[CmiMyPe()];
+      for (size_t j = 0; j < kGets[4][0]; j++)
+        if (host[j] != pat(0, piece, kGets[4][1] + j))
+          fail("the get into host memory: byte %zu is %d, expected %d", j,
+               host[j], pat(0, piece, kGets[4][1] + j));
     }
     CmiDetachTarget(t_o.att, detachedCb, nullptr);
     break;
@@ -1683,6 +1811,71 @@ void start() {
 }
 } // namespace mv
 
+// ------------------------------------------------------------ staging_pool
+namespace pool {
+// The origin (last PE) puts three 24 MiB pieces of one device region in one
+// handler, into counter N = 3, and checks its process's pinned frees once
+// their local counters have fired: staged, the three pinned buffers (32 MiB
+// each) are allocated at the calls and released at one batch's completion,
+// two kept (64 MiB of unused buffers per PE) and the third freed; none on
+// any other path. The owner checks every byte. The region is on the device
+// that is not current on the owner's PE (with two), so the owner's copies
+// run on that device's runtime stream.
+const size_t kBytes = (size_t)24 << 20;
+CmiRegion r;
+CmiCounter c;
+void *mem;
+int dones;
+void destroyed(void *) {
+  if (++dones == 2) finish("three 24 MiB puts from one handler");
+}
+void onRound(void *, CmiCounter) {
+  for (int i = 0; i < 3; i++)
+    expectBytes((char *)mem + i * kBytes, true, i, 1, kBytes, "a piece");
+  sendOp(lastPe(), OP_FINISH);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START: // origin
+    t_o.att = CmiAttachTarget(&m->t);
+    t_o.able = true;
+    t_o.src = devAlloc(3 * kBytes);
+    for (int i = 0; i < 3; i++)
+      fillDev((char *)t_o.src + i * kBytes, i, 1, kBytes);
+    for (int i = 0; i < 3; i++)
+      if (CmiPut(t_o.att, i * kBytes, (char *)t_o.src + i * kBytes, kBytes,
+                 nullptr, localCounter(), myStream()) != CMI_REGION_OK)
+        fail("staging_pool needs a device path");
+    t_o.path = myPath(true);
+    checkPath(true);
+    break;
+  case OP_FINISH: // origin: the owner checked the pieces
+    goWhenFired(3);
+    break;
+  case OP_GO: { // origin: the three locals fired
+    int want = t_o.path == PATH_STAGED ? 1 : 0;
+    if (g_pinnedFrees.load() != want)
+      fail("%d pinned buffers freed through %s, expected %d",
+           g_pinnedFrees.load(), pathName(t_o.path), want);
+    CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
+    break;
+  }
+  case OP_DETACHED: // owner
+    CmiRegionDestroy(r, 0, destroyed, nullptr);
+    CmiCounterDestroy(c, 0, destroyed, nullptr);
+    break;
+  }
+}
+void start() {
+  mem = CmiRegionAlloc(3 * kBytes, CMI_MEM_DEVICE, (t_dev + 1) % g_devices, 0,
+                       &r);
+  c = CmiCounterCreate(3, CmiCounterActionFn(onRound, nullptr), 0);
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+  send(lastPe(), m);
+}
+} // namespace pool
+
 // --------------------------------------------------------------- noreg
 namespace noreg {
 // Device memory that the network cannot register is refused, with one
@@ -1948,7 +2141,9 @@ void on(Msg *m) {
   case OP_GO: // origin: the get's local fired
     if (t_o.localFired == 1) {
       for (size_t i = 0; i < 4096; i++) {
-        unsigned char want = t_o.path == PATH_NET ? pat(9, 9, i) : pat(0, 0, i);
+        // staged or through the network, the get is issued after the copy
+        bool after = t_o.path == PATH_NET || t_o.path == PATH_STAGED;
+        unsigned char want = after ? pat(9, 9, i) : pat(0, 0, i);
         if (hostCopy[i] != want)
           fail("the copy queued after the get through %s: byte %zu is %d, "
                "expected %d", pathName(t_o.path), i, hostCopy[i], want);
@@ -2011,13 +2206,20 @@ static CmiStartFn mymain(int argc, char **argv) {
       g_ops.allocationBase = nullptr;
       g_ops.allocationId = nullptr;
     }
+    if ((g_noStageOps && CmiMyNode() != 0) ||
+        (g_noStageOpsOwner && CmiMyNode() == 0)) {
+      g_ops.allocPinned = nullptr;
+      g_ops.freePinned = nullptr;
+      g_ops.runtimeStream = nullptr;
+    }
     CmiRegionSetDeviceOps(&g_ops);
     if (g_expect == EXPECT_DEFAULT)
       g_expect = CmiIpcEnabled() && !g_openFail && !g_noExport &&
                          !g_hideDevice && !g_noIpcOps && !g_pastAlloc &&
                          !g_ipcOff
                      ? EXPECT_IPC
-                 : g_nordma || g_noRegOps ? EXPECT_FALLBACK
+                 : g_noRegOps || (g_nordma && g_noStageOps) ? EXPECT_FALLBACK
+                 : g_nordma ? EXPECT_STAGED
                             : EXPECT_NETWORK;
   }
   CmiNodeBarrier();
@@ -2030,6 +2232,7 @@ static CmiStartFn mymain(int argc, char **argv) {
               g_expect == EXPECT_IPC ? "IPC"
               : g_expect == EXPECT_NETWORK ? "the network"
               : g_expect == EXPECT_FALLBACK ? "the fallback"
+              : g_expect == EXPECT_STAGED ? "staging through host memory"
               : g_expect == EXPECT_MIXED_PATHS ? "IPC and the network"
                                                : "any path");
     g_start();
@@ -2057,6 +2260,7 @@ static const Case kCases[] = {
     {"noreg", noreg::start, noreg::on},
     {"move", mv::start, mv::on},
     {"stream_after", sa::start, sa::on},
+    {"staging_pool", pool::start, pool::on},
     {"freed_in_flight", fif::start, fif::on},
 };
 
@@ -2091,6 +2295,10 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "no_ipc_ops") == 0) g_noIpcOps = true;
     if (strcmp(argv[i], "past_alloc") == 0) g_pastAlloc = true;
     if (strcmp(argv[i], "no_reg_ops") == 0) g_noRegOps = true;
+    if (strcmp(argv[i], "no_stage_ops") == 0) g_noStageOps = true;
+    if (strcmp(argv[i], "no_stage_ops_owner") == 0) g_noStageOpsOwner = true;
+    if (strcmp(argv[i], "expect=staged") == 0) g_expect = EXPECT_STAGED;
+    if (strcmp(argv[i], "+lci_no_put_signal") == 0) g_stageGets = false;
     for (const Case &c : kCases)
       if (g_start == nullptr && strcmp(argv[i], c.name) == 0) {
         g_mode = c.name;
@@ -2123,6 +2331,9 @@ int main(int argc, char **argv) {
   g_ops.allocationId = g_base->allocationId ? wAllocationId : nullptr;
   g_ops.deviceKey = wDeviceKey;
   g_ops.onComplete = wOnComplete;
+  g_ops.copyAsync = wCopyAsync;
+  g_ops.allocPinned = g_base->allocPinned ? wAllocPinned : nullptr;
+  g_ops.freePinned = g_base->freePinned ? wFreePinned : nullptr;
   g_ops.flushRemoteWrites =
       g_base->flushRemoteWrites && !g_noFlush ? wFlush : nullptr;
   // a run that hangs or aborts still shows what it printed
