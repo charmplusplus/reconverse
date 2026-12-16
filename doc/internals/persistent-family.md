@@ -801,15 +801,18 @@ NIC's loopback; G0's E1 ran that shape with no mismatch). The owner side is
 the host put with signal's and the host RMA get's, unchanged; G3a adds no
 active message.
 
-**Registration of device regions.** `CmiRegionCreate` registers every
+**Registration of device regions.** `CmiRegionCreate` registers every host
 region with the network in a run of several processes with one-sided
-transfers (`g_useRma`), device regions included and whatever path their
+transfers (`g_useRma`). It registers a device region only where the
+network also has put with signal (`g_usePutSignal`), whatever path its
 transfers will take: an origin's path is known only at its attach. LCI's
 `getRMR` registers the device memory at once (`getDeviceMR`, a
 `register_memory_x`), so a run with many device regions per PE holds as many
 NIC registrations, and a site that cannot register device memory fails at
 creation even for runs that use only IPC or copies within the process.
-Only `+nordma` avoids it. Measuring the cost per re-created region (an
+`+nordma`, or a network without put with signal (`+lci_no_put_signal`),
+avoids it: device transfers to another process are then staged, and no
+transfer uses the registration. Measuring the cost per re-created region (an
 owner's migration) is left to the cluster runs.
 
 **Issue.** `putDeviceNetwork` (`conv-region.cpp`) first takes the source's
