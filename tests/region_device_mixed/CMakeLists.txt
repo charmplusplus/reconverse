@@ -204,7 +204,7 @@ endif()
 # Without the staging members in the origins' table they are refused; in
 # the owner's, the first staged put aborts there.
 if(NOT WIN32)
-  foreach(_case ${_cases} detach_all staging_pool)
+  foreach(_case ${_cases} detach_all staging_pool owner_hold)
     add_test(NAME region_device_mixed_${_case}_nordma_2proc
       COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
               $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=staged

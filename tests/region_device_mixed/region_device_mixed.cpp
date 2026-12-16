@@ -120,6 +120,10 @@
                rounds of three 12 MiB pieces: the first allocates three and
                frees the two kept buffers to keep them, the next two
                allocate and free nothing
+    owner_hold  staged only: the owner holds its copies' completions; a
+               reader's local does not fire, and an origin's puts, one into
+               a counter and three without, do not land and keep the
+               region's destroy waiting, until they are released
     freed_in_flight  two processes through the network, ends in CmiAbort:
                one origin frees a device source while its put is in flight
                and puts from an allocation over the same address
@@ -1265,6 +1269,162 @@ void start() {
 }
 } // namespace dall
 
+// ----------------------------------------------------------- owner_hold
+namespace ohold {
+// Staged only: the owner (PE 0) holds the completions of its own copies,
+// so that what lands at a copy's completion is seen to wait for it. First
+// a reader (PE lastPe - 1) gets 64 bytes into device memory: its local has
+// not fired once the owner's copy out of the region is issued, and fires
+// after the release. Then the origin (last PE) puts 4096 bytes into counter
+// c (N = 1) and three of 1024 bytes without a counter, waits for its
+// locals and detaches. Once the owner's four copies are issued: c has not
+// fired and nothing has landed (CmiCounterLanded, CmiRegionLandedUncounted),
+// and the region's destroy, called then, waits through 20 messages to
+// itself; after the release, c fires and the destroy completes, with every
+// byte in place. A watchdog aborts with the phase's name if a step never
+// comes.
+CmiRegion r;
+CmiCounter c;
+void *mem;
+int fired, polls, detaches;
+bool destroyedYet, done;
+const char *phase = "the reader's get";
+const size_t kGetAt = 7168; // the 1024 bytes no put writes
+int reader() { return lastPe() - 1; }
+void watchdog(void *, double) {
+  if (!done)
+    fail("owner_hold: no progress after 60 s in phase: %s", phase);
+}
+void onFire(void *, CmiCounter) { fired++; }
+void checkHeld(const char *when) {
+  if (fired != 0 || CmiCounterValue(c) != 1 || CmiCounterLanded(c) != 0)
+    fail("%s: counter c fired (%d), or its value is %d and landed %lld, "
+         "while the owner held its copies", when, fired, CmiCounterValue(c),
+         (long long)CmiCounterLanded(c));
+  if (CmiRegionLandedUncounted(r) != 0)
+    fail("%s: %llu puts without a counter landed while the owner held its "
+         "copies", when, (unsigned long long)CmiRegionLandedUncounted(r));
+  if (destroyedYet) fail("%s: the destroy completed", when);
+}
+void destroyed(void *) { destroyedYet = true; }
+void endCheck() {
+  expectBytes(mem, true, 1, 1, 4096, "the counted put");
+  for (int i = 0; i < 3; i++)
+    expectBytes((char *)mem + 4096 + i * 1024, true, 2 + i, 1, 1024,
+                "a put without a counter");
+  g_ops.freeDevice(mem);
+  phase = "the counter's destroy";
+  CmiCounterDestroy(c, 0, [](void *) {
+    done = true;
+    finish("the owner's held copies kept the counter, the landed count and "
+           "the destroy waiting, and a reader's local");
+  }, nullptr);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_START: // reader or origin
+    t_o.att = CmiAttachTarget(&m->t);
+    t_o.able = true;
+    if (CmiMyPe() == reader()) {
+      t_o.dst = devAlloc(64);
+      if (CmiGet(t_o.dst, 64, nullptr, t_o.att, kGetAt, localCounter(),
+                 myStream()) != CMI_REGION_OK)
+        fail("owner_hold: the get was refused");
+      break;
+    }
+    t_o.att2 = CmiAttachTarget(&m->t2);
+    t_o.src = devAlloc(4096 + 3 * 1024);
+    fillDev(t_o.src, 1, 1, 4096);
+    for (int i = 0; i < 3; i++)
+      fillDev((char *)t_o.src + 4096 + i * 1024, 2 + i, 1, 1024);
+    if (CmiPut(t_o.att, 0, t_o.src, 4096, nullptr, localCounter(),
+               myStream()) != CMI_REGION_OK)
+      fail("owner_hold: the counted put was refused");
+    for (int i = 0; i < 3; i++)
+      if (CmiPut(t_o.att2, 4096 + i * 1024, (char *)t_o.src + 4096 + i * 1024,
+                 1024, nullptr, localCounter(), myStream()) != CMI_REGION_OK)
+        fail("owner_hold: a put without a counter was refused");
+    goWhenFired(4);
+    break;
+  case OP_ROUND: // reader: has the get's local fired?
+    sendOp(0, OP_PROBED, 0, t_o.localFired);
+    break;
+  case OP_PROBED: // owner
+    if (m->a != 0)
+      fail("the reader's local fired while the owner held its copy out of "
+           "the region");
+    phase = "the reader's get after the release";
+    releaseHeld();
+    sendOp(reader(), OP_FINISH);
+    break;
+  case OP_FINISH: // reader, or the owner's messages to itself
+    if (CmiMyPe() == reader()) {
+      goWhenFired(1);
+      break;
+    }
+    checkHeld("the destroy's wait");
+    if (++polls < 20) {
+      sendOp(0, OP_FINISH);
+      break;
+    }
+    phase = "the puts' landing after the release";
+    releaseHeld();
+    waitUntil([] { return fired == 1 && destroyedYet; }, endCheck);
+    break;
+  case OP_GO:
+    if (CmiMyPe() == reader()) { // the get's local fired
+      expectBytes(t_o.dst, true, 9, 0, 64, "the get");
+      CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DETACHED); },
+                      nullptr);
+      break;
+    }
+    // origin: the four locals fired
+    detaches = 0;
+    for (CmiAttachment a : {t_o.att, t_o.att2})
+      CmiDetachTarget(a, [](void *) {
+        if (++detaches == 2) sendOp(0, OP_DONE);
+      }, nullptr);
+    break;
+  case OP_DETACHED: { // owner: the reader detached; now the puts
+    phase = "the origin's puts";
+    t_hold = true;
+    Msg *o = newMsg(OP_START);
+    o->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
+    o->t2 = CmiTargetMake(r, CMI_PIECE_ALL, nullptr);
+    send(lastPe(), o);
+    break;
+  }
+  case OP_DONE: // owner: the origin detached
+    phase = "the owner's copies of the puts";
+    waitUntil([] { return g_stagedOut.load() >= 4; }, [] {
+      checkHeld("the four copies issued");
+      phase = "the destroy's wait";
+      CmiRegionDestroy(r, 0, destroyed, nullptr);
+      sendOp(0, OP_FINISH);
+    });
+    break;
+  }
+}
+void start() {
+  if (g_expect != EXPECT_STAGED || CmiNumNodes() < 2 || npes() < 4)
+    fail("needs staging, two processes and four PEs");
+  CcdCallFnAfter(watchdog, nullptr, 60000);
+  mem = devAlloc(8192);
+  std::vector<unsigned char> h(1024);
+  for (size_t i = 0; i < 1024; i++) h[i] = pat(9, 0, i);
+  devCopy((char *)mem + kGetAt, h.data(), 1024);
+  r = CmiRegionCreate(mem, 8192, CMI_MEM_DEVICE, t_dev, 0);
+  c = CmiCounterCreate(1, CmiCounterActionFn(onFire, nullptr), 0);
+  t_hold = true;
+  Msg *m = newMsg(OP_START);
+  m->t = CmiTargetMake(r, CMI_PIECE_ALL, nullptr);
+  send(reader(), m);
+  phase = "the owner's copy out of the region";
+  waitUntil([] { return g_stagedIn.load() >= 1; },
+            [] { sendOp(reader(), OP_ROUND); });
+}
+} // namespace ohold
+
 // ------------------------------------------------------------------ qd
 namespace qd {
 CmiRegion r;
@@ -2325,6 +2485,7 @@ static const Case kCases[] = {
     {"move", mv::start, mv::on},
     {"stream_after", sa::start, sa::on},
     {"staging_pool", pool::start, pool::on},
+    {"owner_hold", ohold::start, ohold::on},
     {"freed_in_flight", fif::start, fif::on},
 };
 
