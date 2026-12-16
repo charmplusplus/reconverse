@@ -262,14 +262,44 @@ void *nativeIpcOpen(const void *handle64) {
   return p;
 }
 
-// A failed close should not happen; it is printed every time (the Delta
-// and Frontier scripts fail a run that prints it).
+// The close runs with the mapping's device current, as the open did: the
+// PE that closes a mapping need not be the one that opened it, and its
+// current device may be another. The device is the one the runtime reports
+// for the mapped pointer; where that query fails, the close runs on the
+// current device. The previous device is made current again after, as in
+// nativeAllocationBase. A failed close should not happen; it is printed
+// every time (the Delta and Frontier scripts fail a run that prints it).
 void nativeIpcClose(void *mapped) {
+  int dev = -1;
+#if CMK_CUDA
+  cudaPointerAttributes a;
+  if (cudaPointerGetAttributes(&a, mapped) == cudaSuccess)
+    dev = a.device;
+  else
+    (void)cudaGetLastError();
+#else
+  hipPointerAttribute_t a;
+  if (hipPointerGetAttributes(&a, mapped) == hipSuccess)
+    dev = a.device;
+  else
+    (void)hipGetLastError();
+#endif
+  int prev = -1;
+  bool switched = false;
+  if (dev >= 0 && GPU(GetDevice)(&prev) == GPU(Success) && prev != dev) {
+    if (GPU(SetDevice)(dev) == GPU(Success))
+      switched = true;
+    else
+      (void)GPU(GetLastError)();
+  }
   GpuError e = GPU(IpcCloseMemHandle)(mapped);
-  if (e == GPU(Success)) return;
-  (void)GPU(GetLastError)();
   int d = -1;
-  (void)GPU(GetDevice)(&d);
+  if (e != GPU(Success)) {
+    (void)GPU(GetLastError)();
+    (void)GPU(GetDevice)(&d);
+  }
+  if (switched) (void)GPU(SetDevice)(prev);
+  if (e == GPU(Success)) return;
   CmiPrintf("regions: an IPC close failed on PE %d (device %d): %s\n",
             CmiMyPe(), d, GPU(GetErrorString)(e));
 }

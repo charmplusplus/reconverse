@@ -298,8 +298,9 @@ void contributePeerK(CounterLine *L, int32_t k, std::atomic<uint32_t> *fired,
                      const CmiTarget &t, const char *call);
 // The IPC mapping of the allocation t's device region lies in, opened on
 // the calling PE's current device or found open, its reference count
-// raised; null, with *why set, if the open fails now or failed before for
-// the owner's device. Under the attach table lock, as is ipcRelease.
+// raised; null, with *why set, if the open fails. A failed open is not
+// remembered: the next call tries again. Under the attach table lock, as is
+// ipcRelease.
 IpcMapping *ipcAcquire(const CmiTarget &t, const char **why);
 // Lowers m's reference count; the last release closes it.
 void ipcRelease(IpcMapping *m);
