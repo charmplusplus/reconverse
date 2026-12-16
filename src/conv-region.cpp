@@ -55,6 +55,8 @@ enum Path {
   kPathGetArena,
   kPathPutXpmem,     // a host peer's copy through an xpmem attachment
   kPathGetXpmem,
+  kPathPutDeviceIpc, // a host peer's device copy through an IPC mapping
+  kPathGetDeviceIpc,
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
@@ -312,10 +314,12 @@ inline void contribute(CounterLine *L, int32_t k, const char *call,
 // before the decrement, for the reason contribute reads the message first.
 // A line is on the list at most once: it fires again only after a re-arm,
 // which is legal only once the round's handler has started, after the take.
+// k is the contribution's weight (a batch of device copies, design 5.3 (b)).
 inline void contributePeer(CounterLine *L, std::atomic<uint32_t> *fired,
-                           const CmiTarget &t, const char *call) {
+                           const CmiTarget &t, const char *call,
+                           int32_t k = 1) {
   bool action = (L->flags.load(std::memory_order_relaxed) & kLineHasAction) != 0;
-  if (!decrement(L, 1, call, true, t.ownerPe) || !action) return;
+  if (!decrement(L, k, call, true, t.ownerPe) || !action) return;
   uint32_t prev = fired->load(std::memory_order_relaxed);
   do {
     L->firedNext.store(prev, std::memory_order_relaxed);
@@ -334,6 +338,12 @@ inline void contributeLocal(CmiCounter local, const char *call) {
 void cmi_region::contributeHere(CounterLine *L, int32_t k, const char *call,
                                 bool checked) {
   contribute(L, k, call, checked);
+}
+
+void cmi_region::contributePeerK(CounterLine *L, int32_t k,
+                                 std::atomic<uint32_t> *fired,
+                                 const CmiTarget &t, const char *call) {
+  contributePeer(L, fired, t, call, k);
 }
 
 namespace {
@@ -1386,6 +1396,7 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   r->base = base;
   r->bytes = bytes;
   r->kind = kind;
+  r->devId = devId;
   r->runtimeAllocated = false;
   r->inArena = false;
   r->ownerPe = CmiMyPe();
@@ -1400,6 +1411,10 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
     comm_backend::getRMR(r->mr, r->rkey, sizeof(r->rkey));
   }
   r->expectedUncounted = 0;
+  r->devHandleState = 0;
+  memset(r->devHandle, 0, sizeof(r->devHandle));
+  r->devOffset = 0;
+  r->devKey = 0;
   r->state = ObjState::Live;
   r->destroyFlags = 0;
   r->recheck = false;
@@ -1497,6 +1512,33 @@ void CmiRegionDestroy(CmiRegion r, int flags, CmiDoneFn done, void *arg) {
 // ---------------------------------------------------------------------------
 // Targets
 
+namespace {
+
+// A device region's IPC handle, for host peers: made once, of
+// the allocation's base, never of an interior pointer (HIP). A failure is no
+// error: the region's targets carry no handle, and host peers take no device
+// path to it. A region that runs past its allocation (over two adjacent
+// allocations) gets no handle: the mapping covers only the first.
+void exportDeviceHandle(CmiRegionRec *r) {
+  const CmiDeviceOps *ops = deviceOps();
+  uintptr_t base = 0;
+  size_t allocBytes = 0;
+  r->devHandleState = -1;
+  if (ops->deviceKey != nullptr) r->devKey = ops->deviceKey(r->devId);
+  if (ops->allocationBase == nullptr || ops->ipcGetHandle == nullptr ||
+      ops->ipcOpen == nullptr || ops->ipcClose == nullptr ||
+      ops->allocationBase(r->base, &base, &allocBytes) != 0 ||
+      base > (uintptr_t)r->base ||
+      (uintptr_t)r->base - base > allocBytes ||
+      r->bytes > allocBytes - ((uintptr_t)r->base - base) ||
+      ops->ipcGetHandle(r->devHandle, (const void *)base) != 0)
+    return;
+  r->devOffset = (uint64_t)((uintptr_t)r->base - base);
+  r->devHandleState = 1;
+}
+
+} // namespace
+
 CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
   if (r == nullptr && c == nullptr)
     CmiAbort("CmiTargetMake: a target needs a region, a counter or both\n");
@@ -1549,6 +1591,18 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
   if ((r == nullptr || inCounterArea(regionSlotOf(peState()->rank, r->slot))) &&
       (c == nullptr || inCounterArea(c->line)))
     t.flags |= kTargetCountShared;
+  // a device region's handle, only where host peers can use it: they need
+  // the shared counter area (+ipc)
+  if (r != nullptr && r->kind == CMI_MEM_DEVICE &&
+      (t.flags & kTargetCountShared)) {
+    if (r->devHandleState == 0) exportDeviceHandle(r);
+    t.devKey = r->devKey;
+    if (r->devHandleState == 1) {
+      t.flags |= kTargetHasDevHandle;
+      memcpy(t.devHandle, r->devHandle, sizeof(t.devHandle));
+      t.devOffset = r->devOffset;
+    }
+  }
   if (r != nullptr && c != nullptr &&
       std::find(r->pairedCounters.begin(), r->pairedCounters.end(), c) ==
           r->pairedCounters.end()) {
@@ -1674,8 +1728,10 @@ void liveRegionHere(const CmiTarget &t, const char *call) {
 } // namespace
 
 void cmi_region::checkLiveAtCompletion(const CmiTarget &t, CounterLine *L,
+                                       const RegionSlot *peerSlot,
                                        const char *call) {
-  liveRegionHere(t, call);
+  if (peerSlot != nullptr) checkRegionSlot(peerSlot, t, call);
+  else liveRegionHere(t, call);
   if (L != nullptr) checkLineLive(L, t, call);
 }
 
@@ -1735,6 +1791,14 @@ void showPath(Path path, size_t bytes, const CmiTarget &t) {
   case kPathGetXpmem:
     CmiPrintf("Reconverse> regions: a %zu-byte CmiGet from process %d reads "
               "through xpmem\n", bytes, t.ownerNode);
+    break;
+  case kPathPutDeviceIpc:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiPut to process %d "
+              "copies through a CUDA or HIP IPC mapping\n", bytes, t.ownerNode);
+    break;
+  case kPathGetDeviceIpc:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiGet from process %d "
+              "copies through a CUDA or HIP IPC mapping\n", bytes, t.ownerNode);
     break;
   default:
     break;
@@ -1806,24 +1870,35 @@ void putSameHost(CmiAttachmentRec *a, size_t offset, const void *src,
   if (local != nullptr) contributeLocal(local, "CmiPut");
 }
 
-// A device put or get within the owner's process (design 8.2): checked as
-// one within the process is, then issued on stream; its counter and local
-// are decremented at its batch's completion (conv-region-device.cpp). Until
-// then it is in flight on the handle and on the registration, so that a
-// detach notice waits for it, and created for QD.
+// A device put or get (design 8.2): checked as one within the process is,
+// or, from a host peer (peer), as one through shared memory is (putSameHost),
+// then issued on stream; its counter and local are decremented at its
+// batch's completion (conv-region-device.cpp), a host peer's through the
+// owner's area. Until then it is in flight on the handle and on the
+// registration, so that a detach notice waits for it (and the registration's
+// IPC mapping stays open), and created for QD. A host peer's put without a
+// counter is counted on the handle for the notice, as through shared memory.
 void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
                     size_t bytes, bool put, CmiCounter local, void *stream,
-                    const char *call) {
+                    const char *call, bool peer = false) {
   const CmiTarget &t = a->target;
   needDeviceOps(call);
   CmiAttachRec *rec = beginRemote(a, call);
-  liveRegionHere(t, call);
   bool hasCounter = put && (t.flags & kTargetHasCounter) != 0;
-  CounterLine *L = hasCounter ? liveLine(a, counted(a), call) : nullptr;
-  qdIssued(t, hasCounter, local);
+  CounterLine *L = nullptr;
+  if (peer) {
+    showPath(put ? kPathPutDeviceIpc : kPathGetDeviceIpc, bytes, t);
+    uint64_t k = put ? counted(a) : 0;
+    checkRegionSlot(a->peerSlot, t, call);
+    if (hasCounter) L = checkLine(a->peerLine, t, k, call);
+  } else {
+    liveRegionHere(t, call);
+    if (hasCounter) L = liveLine(a, counted(a), call);
+  }
+  qdIssued(t, hasCounter, local, peer);
   qdCount(1, 0);
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
-  deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put});
+  deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put, peer});
 }
 
 #if CMI_REGION_CHECKS
@@ -1855,6 +1930,15 @@ bool sameHostPut(const CmiAttachmentRec *a) {
          (!(a->target.flags & kTargetHasCounter) || a->peerLine != nullptr);
 }
 
+// Whether a host peer's device put or get (a device region, or a stream)
+// goes through shared memory: only a device region, through the
+// registration's IPC mapping (attachDevice set it only with the region's
+// slot and the counter's line mapped). A host region with a stream from a
+// host peer returns CMI_REGION_EUNSUPPORTED.
+bool sameHostDevice(const CmiAttachmentRec *a) {
+  return a->peerData == kDataDeviceIpc;
+}
+
 } // namespace
 
 CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
@@ -1865,13 +1949,15 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
-  if (srcLayout != nullptr || (device && !isLocal(tg)))
+  bool peer = device && !isLocal(tg);
+  if (srcLayout != nullptr || (peer && !sameHostDevice(a)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
   if (device) {
-    deviceTransfer(a, (char *)(uintptr_t)tg.pieceAddr + offset, src, bytes,
-                   true, local, stream, "CmiPut");
+    char *dst = peer ? a->peerPiece : (char *)(uintptr_t)tg.pieceAddr;
+    deviceTransfer(a, dst + offset, src, bytes, true, local, stream, "CmiPut",
+                   peer);
     return CMI_REGION_OK;
   }
 #if CMI_REGION_CHECKS
@@ -1907,13 +1993,15 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   const CmiTarget &tg = a->target;
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
-  if (dstLayout != nullptr || (device && !isLocal(tg)))
+  bool peer = device && !isLocal(tg);
+  if (dstLayout != nullptr || (peer && !sameHostDevice(a)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
   if (device) {
-    deviceTransfer(a, dst, (const char *)(uintptr_t)tg.pieceAddr + offset,
-                   bytes, false, local, stream, "CmiGet");
+    const char *src = peer ? a->peerPiece : (const char *)(uintptr_t)tg.pieceAddr;
+    deviceTransfer(a, dst, src + offset, bytes, false, local, stream, "CmiGet",
+                   peer);
     return CMI_REGION_OK;
   }
 #if CMI_REGION_CHECKS

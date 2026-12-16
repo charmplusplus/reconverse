@@ -1,7 +1,8 @@
-// Device regions within the owner's process: the device operations, each
-// PE's batches of device copy completions, and the mock operations. See
-// doc/internals/persistent-family.md, "Device memory"; design references are
-// to charm's doc/persistent-family-design.md (section 8).
+// Device regions: the device operations, each PE's batches of device copy
+// completions, the process's IPC mappings of host peers' device memory, and
+// the mock operations. See doc/internals/persistent-family.md, "Device
+// memory"; design references are to charm's doc/persistent-family-design.md
+// (section 8).
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +12,10 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "conv-region-internal.h"
 
@@ -52,21 +57,54 @@ void contributeRuns(std::vector<std::pair<CounterLine *, bool>> &v,
   }
 }
 
+// The same for host peers' lines, through the owner's area: one decrement
+// of weight k per line, and one push onto the owner PE's fired list when it
+// completes the round. v holds (line, handle) pairs; a line's handles all
+// name the same counter and owner PE.
+void contributePeerRuns(std::vector<std::pair<CounterLine *, CmiAttachmentRec *>> &v) {
+  std::sort(v.begin(), v.end());
+  for (size_t i = 0; i < v.size();) {
+    size_t j = i;
+    while (j < v.size() && v[j].first == v[i].first) j++;
+    contributePeerK(v[i].first, (int32_t)(j - i), v[i].second->peerFired,
+                    v[i].second->target, "CmiPut");
+    i = j;
+  }
+}
+
 // The completion of one batch, on the PE that issued it: each copy's
-// region and counter are checked against its target's generations; each
-// counter is decremented once by the number of the batch's puts it
-// received (design 5.3 (a) with weight k), then each local counter; then
-// each copy ends on its handle and registration (as putLocalDone does), and
-// QD processes the copies.
+// region and counter are checked against its target's generations (a host
+// peer's through the owner's area); each counter is decremented once by the
+// number of the batch's puts it received (design 5.3 (a) and (b) with weight
+// k), and each host peer's region slot counts its puts without a counter;
+// then each local counter; then each copy ends on its handle and
+// registration (as putLocalDone does), and QD processes the copies.
 void batchDone(void *arg) {
   Batch *b = static_cast<Batch *>(arg);
   std::vector<std::pair<CounterLine *, bool>> lines, locals;
+  std::vector<std::pair<CounterLine *, CmiAttachmentRec *>> peerLines;
+  std::vector<RegionSlot *> peerSlots;
   for (const DeviceCopy &c : b->copies) {
-    checkLiveAtCompletion(c.handle->target, c.line, c.put ? "CmiPut" : "CmiGet");
-    if (c.line != nullptr) lines.push_back({c.line, true});
+    checkLiveAtCompletion(c.handle->target, c.line,
+                          c.peer ? c.handle->peerSlot : nullptr,
+                          c.put ? "CmiPut" : "CmiGet");
+    if (c.line != nullptr) {
+      if (c.peer) peerLines.push_back({c.line, c.handle});
+      else lines.push_back({c.line, true});
+    } else if (c.peer && c.put) {
+      peerSlots.push_back(c.handle->peerSlot);
+    }
     if (c.local != nullptr) locals.push_back({c.local->line, c.put});
   }
   contributeRuns(lines, true);
+  contributePeerRuns(peerLines);
+  std::sort(peerSlots.begin(), peerSlots.end());
+  for (size_t i = 0; i < peerSlots.size();) {
+    size_t j = i;
+    while (j < peerSlots.size() && peerSlots[j] == peerSlots[i]) j++;
+    peerSlots[i]->landed.fetch_add(j - i, std::memory_order_release);
+    i = j;
+  }
   contributeRuns(locals, false);
   for (const DeviceCopy &c : b->copies) {
     c.handle->inFlight.fetch_sub(1, std::memory_order_release);
@@ -151,13 +189,97 @@ bool CmiRegionDevicePoll(void) {
 }
 
 // ---------------------------------------------------------------------------
-// The mock operations: device memory is host memory from malloc, recorded
-// with its device (two devices, 0 and 1). Each PE has a current device (0 at
-// start; CmiDeviceOpsMockSetDevice), which copyAsync returns as the device
-// of every stream, as CUDA before 12.8 does. Each PE keeps one queue of copies
-// and completions, whatever their stream, in issue order; its poll runs
-// those that were queued before its previous poll, so a copy lands, and its
-// completion runs, one scheduler iteration after it was issued. No IPC.
+// The process's IPC mappings of host peers' device allocations, keyed by the
+// owner process and allocation and by the handle itself: an allocation freed
+// and allocated again at the same address has another handle, and an open
+// mapping of the old one would still reach the old memory (G0's E5). All
+// calls are made under the attach table lock (conv-region-attach.cpp), which
+// also keeps two PEs from opening one handle at once.
+
+namespace cmi_region {
+
+struct IpcKey {
+  int32_t ownerNode;
+  uint32_t ownerPid;
+  uint64_t allocBase; // in the owner's process
+  uint8_t handle[CMI_TARGET_DEVHANDLE_BYTES];
+  bool operator<(const IpcKey &o) const {
+    return memcmp(this, &o, sizeof(IpcKey)) < 0;
+  }
+};
+static_assert(sizeof(IpcKey) == 16 + CMI_TARGET_DEVHANDLE_BYTES,
+              "no padding in IpcKey, which memcmp compares");
+
+struct IpcMapping {
+  char *mapped;
+  int refs;
+  IpcKey key; // its entry in g_ipcTable
+};
+
+} // namespace cmi_region
+
+namespace {
+
+std::map<cmi_region::IpcKey, cmi_region::IpcMapping *> *g_ipcTable = nullptr;
+std::atomic<int> g_ipcMappings{0};
+
+} // namespace
+
+namespace cmi_region {
+
+IpcMapping *ipcAcquire(const CmiTarget &t, const char **why) {
+  if (g_ipcTable == nullptr) g_ipcTable = new std::map<IpcKey, IpcMapping *>();
+  IpcKey k;
+  memset(&k, 0, sizeof(k));
+  k.ownerNode = t.ownerNode;
+  k.ownerPid = t.ownerPid;
+  k.allocBase = t.pieceAddr - t.pieceDisp - t.devOffset;
+  memcpy(k.handle, t.devHandle, sizeof(k.handle));
+  auto it = g_ipcTable->find(k);
+  if (it != g_ipcTable->end()) {
+    it->second->refs++;
+    return it->second;
+  }
+  void *p = deviceOps()->ipcOpen(t.devHandle);
+  if (p == nullptr) {
+    *why = "the IPC open of the owner's allocation failed";
+    return nullptr;
+  }
+  auto *m = new IpcMapping{static_cast<char *>(p), 1, k};
+  (*g_ipcTable)[k] = m;
+  g_ipcMappings.fetch_add(1, std::memory_order_relaxed);
+  return m;
+}
+
+void ipcRelease(IpcMapping *m) {
+  if (--m->refs > 0) return;
+  g_ipcTable->erase(m->key);
+  deviceOps()->ipcClose(m->mapped);
+  delete m;
+  g_ipcMappings.fetch_sub(1, std::memory_order_relaxed);
+}
+
+char *ipcMapped(const IpcMapping *m) { return m->mapped; }
+
+} // namespace cmi_region
+
+int CmiRegionDeviceIpcMappings(void) {
+  return g_ipcMappings.load(std::memory_order_relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// The mock operations: device memory is host memory, recorded with its
+// device (two devices, 0 and 1). Each PE has a current device (0 at start;
+// CmiDeviceOpsMockSetDevice), which copyAsync returns as the device of every
+// stream, as CUDA before 12.8 does. Each PE keeps one queue of copies and
+// completions, whatever their stream, in issue order; its poll runs those
+// that were queued before its previous poll, so a copy lands, and its
+// completion runs, one scheduler iteration after it was issued.
+// IPC, over the region arena: where the process has host peers (+ipc), device
+// memory comes from its region arena; a handle names an arena range, and an
+// open maps the owner's arena (conv-region-shm.cpp) and records the range as
+// device memory here. Memory outside the arena has no handle, as VMM memory
+// has no legacy CUDA handle.
 
 namespace {
 
@@ -166,9 +288,24 @@ constexpr int kMockDevices = 2;
 struct MockAlloc {
   size_t bytes;
   int dev;
+  bool inArena;
+  uint64_t serial; // names the allocation in its handle
+  int opens;       // above 0: a range of a host peer's arena, opened here
 };
 std::mutex g_mockLock;
 std::map<uintptr_t, MockAlloc> g_mockAllocs; // by base
+uint64_t g_mockSerial = 0;
+
+constexpr uint32_t kMockIpcMagic = 0x4350494du; // "MIPC"
+struct MockIpcHandle {
+  uint32_t magic;
+  int32_t ownerNode;
+  uint32_t ownerPid;
+  int32_t dev;
+  uint64_t offset, bytes, serial; // offset in the owner's region arena
+};
+static_assert(sizeof(MockIpcHandle) <= CMI_TARGET_DEVHANDLE_BYTES,
+              "a mock IPC handle fits a target's devHandle");
 
 struct MockOp {
   void *dst;
@@ -183,13 +320,19 @@ struct MockPe {
 thread_local MockPe t_mock;
 thread_local int t_mockDev = 0;
 
-int mockPointerDevice(const void *p) {
+// The allocation holding p, or end. Under g_mockLock.
+std::map<uintptr_t, MockAlloc>::iterator mockFind(const void *p) {
   uintptr_t a = (uintptr_t)p;
-  std::lock_guard<std::mutex> g(g_mockLock);
   auto it = g_mockAllocs.upper_bound(a);
-  if (it == g_mockAllocs.begin()) return CMI_DEVICE_NONE;
+  if (it == g_mockAllocs.begin()) return g_mockAllocs.end();
   --it;
-  return a < it->first + it->second.bytes ? it->second.dev : CMI_DEVICE_NONE;
+  return a < it->first + it->second.bytes ? it : g_mockAllocs.end();
+}
+
+int mockPointerDevice(const void *p) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = mockFind(p);
+  return it == g_mockAllocs.end() ? CMI_DEVICE_NONE : it->second.dev;
 }
 
 int mockCopyAsync(void *dst, const void *src, size_t n, void *) {
@@ -203,19 +346,29 @@ void mockOnComplete(void *, int, void (*fn)(void *), void *arg) {
 
 void *mockAllocDevice(size_t n, int dev) {
   if (dev < 0 || dev >= kMockDevices || n == 0) return nullptr;
-  void *p = malloc(n);
+  void *p = hostPeers() ? arenaAlloc(n) : nullptr;
+  bool inArena = p != nullptr;
+  if (p == nullptr) p = malloc(n);
   if (p == nullptr) return nullptr;
   std::lock_guard<std::mutex> g(g_mockLock);
-  g_mockAllocs[(uintptr_t)p] = MockAlloc{n, dev};
+  g_mockAllocs[(uintptr_t)p] = MockAlloc{n, dev, inArena, ++g_mockSerial, 0};
   return p;
 }
 
 void mockFreeDevice(void *p) {
+  size_t bytes = 0;
+  bool inArena = false;
   {
     std::lock_guard<std::mutex> g(g_mockLock);
-    g_mockAllocs.erase((uintptr_t)p);
+    auto it = g_mockAllocs.find((uintptr_t)p);
+    if (it != g_mockAllocs.end()) {
+      bytes = it->second.bytes;
+      inArena = it->second.inArena;
+      g_mockAllocs.erase(it);
+    }
   }
-  free(p);
+  if (inArena) arenaFree(p, bytes);
+  else free(p);
 }
 
 int mockPoll(void) {
@@ -235,6 +388,67 @@ int mockPoll(void) {
   return n;
 }
 
+int mockAllocationBase(const void *p, uintptr_t *base, size_t *bytes) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = mockFind(p);
+  if (it == g_mockAllocs.end()) return -1;
+  *base = it->first;
+  *bytes = it->second.bytes;
+  return 0;
+}
+
+int mockIpcGetHandle(void *handle64, const void *allocBase) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = g_mockAllocs.find((uintptr_t)allocBase);
+  uint64_t off = 0;
+  if (it == g_mockAllocs.end() || !it->second.inArena ||
+      !arenaOffset(allocBase, &off))
+    return -1;
+  MockIpcHandle h{kMockIpcMagic, CmiMyNode(), processId(), it->second.dev,
+                  off, it->second.bytes, it->second.serial};
+  memcpy(handle64, &h, sizeof(h));
+  return 0;
+}
+
+void *mockIpcOpen(const void *handle64) {
+  MockIpcHandle h;
+  memcpy(&h, handle64, sizeof(h));
+  if (h.magic != kMockIpcMagic || h.dev < 0 || h.dev >= kMockDevices)
+    return nullptr;
+  char *p = peerArenaAt(h.ownerNode, h.ownerPid, h.offset, h.bytes);
+  if (p == nullptr) return nullptr;
+  std::lock_guard<std::mutex> g(g_mockLock);
+  // an allocation freed and allocated again at the same place in the owner
+  // maps to the same range of the arena here
+  MockAlloc &m = g_mockAllocs[(uintptr_t)p];
+  if (m.opens == 0) m = MockAlloc{(size_t)h.bytes, h.dev, false, h.serial, 0};
+  m.opens++;
+  return p;
+}
+
+void mockIpcClose(void *mapped) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = g_mockAllocs.find((uintptr_t)mapped);
+  if (it != g_mockAllocs.end() && it->second.opens > 0 &&
+      --it->second.opens == 0)
+    g_mockAllocs.erase(it);
+}
+
+// FNV-1a of the host's name and the device number: both processes of a
+// host see the same two devices.
+uint64_t mockDeviceKey(int dev) {
+  char host[256] = "";
+#ifndef _WIN32
+  gethostname(host, sizeof(host) - 1);
+#endif
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (const char *c = host; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ull;
+  h = (h ^ (unsigned)dev) * 0x100000001b3ull;
+  return h != 0 ? h : 1;
+}
+
+int mockNumDevices(void) { return kMockDevices; }
+
 CmiDeviceOps makeMockOps() {
   CmiDeviceOps o{};
   o.pointerDevice = mockPointerDevice;
@@ -243,6 +457,12 @@ CmiDeviceOps makeMockOps() {
   o.allocDevice = mockAllocDevice;
   o.freeDevice = mockFreeDevice;
   o.poll = mockPoll;
+  o.allocationBase = mockAllocationBase;
+  o.ipcGetHandle = mockIpcGetHandle;
+  o.ipcOpen = mockIpcOpen;
+  o.ipcClose = mockIpcClose;
+  o.deviceKey = mockDeviceKey;
+  o.numDevices = mockNumDevices;
   return o;
 }
 const CmiDeviceOps g_mockOps = makeMockOps();

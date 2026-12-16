@@ -42,6 +42,7 @@ enum TargetFlags : uint16_t {
   // shared counter area, which its host peers map (design 5.1)
   kTargetCountShared = 16,
   kTargetInArena = 32, // the region is in the owner process's region arena
+  kTargetHasDevHandle = 64, // devHandle and devOffset name the allocation
 };
 
 // CmiTarget::sigKind: what a put with signal's 16-bit signal names.
@@ -115,8 +116,19 @@ struct FireMsg {
 
 enum class ObjState : int { Live, Destroying };
 
-// How a host peer reaches a target's piece (CmiAttachmentRec::peerData).
-enum PeerData : uint8_t { kDataNetwork = 0, kDataArena = 1, kDataXpmem = 2 };
+// How a host peer reaches a target's piece (CmiAttachmentRec::peerData):
+// kDataDeviceIpc through this process's IPC mapping of the owner's device
+// allocation (IpcMapping).
+enum PeerData : uint8_t {
+  kDataNetwork = 0,
+  kDataArena = 1,
+  kDataXpmem = 2,
+  kDataDeviceIpc = 3
+};
+
+// This process's mapping of a host peer's device allocation
+// (conv-region-device.cpp), shared by the registrations that reach it.
+struct IpcMapping;
 
 // Attach-protocol message: registrations or detach notices for objects of
 // one owner process, from one origin process (design 10.1). A notice says
@@ -186,6 +198,9 @@ struct DeviceCopy {
   CmiAttachmentRec *handle;
   CmiAttachRec *rec;
   bool put;           // CmiPut, else CmiGet
+  // the piece is a host peer's, reached through shared memory: line is the
+  // handle's peerLine, and the region's slot its peerSlot
+  bool peer;
 };
 
 // Per-PE state, touched only by its PE.
@@ -241,9 +256,24 @@ const CmiDeviceOps *needDeviceOps(const char *call);
 void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c);
 // conv-region.cpp: a device copy's region and counter at its completion,
-// checked against the target's generations in every build.
+// checked against the target's generations in every build; peerSlot is the
+// region's slot in a host peer's area for a peer copy, else null.
 void checkLiveAtCompletion(const CmiTarget &t, CounterLine *L,
-                           const char *call);
+                           const RegionSlot *peerSlot, const char *call);
+// A host peer's contribution of weight k through its mapping of the owner's
+// area (contributePeer in conv-region.cpp).
+void contributePeerK(CounterLine *L, int32_t k, std::atomic<uint32_t> *fired,
+                     const CmiTarget &t, const char *call);
+// The IPC mapping of the allocation t's device region lies in, opened on
+// the calling PE's current device or found open, its reference count
+// raised; null, with *why set, if the open fails. A failed open is not
+// remembered: the next call tries again. Under the attach table lock, as is
+// ipcRelease.
+IpcMapping *ipcAcquire(const CmiTarget &t, const char **why);
+// Lowers m's reference count; the last release closes it.
+void ipcRelease(IpcMapping *m);
+// The mapped base of m.
+char *ipcMapped(const IpcMapping *m);
 #if CMI_REGION_CHECKS
 // +region_test_completion_delay: spin in operationDone, for tests
 void testCompletionDelay();
@@ -289,6 +319,12 @@ bool inCounterArea(const void *p);
 // arenaFree returns it.
 void *arenaAlloc(size_t bytes);
 void arenaFree(void *p, size_t bytes);
+// p's offset in this process's region arena; false if p is not in it
+bool arenaOffset(const void *p, uint64_t *off);
+// [off, off + bytes) of process node's region arena (pid is its pid) through
+// this process's mapping of it, mapped on first use; null if it cannot be
+// mapped or the range is not in its data (the mock's IPC open)
+char *peerArenaAt(int node, uint32_t pid, uint64_t off, uint64_t bytes);
 // The head of a rank's fired list in this process's area (design 5.3): the
 // index + 1 of the line a host peer pushed last, 0 when empty.
 std::atomic<uint32_t> *firedHeadOf(int rank);
@@ -321,6 +357,7 @@ struct CmiRegionRec {
   void *base;
   size_t bytes;
   CmiMemKind kind;
+  int devId;
   bool runtimeAllocated;
   bool inArena; // from the region arena (CmiRegionAlloc with host peers)
   int32_t ownerPe;
@@ -331,6 +368,13 @@ struct CmiRegionRec {
   comm_backend::mr_t mr; // MR_NULL when not registered
   uint8_t rkey[CMI_TARGET_RKEY_BYTES];
   uint64_t expectedUncounted; // puts without a counter, from the notices
+  // A device region's IPC handle, made at its first CmiTargetMake where host
+  // peers may use it: devHandleState 0 not tried, 1 made, -1 none
+  // (the operations cannot export the memory)
+  int8_t devHandleState;
+  uint8_t devHandle[CMI_TARGET_DEVHANDLE_BYTES];
+  uint64_t devOffset; // base minus the allocation's base
+  uint64_t devKey;
   ObjState state;
   int destroyFlags;
   bool recheck; // a timer will check the destroy again
@@ -404,6 +448,12 @@ struct CmiAttachRec {
   // detach callbacks that wait for this registration's notice, until the
   // notice is built; they then move into its reply token
   std::vector<cmi_region::DetachWait *> waits;
+  // a device region of a host peer: the IPC mapping its handles copy
+  // through, released when the notice is built; ipcTried once the first
+  // handle has decided, and ipcWhy the reason a failed decision gave
+  cmi_region::IpcMapping *ipc;
+  bool ipcTried;
+  const char *ipcWhy;
 };
 constexpr uint64_t kNoticePending = 1ull << 63;
 

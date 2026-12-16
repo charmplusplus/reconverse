@@ -53,7 +53,9 @@
                on streams A and B, released B first
     remote     two processes: a device target, and a host target with a
                stream, from the other process return CMI_REGION_EUNSUPPORTED
-               (with +ipc, from a host peer); nothing counted
+               without +ipc, nothing counted; with +ipc (a host peer) the
+               device target's go ahead, and its puts count once their
+               copies complete; the host target's are still refused
     stream_dev1  native only: a put on a stream of device 1, device 0
                current when its completion is recorded
     null_two_devices  in one handler, a put on the NULL stream with device
@@ -1217,18 +1219,22 @@ void start() {
 namespace remote {
 // Two processes: the owner (PE 0) makes a device region and a host region
 // from CmiRegionAlloc, both with counter c; a PE of the other process
-// attaches to both. Device puts and gets there return
-// CMI_REGION_EUNSUPPORTED, as do host ones with a stream (under +ipc, from
-// a host peer); nothing is counted or in flight.
+// attaches to both. Without +ipc, device puts and gets there return
+// CMI_REGION_EUNSUPPORTED, as do host ones with a stream, and nothing is
+// counted or in flight. With +ipc (a host peer) the device ones go ahead,
+// through the mock's IPC mapping of the device region (region_device_mixed
+// tests this path): the two puts count on c once their copies complete,
+// which the detach waits for. Host ones with a stream are refused with
+// +ipc too.
 CmiRegion rd, rh;
 CmiCounter c;
 int dones;
 void allDone(void *) {
-  if (++dones == 3) pass("device targets and streams from another process refused");
+  if (++dones == 3) pass("device targets and streams from another process");
 }
-void check(int got, const char *what) {
-  if (got != CMI_REGION_EUNSUPPORTED)
-    fail("%s returned %d, expected CMI_REGION_EUNSUPPORTED", what, got);
+void check(int got, bool ipc, const char *what) {
+  int want = ipc ? CMI_REGION_OK : CMI_REGION_EUNSUPPORTED;
+  if (got != want) fail("%s returned %d, expected %d", what, got, want);
 }
 void on(Msg *m) {
   switch (m->op) {
@@ -1237,24 +1243,39 @@ void on(Msg *m) {
     static char host[64];
     void *dev = devAlloc(64, 0);
     void *s = makeStream(3);
-    check(CmiPut(ad, 0, dev, 64, nullptr, nullptr, nullptr), "a device put");
-    check(CmiPut(ad, 0, host, 64, nullptr, nullptr, s), "a device put with a stream");
-    check(CmiGet(dev, 64, nullptr, ad, 0, nullptr, nullptr), "a device get");
-    check(CmiPut(ah, 0, host, 64, nullptr, nullptr, s), "a host put with a stream");
-    check(CmiGet(host, 64, nullptr, ah, 0, nullptr, s), "a host get with a stream");
-    if (CmiAttachmentInFlight(ad) != 0 || CmiAttachmentInFlight(ah) != 0)
-      fail("a refused call is in flight");
-    balanced("after the refused calls");
+    bool ipc = CmiIpcEnabled();
+    check(CmiPut(ad, 0, dev, 64, nullptr, nullptr, nullptr), ipc, "a device put");
+    check(CmiPut(ad, 0, host, 64, nullptr, nullptr, s), ipc,
+          "a device put with a stream");
+    check(CmiGet(dev, 64, nullptr, ad, 0, nullptr, nullptr), ipc, "a device get");
+    check(CmiPut(ah, 0, host, 64, nullptr, nullptr, s), false,
+          "a host put with a stream");
+    check(CmiGet(host, 64, nullptr, ah, 0, nullptr, s), false,
+          "a host get with a stream");
+    if (!ipc) {
+      if (CmiAttachmentInFlight(ad) != 0 || CmiAttachmentInFlight(ah) != 0)
+        fail("a refused call is in flight");
+      balanced("after the refused calls");
+    } else if (CmiAttachmentInFlight(ad) != 3 || CmiAttachmentInFlight(ah) != 0) {
+      fail("in flight: %d and %d, expected 3 and 0", CmiAttachmentInFlight(ad),
+           CmiAttachmentInFlight(ah));
+    }
     CmiAttachment both[2] = {ad, ah};
-    CmiDetachTargets(both, 2, [](void *) { sendMsg(0, OP_DETACHED); }, nullptr);
+    CmiDetachTargets(both, 2,
+                     [](void *a) { sendMsg(0, OP_DETACHED, 0, nullptr,
+                                           (int)(intptr_t)a); },
+                     (void *)(intptr_t)ipc);
     break;
   }
-  case OP_DETACHED:
-    if (CmiCounterValue(c) != 5) fail("the counter is %d, expected 5", CmiCounterValue(c));
+  case OP_DETACHED: {
+    int want = m->a ? 3 : 5;
+    if (CmiCounterValue(c) != want)
+      fail("the counter is %d, expected %d", CmiCounterValue(c), want);
     CmiRegionDestroy(rd, 0, allDone, nullptr);
     CmiRegionDestroy(rh, 0, allDone, nullptr);
     CmiCounterDestroy(c, 0, allDone, nullptr);
     break;
+  }
   }
 }
 void start() {

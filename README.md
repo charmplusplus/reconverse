@@ -476,7 +476,8 @@ none). The header documents each call; the implementation is described in
 [doc/internals/persistent-family.md](doc/internals/persistent-family.md), and
 the design in charm's `doc/persistent-family-design.md`.
 
-Device memory works within the owner's process. A region of kind
+Device memory works within the owner's process, and from the other
+processes of its host with `+ipc`. A region of kind
 `CMI_MEM_DEVICE` (from `CmiRegionCreate` on device memory, or
 `CmiRegionAlloc`) needs a table of device operations installed with
 `CmiRegionSetDeviceOps`: Charm++ installs one built on HAPI, a Converse
@@ -493,7 +494,14 @@ for that work: for the decrement to come when the copies land while a kernel
 runs, put on a stream of your own (ordered after the producer with an event),
 not on the kernel's stream. Do not destroy such a stream before the PE's next
 scheduler iteration. Managed memory is refused for regions of either
-kind.
+kind. A process on the owner's host, with `+ipc` in both, copies into and
+out of a device region through a CUDA or HIP IPC mapping of the owner's
+allocation, opened at its first attachment and closed when its detach notice
+is sent; the owner's device must be visible to it, so launch with every GPU
+of the node visible to each process (check `CUDA_VISIBLE_DEVICES` or
+`ROCR_VISIBLE_DEVICES` in each task: Slurm's GPU binding can hide them). Everywhere
+else a device put or get to another process returns
+`CMI_REGION_EUNSUPPORTED`, with one notice per process saying why.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`

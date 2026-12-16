@@ -154,6 +154,7 @@ std::atomic<bool> g_peerHeaderWarned{false}, g_arenaFullWarned{false};
 std::atomic<bool> g_xpmemWarned{false};
 std::atomic<bool> g_areaWarned{false}, g_areaPageWarned{false};
 std::atomic<bool> g_arenaWarned{false}, g_arenaReserveWarned{false};
+std::atomic<bool> g_deviceWarned{false};
 
 // A host peer's counter area or region arena, as this process maps it;
 // opened the first time this process attaches to a target that names it,
@@ -574,6 +575,27 @@ void arenaFree(void *p, size_t bytes) {
   CmiUnlock(g_lock);
 }
 
+bool arenaOffset(const void *p, uint64_t *off) {
+  const char *a = g_arena.load(std::memory_order_acquire);
+  if (a == nullptr || (const char *)p < a || (const char *)p >= a + g_arenaBytes)
+    return false;
+  *off = (uint64_t)((const char *)p - a);
+  return true;
+}
+
+char *peerArenaAt(int node, uint32_t pid, uint64_t off, uint64_t bytes) {
+  if (node < 0 || node >= CmiNumNodes()) return nullptr;
+  char *p = nullptr;
+  CmiLock(g_lock);
+  if (PeerArea *pa = peerArena(node, pid)) {
+    if (off >= pa->arena()->dataOffset && off <= pa->bytes &&
+        bytes <= pa->bytes - off)
+      p = pa->base + off;
+  }
+  CmiUnlock(g_lock);
+  return p;
+}
+
 bool hostPeers() { return CmiIpcEnabled() && CmiIpcNumPeers() > 1; }
 
 bool ensureCounterArea() {
@@ -682,6 +704,80 @@ std::atomic<uint32_t> *firedHeadOf(int rank) {
                                 heads + (size_t)rank * CMI_CACHE_LINE_SIZE);
 }
 
+} // namespace cmi_region
+
+namespace {
+
+// A device target of another process that this attachment cannot reach
+// through an IPC mapping: its device puts and gets return
+// CMI_REGION_EUNSUPPORTED (the network path for device memory is not built).
+void deviceFallback(const CmiTarget &t, const char *why) {
+  warn(g_deviceWarned,
+       "device puts and gets from process %d to a device region of process "
+       "%d return CMI_REGION_EUNSUPPORTED: %s", CmiMyNode(), t.ownerNode,
+       why);
+}
+
+// Whether the owner's device is one this process sees; true where the
+// target or the operations cannot say.
+bool deviceVisible(const CmiDeviceOps *ops, uint64_t key) {
+  if (key == 0 || ops->deviceKey == nullptr || ops->numDevices == nullptr)
+    return true;
+  int n = ops->numDevices();
+  for (int d = 0; d < n; d++)
+    if (ops->deviceKey(d) == key) return true;
+  return false;
+}
+
+// The first handle of a registration decides for all of them: the IPC
+// mapping of the owner's allocation, or null with the reason.
+IpcMapping *openDevice(const CmiTarget &t, const char **why) {
+  const CmiDeviceOps *ops = deviceOps();
+  if (!(t.flags & kTargetHasDevHandle)) {
+    *why = "the owner's device operations could not export an IPC handle of "
+           "the region's memory";
+  } else if (ops == nullptr) {
+    *why = "this process has no device operations (CmiRegionSetDeviceOps)";
+  } else if (ops->ipcOpen == nullptr || ops->ipcClose == nullptr) {
+    *why = "this process's device operations have no IPC open";
+  } else if (!deviceVisible(ops, t.devKey)) {
+    *why = "the owner's device is not visible to this process; launch so "
+           "that each process sees every GPU of the node (check "
+           "CUDA_VISIBLE_DEVICES or ROCR_VISIBLE_DEVICES in each task)";
+  } else {
+    return ipcAcquire(t, why);
+  }
+  return nullptr;
+}
+
+// A device region of a host peer: the piece through the registration's IPC
+// mapping, where the region's slot and the counter's line, if any, are in
+// the owner's area (the copy's completion decrements through them).
+void attachDevice(CmiAttachmentRec *a) {
+  const CmiTarget &t = a->target;
+  CmiAttachRec *rec = a->rec;
+  if (a->peerSlot == nullptr ||
+      ((t.flags & kTargetHasCounter) && a->peerLine == nullptr)) {
+    deviceFallback(t, "the region's slot or the counter is not in the "
+                      "owner's shared counter area");
+    return;
+  }
+  if (!rec->ipcTried) {
+    rec->ipcTried = true;
+    rec->ipc = openDevice(t, &rec->ipcWhy);
+  }
+  if (rec->ipc == nullptr) {
+    deviceFallback(t, rec->ipcWhy);
+    return;
+  }
+  a->peerPiece = ipcMapped(rec->ipc) + t.devOffset + t.pieceDisp;
+  a->peerData = kDataDeviceIpc;
+}
+
+} // namespace
+
+namespace cmi_region {
+
 void attachSameHost(CmiAttachmentRec *a) {
   a->peerLine = nullptr;
   a->peerFired = nullptr;
@@ -690,9 +786,17 @@ void attachSameHost(CmiAttachmentRec *a) {
   a->xpmem = nullptr;
   a->peerData = kDataNetwork;
   const CmiTarget &t = a->target;
-  if (t.ownerNode == CmiMyNode() || t.ownerPid == 0 ||
-      !CmiIpcReaches(t.ownerNode))
+  if (t.ownerNode == CmiMyNode()) return;
+  bool device = t.memKind == CMI_MEM_DEVICE && (t.flags & kTargetHasRegion);
+  if (t.ownerPid == 0 || !CmiIpcReaches(t.ownerNode)) {
+    if (device)
+      deviceFallback(t, CmiIpcEnabled()
+                            ? "the owner is on another host, or runs "
+                              "without +ipc"
+                            : "this process runs without +ipc, which the "
+                              "same-host device path needs");
     return;
+  }
   int rank = CmiRankOf(t.ownerPe);
   CmiLock(g_lock);
   if (t.flags & kTargetCountShared) {
@@ -744,6 +848,7 @@ void attachSameHost(CmiAttachmentRec *a) {
     }
   }
   CmiUnlock(g_lock);
+  if (device) attachDevice(a);
 }
 
 void releaseSameHost(CmiAttachmentRec *a) {

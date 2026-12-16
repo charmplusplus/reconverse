@@ -21,13 +21,15 @@ directly where it can map them: regions from `CmiRegionAlloc`, which come
 from the owner's region arena, and, in `+ipcmode xpmem`, user memory through
 xpmem attachments. Everything else between processes goes through the
 network. Device memory and streams work within the owner's process
-(phase 6, milestone G1; see "Device memory" below). Strided pieces,
-variable-size pieces, and device puts and gets to another process are
-refused where they would be given. For a runtime that migrates the owners
+(phase 6, milestone G1) and from a host peer through a CUDA or HIP IPC
+mapping of the owner's allocation, with `+ipc` (milestone G2; see "Device
+memory" below). Strided pieces, variable-size pieces, and every other
+device put or get to another process are refused where they would be given
+(`CMI_REGION_EUNSUPPORTED`). For a runtime that migrates the owners
 and origins of regions and counters (Charm++, design 10.3) there are
 owner-side contributions, landed counts, the migration of a counter's state
-to another PE, and a count of the transfers in flight through each attachment;
-targets have room for the device handle that device regions will need.
+to another PE, and a count of the transfers in flight through each
+attachment.
 
 ## Paths by locality
 
@@ -40,6 +42,8 @@ targets have room for the device handle that device regions will need.
 | host peer without `+ipc`, or another host | the network | same | same |
 | `CmiSignal` from a host peer, `+ipc` | none | the origin's thread, through the counter area | push onto the fired list |
 | device put or get, owner's process | an asynchronous copy on the stream, its completion batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
+| device put or get, host peer, `+ipc`, device region | an asynchronous copy on the stream through the registration's IPC mapping, batched as above | the origin's PE at the batch's completion, k at once, through the counter area | push onto the owner PE's fired list |
+| any other device put or get to another process | none: `CMI_REGION_EUNSUPPORTED` | | |
 
 A host peer uses the shared memory only when every piece it needs is there:
 a put or get through shared memory needs the piece (arena or xpmem) and the
@@ -455,9 +459,10 @@ and decrements `local`; it does not touch the target's counter.
 
 A region of kind `CMI_MEM_DEVICE` holds device memory, and a put or get is a
 device put or get when its target's region is device memory or its stream
-is not NULL. Within the owner's process only: to another process both
-return `CMI_REGION_EUNSUPPORTED` (same-host IPC and the network paths are
-later milestones), and device regions are not registered with the network.
+is not NULL. Within the owner's process, and from a host peer through an IPC
+mapping (see "Host peers: IPC mappings" below); to any other process both
+return `CMI_REGION_EUNSUPPORTED` (the network paths are a later milestone),
+and device regions are not registered with the network.
 
 **Device operations.** Reconverse does not call CUDA or HIP for regions. It
 calls a table of function pointers, `CmiDeviceOps`, installed once per
@@ -466,9 +471,15 @@ install is a compare-exchange from null: installing the same table again is
 allowed, another table aborts, whether or not the first has been used, so
 that no device region or copy ever runs on two tables. The table has the
 members G1 uses (`pointerDevice`, `copyAsync`, `onComplete`, `allocDevice`,
-`freeDevice`, optional `poll`); the IPC, allocation-base and remote-write
-members come with the milestones that use them. Charm++ will install a
-table built on HAPI. Two tables come with reconverse:
+`freeDevice`, optional `poll`) and the optional same-host members of G2
+(`allocationBase`, `ipcGetHandle`, `ipcOpen`, `ipcClose`, `deviceKey`,
+`numDevices`), appended so that a zero-initialized table of G1's members
+keeps working; a table without the IPC members has no same-host device
+path. The remote-write members come with the milestone that uses them.
+Charm++ will install a table built on HAPI (G5: `hapiAllocationBase`,
+`hapiIpcGetMemHandle`, `hapiIpcOpenMemHandle`, `hapiIpcCloseMemHandle` and
+a per-device variant of `hapiMyDeviceKey`). Two tables come with
+reconverse:
 
 - `CmiDeviceOpsNative` (`conv-region-device-native.cpp`), in a build with
   `RECONVERSE_ENABLE_CUDA` or `RECONVERSE_ENABLE_HIP`: `cudaMemcpyAsync` or
@@ -489,7 +500,23 @@ table built on HAPI. Two tables come with reconverse:
   core keys the batch on that device and passes it to `onComplete`, which
   makes it current around `cudaEventRecord` and restores the previous one.
   The driver API (`cuStreamGetCtx`) would answer for any stream on CUDA 12.0
-  to 12.7, at the price of linking `libcuda`; the rule above avoids it.
+  to 12.7; the library links `libcuda` since G2 (for `cuMemGetAddressRange`,
+  below), but the rule above stays.
+  The same-host members are the legacy IPC calls: `allocationBase` (base
+  and size) is `cuMemGetAddressRange` (the runtime has no call for it; the pointer's
+  device is made current first, so that its primary context is) or
+  `hipMemGetAddressRange`; `ipcGetHandle` is `cudaIpcGetMemHandle` or
+  `hipIpcGetMemHandle`, always given the allocation's base: HIP's handling
+  of an interior pointer is the risk (CkChannel passes interior pointers on
+  CUDA only), and the base serves both. `ipcOpen` is
+  `cudaIpcOpenMemHandle` or `hipIpcOpenMemHandle` with lazy peer access, on
+  the calling PE's current device; `deviceKey` is the 64-bit FNV-1a of the
+  device's UUID (`cudaDeviceProp::uuid`, `hipDeviceGetUuid`), kept per
+  device. Every failure clears the runtime's pending error and returns a
+  failure value. Memory from the VMM allocator (`cuMemCreate`) has no
+  legacy handle (G0's E3); HAPI's vmm pool aborts with more than one
+  process, and its default pool is `cudaMalloc` arenas, so legacy handles
+  suffice until the vmm pool runs with several processes.
 - `CmiDeviceOpsMock` (`conv-region-device.cpp`), for tests without a GPU:
   device memory is host memory from `malloc`, recorded with its device (two
   devices) so that `pointerDevice` answers for any address inside an
@@ -500,7 +527,21 @@ table built on HAPI. Two tables come with reconverse:
   previous poll, so a copy lands, and its completion runs, one scheduler
   iteration after it was issued. A program that reads a region before the
   counter fires, or reuses a source before its local counter fires, sees the
-  old bytes.
+  old bytes. Its same-host members model CUDA IPC over the region arena:
+  where the process has host peers (`+ipc`), `allocDevice` takes the memory
+  from the region arena; `ipcGetHandle` describes an arena range (owner
+  process, pid, offset, size, device, and a serial number per allocation,
+  so that an allocation at the same place has another handle), and fails for
+  memory outside the arena, as for VMM memory; `ipcOpen` maps the owner's
+  arena through the existing peer mapping (`peerArenaAt`) and records the
+  range as memory of the handle's device, so that `pointerDevice` answers
+  for it as CUDA does for an opened pointer; `ipcClose` removes the record
+  (the arena stays mapped). The key hashes the host name and the device, so
+  both processes of a host see the same two devices. A peer copy under the
+  mock is the same `memcpy` at the issuing PE's next poll, into shared
+  pages, so the control flow, reference counts, notices, QD and the
+  fallback all run in the CPU suite; only the CUDA and HIP calls, and the
+  visibility of device writes to the owner, need a GPU.
 
 **Checks.** `CmiRegionCreate` asks `pointerDevice` about the first and the
 last byte: managed memory is refused for both kinds (`CMI_DEVICE_MANAGED`;
@@ -584,6 +625,136 @@ it before then. Charm++'s layer above (G5) assumes in `countItOf` and
 `regionLanded` that a put within the process has landed when `CmiPut`
 returns; device puts break that assumption and G5 has to count them at
 their completion.
+
+### Host peers: IPC mappings
+
+A device put or get from a host peer copies through this process's IPC
+mapping of the owner's allocation, on the caller's stream, and is batched
+and completed as within the owner's process; the completion decrements the
+counter through the shared counter area. It needs `+ipc` in both
+processes: without the owner's shared counter area the completion would
+need a count message to the owner, which G2 does not send (a run without
+`+ipc`, a Charm++ build without `--enable-shmem`, and every rescalable run,
+which refuses `+ipc`, take the fallback below).
+
+**The handle.** At the first `CmiTargetMake` of a device region whose
+target names the shared counter area, the owner asks the operations for the
+allocation's base and size (`allocationBase`), refuses the export if the
+region runs past the allocation (a region over two adjacent allocations,
+which `checkMemory`'s check of the region's two ends accepts, would reach
+past the mapping), exports the handle of that base
+(`ipcGetHandle`), and keeps the handle, the region's offset in the
+allocation and its device's key in the region (`devHandleState`). The
+target carries them (`devHandle`, `devOffset`, `devKey`, and
+`kTargetHasDevHandle` when the export worked). A region never made into
+such a target exports nothing; a failed export is no error, and its targets
+carry no handle.
+
+**The decision**, at attach (`attachDevice` in `conv-region-shm.cpp`,
+called from `attachSameHost` under the attach table lock), per
+registration: the first handle of a registration decides, and later
+handles reuse its decision. A handle takes the IPC path
+(`peerData = kDataDeviceIpc`, `peerPiece = mapped + devOffset +
+pieceDisp`) only if all hold: the owner is a host peer (`CmiIpcReaches`);
+the region's slot and, for a target with a counter, its line are mapped in
+the owner's area; the target carries a handle; this process has device
+operations with the IPC members; the
+owner's device is visible here (its key is 0, or equals `deviceKey(d)` of
+some device d below `numDevices()`); and the open succeeds. The key check
+skips the open where it cannot succeed: G0's E3 found that an IPC open
+works only when the opener sees the owner's GPU, so in a launch that gives
+each process one GPU (Slurm `--gpus-per-task=1`) the check fails without
+the 0.1-2.7 ms an open costs, and the notice names the remedy: each process
+must see every GPU of the node. How to get that depends on the launcher and
+the allocation: on Delta, in an allocation of `--ntasks=2 --gpus-per-node=2`,
+`srun --gpus=2 --gpu-bind=none` gave both tasks `CUDA_VISIBLE_DEVICES=1`
+(one GPU, the same one), and `srun --gres=gpu:2` gave both `0,1` (jobs
+25299262, 25299263). GPU UUIDs are
+unique across hosts, so the key needs no host part, unlike
+`hapiMyDeviceKey`.
+
+**The fallback** (design decision Q1 (a) of the G2 plan, 2026-12-14). A
+handle that does not take the IPC path keeps `kDataNetwork`, and its device
+puts and gets return `CMI_REGION_EUNSUPPORTED`, with nothing issued,
+counted or in flight. The first such handle in a process prints one notice
+(every build; every time under `+region_verbose`) naming the first reason:
+no `+ipc` here, the owner on another host or without `+ipc`, the slot or
+line not in the area, no handle, no operations or no IPC members, the
+device not visible, or the failed open. The staging path and
+the network's write with signal come with G3.
+
+**The mapping table** (`conv-region-device.cpp`): one `IpcMapping` per
+(owner process, pid, owner's allocation base, handle bytes), reference
+counted by the registrations that use it. The handle is part of the key: an
+allocation freed and allocated again at the same address has another
+handle, and an open mapping of the old one would reach the old memory
+without any error (G0's E5). Two regions in one allocation share one
+mapping. A failed open is not remembered: each registration tries its
+own open once (`ipcTried`), and the launch-shape cause of E3 is caught
+before any open by comparing device keys. Every call runs
+under the attach table lock, which also keeps two PEs from opening one
+handle at once (CUDA does not promise that two opens of one handle in one
+process work); an attach that opens holds the lock for the open, 0.1 to 2.7
+ms on Delta, and the release holds it for the close. G2 keeps both under the
+lock (decision Q97, 2026-12-14); what that costs a batched attach of many
+allocations, and an attach after each load-balancing step, is measured at
+G5. `CmiRegionDeviceIpcMappings()` returns the table's size.
+
+**Close.** A registration's mapping is released in `releaseMappings`, which
+runs when its detach notice is built: from `oweNotice` when nothing is in
+flight, else from `noticeHandler` after the last `operationDone`. Device
+copies hold the registration's `outstanding` count from `beginRemote` to
+`batchDone`, so the last release, and with it `ipcClose`, comes after every
+copy through the mapping has completed and before the owner hears of the
+detach (the order xpmem attachments follow, design 10.2 step 2); the
+owner's destroy, which waits for the notice, frees the memory only after
+that. A destroy with `CMI_DESTROY_DETACH_ALL` closes it the same way, once
+the copies in flight have completed; a handle of that registration then
+aborts in `beginRemote` before it reaches the mapping. Nothing is closed at
+exit: the driver does that (CkChannel's `channel_exiting` guard has the
+same reason).
+
+**Issue and completion.** A peer copy goes through `deviceTransfer` with
+`peer`: the region's generation is checked through the owner's area
+(`peerSlot`), the counter through `peerLine` with the round check, QD counts
+as for a host peer through shared memory (created only for a counter with an
+action, and once per copy from issue to completion), and a put without a
+counter is counted on the handle, so that the notice reports it. In
+`batchDone`, a peer copy's region and counter are checked through the area;
+each peer line receives one decrement of weight k per batch
+(`contributePeerK`) and at most one push onto the owner PE's fired list,
+which completes the round (design 5.3 (b)); each peer region slot's landed
+count rises by its puts without a counter. Then the local counters, the
+in-flight counts and `operationDone`, as within the process. Peer and
+in-process copies share a batch.
+
+**Ordering.** The completion is observed on the origin (the event query,
+or HAPI's flag under Charm++) before the decrement, which is acq_rel; the
+push releases, and the owner's take (`CmiRegionTakeFired`) acquires. G0's
+E3 checked that a completion observed this way makes the copy's writes
+visible to the owner's next device work: 120,000 copies of 1 MiB per launch
+shape, on A100 and A40, with the flag and with the event. The events of
+copies into another process's memory are recorded on the origin's stream
+and device, from the native table's per-device pools, so nothing new is
+needed there.
+
+**A host region with a stream.** A put or get with a stream from a host
+peer into a host region returns `CMI_REGION_EUNSUPPORTED`, through the
+region arena or xpmem alike (decision Q94, 2026-12-14: no client needs it).
+Within the owner's process it is a device put or get as above.
+
+**Quiescence and rescale.** No message between processes is added: the data
+goes through the mapping, the count through the counter line and the fired
+list, and registrations, notices and detach requests are the existing
+messages. A rescalable run refuses `+ipc`, so the IPC path never occurs in
+one; `doc/internals/rescale.md` lists it among the sends the counts do not
+cover.
+
+**Tests.** `tests/region_device_mixed` runs every case under the mock in
+CTest (one process, two processes with `+ipc`, and the fallback by each
+cause through a forwarding table that can fail the open or the export or
+hide the owner's device), and, with `native`, on a node with GPUs by hand.
+The runs on Delta and the recipe for Frontier are in the G2 pull request.
 
 ## The region arena
 
