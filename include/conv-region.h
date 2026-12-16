@@ -355,10 +355,10 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags);
    completions count toward its next round in every build. */
 void CmiCounterRearm(CmiCounter c, int32_t n);
 /* Contributions still expected in the armed round; 0 or less once it is
-   complete (an acquire load). For a counter with no action that network
-   writes into device memory feed, the call on its owner PE that finds the
-   round complete also flushes them (see "Device memory"): read such a
-   counter on its owner PE before device work uses the data. */
+   complete (an acquire load). Owner PE: every build aborts on another PE.
+   For a counter with no action that network writes into device memory
+   feed, the call that finds the round complete also flushes them (see
+   "Device memory") before device work uses the data. */
 int32_t CmiCounterValue(CmiCounter c);
 /* Completes once every process attached to it has detached, every
    contribution their notices report has landed, and every region it was
@@ -401,7 +401,10 @@ void CmiCounterContribute(CmiCounter c, int32_t k);
 /* The contributions that have reached c's word since it was created, by
    any path: targets in this process, host peers, the network and
    CmiCounterContribute. Owner PE; an acquire load, so the data of every
-   contribution it counts is in place. A runtime that knows how many
+   contribution it counts is in place; for network writes into device
+   memory, the call runs flushRemoteWrites for their devices before it
+   returns, so device work issued after it sees them (see "Device
+   memory"). A runtime that knows how many
    contributions its origins made compares them with this count to learn
    that they have all landed, when no round's firing says so (Charm++ will,
    before a destroy or a migration). */
@@ -411,7 +414,10 @@ int64_t CmiCounterLanded(CmiCounter c);
    shared memory. A put without a counter made within r's process is not
    counted: a host put's data is in place when CmiPut returns, and a device
    put's at its completion, which only a detach notice waits for. Owner PE; an
-   acquire load, as for CmiCounterLanded. */
+   acquire load, as for CmiCounterLanded: for a device region, when network
+   puts have landed since the previous flush, the call runs
+   flushRemoteWrites for the region's device before it returns, so device
+   work issued after it sees every put it counts. */
 uint64_t CmiRegionLandedUncounted(CmiRegion r);
 
 /* Migrating a counter to another PE, for a runtime that migrates the counter's
@@ -754,9 +760,15 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    action issues sees the data; a get's local counter does the same for
    the destination's device; CmiCounterMove flushes a partial round's
    writes, and the destroy of a device region registered with the network
-   flushes its device before done runs. A put without a counter is flushed
-   only there: before that, device work sees its data after a firing of a
-   counter named with the region. A get without local is never flushed:
+   flushes its device before done runs. CmiCounterLanded flushes the
+   network writes the counter's count includes, and
+   CmiRegionLandedUncounted those of the puts without a counter that the
+   region's count includes. Device work sees a network write into a device
+   region only after one of these calls, on the owner PE, that covers it; a
+   CmiSignal from another process writes no device memory and sets no
+   device for a firing to flush, so the firing of a counter fed only by
+   signals does not make a put without a counter visible to device work. A get without local
+   is never flushed:
    device work may not see the data in dst even once CmiAttachmentInFlight
    is 0. Where neither path exists (this process has no device operations,
    a table without allocationBase or allocationId where the network has
@@ -814,6 +826,9 @@ typedef struct CmiDeviceOps {
   /* maps the allocation of handle64, exported by another process, on the
      calling PE's current device; its base in this process, or NULL */
   void *(*ipcOpen)(const void *handle64);
+  /* unmaps a base ipcOpen returned; it may run on another PE of the process
+     than the open did, whose current device may differ, so a table whose
+     runtime needs the opening device current makes it current itself */
   void (*ipcClose)(void *mappedBase);
   /* a 64-bit key of device dev, equal in every process that sees the
      device (a hash of its UUID), and unequal between devices; 0 if

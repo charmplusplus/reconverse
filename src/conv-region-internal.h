@@ -99,11 +99,16 @@ static_assert(sizeof(CounterLine) == CMI_CACHE_LINE_SIZE,
 // or the next region's once the destroy has completed), which an in-process
 // put or get checks against its target's. Where the process has the shared
 // counter area, the slots are there too, for host peers (design 5.1).
+// flush holds kSlotDevice for a device region, set by the owner PE at
+// CmiRegionCreate, and kSlotFlushPending once a network put without a
+// counter has written the region since the owner PE last flushed its device
+// for it (regionSignalHandler; CmiRegionLandedUncounted clears it).
 struct RegionSlot {
   std::atomic<uint64_t> landed;
   std::atomic<uint32_t> generation;
-  uint32_t pad;
+  std::atomic<uint32_t> flush;
 };
+constexpr uint32_t kSlotDevice = 1, kSlotFlushPending = 2;
 static_assert(sizeof(RegionSlot) == 16, "a region slot is 16 bytes");
 
 // A PE's counters, in chunks of a page of lines, allocated by the owner PE
@@ -316,8 +321,9 @@ void contributePeerK(CounterLine *L, int32_t k, std::atomic<uint32_t> *fired,
                      const CmiTarget &t, const char *call);
 // The IPC mapping of the allocation t's device region lies in, opened on
 // the calling PE's current device or found open, its reference count
-// raised; null, with *why set, if the open fails now or failed before for
-// the owner's device. Under the attach table lock, as is ipcRelease.
+// raised; null, with *why set, if the open fails. A failed open is not
+// remembered: the next call tries again. Under the attach table lock, as is
+// ipcRelease.
 IpcMapping *ipcAcquire(const CmiTarget &t, const char **why);
 // Lowers m's reference count; the last release closes it.
 void ipcRelease(IpcMapping *m);

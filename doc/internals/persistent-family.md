@@ -1004,7 +1004,13 @@ device memory would reach LCI as host memory, and a transfer up to its
 buffer-copy size would be copied by the CPU from the device pointer. A
 table without `allocationBase` or `allocationId` has no network path at
 all (`deviceVia`), so its probes and the attach notice say so.
-Pinned host memory that the driver names is cached like device memory.
+Pinned host memory goes through the same lookup, and whether it is cached
+depends on the table's `allocationBase`. Under CUDA, `CmiDeviceOpsNative`'s
+returns -1 for anything but `cudaMemoryTypeDevice`, so pinned host memory
+misses, `pointerDevice` reports host memory, and it goes as `MR_NULL`,
+registered by the backend for the transfer as a host put's source is; under
+HIP the answer is `hipMemGetAddressRange`'s. A table whose `allocationBase`
+answers for pinned host memory gets it cached like device memory.
 Without the id check a freed and reused allocation would be written
 through a stale registration; its cost per put is measured in the cluster
 run (risk R2). A source put to many targets registers once (decision
@@ -1015,7 +1021,24 @@ Q100).
 A NIC write into GPU memory is not ordered with later device work unless
 the GPU reports `cudaGPUDirectRDMAWritesOrderingOwner` or more, which G0's
 E2 found on no A100 or A40 (design 8.4). The flush runs on the owner PE,
-once per firing, before the action:
+at the calls through which the owner learns that network writes into a
+device region have landed. Device work issued on the owner PE sees the data
+of such a write after any one of these, and not otherwise:
+
+- the firing of the counter the write named, before its action;
+- for a counter with no action, a `CmiCounterValue` that returns 0 or less;
+- a `CmiCounterLanded` of the counter the write named, or, for a put
+  without a counter, a `CmiRegionLandedUncounted` of the region, whose
+  count includes the write;
+- `CmiCounterMove` of the counter the write named;
+- the destroy of the region, before its done callback.
+
+Each of these flushes only what the network wrote through the counter or
+region it names. A `CmiSignal` from another process arrives as a message or
+an active message, writes no device memory, and sets no bit: the firing of
+a counter that only signals fed flushes nothing, so device work does not see
+a put without a counter after the firing of a counter that the origin
+signalled after that put. The mechanism:
 
 - `CounterLine::devMask` holds a bit per device (`devBit`; bit 31 means
   every device) of the device regions in targets naming the counter, set by
@@ -1035,7 +1058,12 @@ once per firing, before the action:
   once per set bit (`flushPending`). A counter with no action is flushed
   in `CmiCounterValue` when it returns at most 0 with bits set: such a
   counter is read on its owner PE before device work uses the data (the
-  header says so).
+  header says so, and the call aborts on another PE). `CmiCounterLanded`
+  calls `flushPending` after its acquire load of the word, whatever the
+  counter's action: the word it read is at or after the decrement of every
+  contribution it counts, each arrival set its bits before that decrement,
+  so the bits of every counted network write are in `devPending` or were
+  taken by an earlier flush on this PE that came after their arrival.
 - Contributions through IPC copies and copies within the process set
   nothing: their completion is an observed copy (G2's ordering argument).
   A get without `local` is never flushed (`getDone` sets a bit only on
@@ -1043,9 +1071,18 @@ once per firing, before the action:
   `CmiAttachmentInFlight` or a detach callback may read stale device data;
   the header says so. Flushing when the in-flight count drops to 0 is left
   for the origin's migration (G5).
-  A put without a counter is not flushed by a firing: device work sees its
-  data after a firing of a counter named with that region, as a host
-  program learns of such data only through a counter or a later message.
+  A put without a counter sets no counter's bit. Its region slot's `flush`
+  word holds `kSlotDevice` for a device region (set by the owner PE at
+  `CmiRegionCreate`) and `kSlotFlushPending`, which `regionSignalHandler`
+  sets (a release `fetch_or`) before it raises the slot's landed count.
+  `CmiRegionLandedUncounted` loads the count (acquire), then, if the flag
+  is set, clears it (`fetch_and`) and calls `flushRemoteWrites` for the
+  region's device. A count that includes a network put was raised after
+  that put set the flag, so the load of the flag sees it, unless an earlier
+  call on this PE cleared it, and that call's flush came after the put's
+  arrival. The flag is cleared before the flush, so a put that arrives
+  during the flush sets it again for the next call. A host region's slot
+  has no `kSlotDevice`, and its arrivals add only a relaxed load.
 - Where no firing follows: `CmiCounterMove` runs `flushPending` before it
   copies the state (a round handed over partly filled: the migrated
   object's data is read before the new counter fires), and `completeRegion`

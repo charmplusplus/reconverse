@@ -510,8 +510,12 @@ host that cannot use the IPC mapping says once why it uses the network. A
 counter whose round received such a write into device memory flushes the
 device's GPUDirect writes before its action runs (where the GPU does not
 order them itself); a counter with no action is flushed when its owner PE's
-`CmiCounterValue` finds the round complete; `CmiCounterMove` and the
-destroy of a device region flush as well. Work queued on the stream after
+`CmiCounterValue` finds the round complete; `CmiCounterLanded` flushes the
+writes its count includes, `CmiRegionLandedUncounted` those of the puts
+without a counter its count includes, and `CmiCounterMove` and the destroy
+of a device region flush as well. Device work sees such a write only after
+one of these on the owner PE; a `CmiSignal` from another process writes no
+device memory and sets no device for a firing to flush. Work queued on the stream after
 such a put or get runs before the transfer: do not change a put's source
 before its `local` fires, and do not read a get's destination before then.
 In a run of several processes where the network has one-sided transfers and
