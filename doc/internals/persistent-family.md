@@ -846,14 +846,19 @@ with the NIC instead of always preceding it. `stream_after` asserts each
 path's order on the mock.
 
 **Ordering.** The write carries the signal (LCI: a write with immediate
-data, or, where the provider has none, as on cxi, the write with delivery
-completion followed by a zero-length message); the owner's
+data, or, where the provider has none, as on cxi, a plain write with
+delivery completion followed by a zero-length message); the owner's
 `counterSignalHandler` decrements at poll time as for host memory. The data
 is in device memory when the signal arrives; whether device work then sees
-it is the flush's business (below). A put's local completion, and so `local`
-and `CmiAttachmentInFlight`, can come before the owner has handled the
-signal: a program, or a test, that wants the contribution counted waits for
-the counter.
+it is the flush's business (below). A put's local completion means only
+that its source may be reused: LCI's write with immediate data asked for
+delivery completion up to the pin f54e1d8 and does not since LCI #247, and
+no region protocol relies on more (`putLocalDone` lowers the attachment's
+in-flight count, which a detach waits for; the owner learns of the data
+only from the signal). So `local` and `CmiAttachmentInFlight` can come
+before the data has landed and before the owner has handled the signal: a
+program, or a test, that wants the contribution counted waits for the
+counter.
 
 ### The registration cache
 

@@ -994,9 +994,12 @@ int CommBackendLCI::registerPutSignalKind(PutSignalHandler handler, void *ctx,
 // issueRput with the signal as the tag of an LCI remote completion: the target
 // gets a write with immediate data (ibv IBV_WR_RDMA_WRITE_WITH_IMM, ofi
 // fi_writedata), whose target completion is raised after the data is placed.
+// Its local completion means only that the source may be reused: LCI's write
+// with immediate data asks for FI_DELIVERY_COMPLETE up to f54e1d8 and not
+// since LCI #247, and nothing here relies on more than source reuse.
 // Where the provider has none (cxi without FI_CXI_ENABLE_WRITEDATA), LCI
-// posts the write and, once it completes, a zero-length message with the
-// same immediate data. The write asks for FI_DELIVERY_COMPLETE, which cxi
+// posts a plain write and, once it completes, a zero-length message with the
+// same immediate data. That write asks for FI_DELIVERY_COMPLETE, which cxi
 // honours (its completion follows a flushing read at the target, so the data
 // is visible), and that is what orders the message behind the data. But a
 // write small enough to inject (64 bytes, LCI's default inject limit) has no
