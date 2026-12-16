@@ -942,7 +942,7 @@ signalled after that put. The mechanism:
   once per set bit (`flushPending`). A counter with no action is flushed
   in `CmiCounterValue` when it returns at most 0 with bits set: such a
   counter is read on its owner PE before device work uses the data (the
-  header says so). `CmiCounterLanded`
+  header says so, and the call aborts on another PE). `CmiCounterLanded`
   calls `flushPending` after its acquire load of the word, whatever the
   counter's action: the word it read is at or after the decrement of every
   contribution it counts, each arrival set its bits before that decrement,

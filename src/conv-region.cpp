@@ -1375,6 +1375,7 @@ void CmiCounterRearm(CmiCounter c, int32_t n) {
 // A counter with no action fed by network writes into device memory is
 // flushed when its owner PE reads the round complete.
 int32_t CmiCounterValue(CmiCounter c) {
+  checkOwner(c->ownerPe, "CmiCounterValue", "counter");
   int32_t v = c->line->word.load(std::memory_order_acquire);
   if (v <= 0 && c->action.kind == CMI_ACTION_NONE) flushPending(c->line);
   return v;

@@ -352,10 +352,10 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags);
    completions count toward its next round in every build. */
 void CmiCounterRearm(CmiCounter c, int32_t n);
 /* Contributions still expected in the armed round; 0 or less once it is
-   complete (an acquire load). For a counter with no action that network
-   writes into device memory feed, the call on its owner PE that finds the
-   round complete also flushes them (see "Device memory"): read such a
-   counter on its owner PE before device work uses the data. */
+   complete (an acquire load). Owner PE: every build aborts on another PE.
+   For a counter with no action that network writes into device memory
+   feed, the call that finds the round complete also flushes them (see
+   "Device memory") before device work uses the data. */
 int32_t CmiCounterValue(CmiCounter c);
 /* Completes once every process attached to it has detached, every
    contribution their notices report has landed, and every region it was
