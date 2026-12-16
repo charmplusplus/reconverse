@@ -129,16 +129,23 @@ else()
     "on macOS) and reconfigure to enable them.")
 endif()
 
+# Maps a processor name onto Charm++'s CPU names. Windows spells them its own
+# way: x64 or AMD64 (CMAKE_SYSTEM_PROCESSOR, MSVC's architecture id), ARM64,
+# and X86.
 function(charm_determine_arch output input)
-  if(input STREQUAL "x86_64" OR input STREQUAL "AMD64")
+  if(input STREQUAL "x86_64" OR input STREQUAL "AMD64" OR input STREQUAL "x64")
     set(retval "x86_64")
-  elseif(input STREQUAL "i386" OR input STREQUAL "i686")
+  elseif(input STREQUAL "ARM64EC")
+    # Code that interoperates with x64 code in one process: a different ABI
+    # and name decoration, which the fcontext sources do not provide.
+    message(FATAL_ERROR "ARM64EC is not supported; build for ARM64 instead.")
+  elseif(input STREQUAL "i386" OR input STREQUAL "i686" OR input STREQUAL "X86")
     set(retval "i386")
   elseif(input STREQUAL "powerpc" OR input MATCHES "^ppc")
     set(retval "ppc64le")
   elseif(input MATCHES "armv6" OR input MATCHES "armv7")
     set(retval "arm7")
-  elseif(input MATCHES "aarch64" OR input MATCHES "arm64")
+  elseif(input MATCHES "aarch64" OR input MATCHES "arm64" OR input STREQUAL "ARM64")
     set(retval "arm8")
   else()
     set(retval ${input})
@@ -156,13 +163,25 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(NOT ARCH)
-  charm_determine_arch(ARCH ${CMAKE_SYSTEM_PROCESSOR})
+  if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+    # The target is the one the compiler was set up for (vcvarsall x64, arm64
+    # or x64_arm64; -A with a Visual Studio generator). CMAKE_SYSTEM_PROCESSOR
+    # names the host instead, unless a toolchain file sets it.
+    charm_determine_arch(ARCH ${CMAKE_CXX_COMPILER_ARCHITECTURE_ID})
+  else()
+    charm_determine_arch(ARCH ${CMAKE_SYSTEM_PROCESSOR})
+  endif()
 endif()
 set(CHARM_CPU ${ARCH})
 
 charm_determine_arch(CHARM_HOST_CPU ${CMAKE_HOST_SYSTEM_PROCESSOR})
 
-if(NOT CHARM_CPU STREQUAL CHARM_HOST_CPU)
+if(CHARM_OS STREQUAL "win" AND NOT CHARM_CPU STREQUAL CHARM_HOST_CPU)
+  # MSVC cross-compiles by itself (vcvarsall x64_arm64): nothing to add. The
+  # host can also look foreign when it is not: Cygwin, through which Charm++
+  # drives MSVC, is an x64 program and runs emulated on ARM64 Windows.
+  message(STATUS "Building for ${CHARM_CPU} on a ${CHARM_HOST_CPU} host.")
+elseif(NOT CHARM_CPU STREQUAL CHARM_HOST_CPU)
   if (CHARM_CPU STREQUAL "i386" AND CHARM_HOST_CPU STREQUAL "x86_64")
     message(STATUS "Attempting to cross-compile from ${CHARM_HOST_CPU} to ${CHARM_CPU}.")
     set(CMAKE_C_FLAGS -m32)
