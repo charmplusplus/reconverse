@@ -218,16 +218,20 @@ if(NOT WIN32)
   region_device_notice_test(mixed_no_stage_ops_2proc mixed
     "${_refused}this process runs without \\+ipc.*, and the network path is missing: the network has no one-sided transfers, and this process's device operations have no allocPinned, freePinned or runtimeStream"
     fallback +nordma no_stage_ops)
-  # LCW has no one-sided transfers: staged without +nordma (CI's LCW job)
-  if(RECONVERSE_ENABLE_COMM_LCW AND NOT RECONVERSE_ENABLE_COMM_LCI2)
+  # LCW has no one-sided transfers: staged without +nordma (+backend lcw;
+  # CI's LCW step also builds LCI2, the default backend)
+  if(RECONVERSE_ENABLE_COMM_LCW)
     region_device_notice_test(mixed_lcw_2proc mixed
       "${_staged}\\(the network has no one-sided transfers\\): this process runs without \\+ipc"
-      staged)
-    add_test(NAME region_device_mixed_get_lcw_2proc
-      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-              $<TARGET_FILE:region_device_mixed> get +pe 4 expect=staged)
-    set_tests_properties(region_device_mixed_get_lcw_2proc PROPERTIES
-      PASS_REGULAR_EXPRESSION "get PASS" TIMEOUT 120)
+      staged +backend lcw +lcw_backend auto)
+    foreach(_case get staging_pool)
+      add_test(NAME region_device_mixed_${_case}_lcw_2proc
+        COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+                $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=staged
+                +backend lcw +lcw_backend auto)
+      set_tests_properties(region_device_mixed_${_case}_lcw_2proc PROPERTIES
+        PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+    endforeach()
   endif()
   list(JOIN RECONVERSE_TEST_LAUNCHER " " _rdm_launcher2)
   add_test(NAME region_device_mixed_no_stage_ops_owner_2proc
