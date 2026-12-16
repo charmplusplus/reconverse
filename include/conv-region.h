@@ -732,8 +732,9 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    request; the owner copies out of its region on its runtime stream and
    replies at that copy's completion; a reply into device memory is copied
    in on runtimeStream of dst's device, and local is decremented at that
-   copy's completion. No flush: every copy's completion is observed. Each
-   PE keeps its pinned buffers for reuse, up to 64 MiB of unused ones. An
+   copy's completion. No flush: every copy's completion is observed. The
+   process's PEs share one pool of pinned buffers, kept for reuse up to
+   64 MiB of unused ones. An
    owner whose table lacks the staging members aborts at the first staged
    put or get into or from its device region; an origin whose table lacks
    them gets CMI_REGION_EUNSUPPORTED. 0-byte staged transfers are those of
@@ -843,7 +844,8 @@ typedef struct CmiDeviceOps {
   int (*allocationId)(const void *p, uint64_t *id);
   /* The staging members (all three, or none: no staging). */
   /* n bytes of page-locked host memory, which copyAsync reads and writes
-     asynchronously; NULL on failure */
+     asynchronously on a stream of any device of the process (the process's
+     PEs share these buffers); NULL on failure */
   void *(*allocPinned)(size_t n);
   void (*freePinned)(void *p);
   /* a stream of device dev for the runtime's own copies, the same one at

@@ -301,9 +301,9 @@ void deviceEntryDone(const DeviceCopy &c);
 // they do not take the network (kViaStaged, kViaNone), else null.
 enum DeviceVia : uint8_t { kViaNone, kViaNetwork, kViaStaged };
 DeviceVia deviceVia(const CmiTarget &t, bool put, const char **why = nullptr);
-// A pinned buffer of at least n bytes (allocPinned), from this PE's pool;
-// aborts if none can be allocated. stagingRelease gives it back, on the
-// same PE, with the same n.
+// A pinned buffer of at least n bytes (allocPinned), from the process's
+// pool; aborts if none can be allocated. stagingRelease gives it back, from
+// any PE of the process, with the same n.
 void *stagingAcquire(size_t n, const char *call);
 void stagingRelease(void *p, size_t n);
 // conv-region.cpp: a device copy's region and counter at its completion,

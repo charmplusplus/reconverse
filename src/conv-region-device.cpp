@@ -176,23 +176,25 @@ void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
 } // namespace cmi_region
 
 // ---------------------------------------------------------------------------
-// Each PE's pinned buffers for staging through host memory (doc/internals/
-// persistent-family.md, "Staging through host memory"): by power-of-two size
-// class from 4 KiB, kept for reuse while the PE keeps at most kStagingKeep
-// bytes of them unused; to keep a released buffer, the unused buffers of
-// the classes least recently used are freed first.
+// The process's pinned buffers for staging through host memory (doc/
+// internals/persistent-family.md, "Staging through host memory"), shared by
+// its PEs under a lock: by power-of-two size class from 4 KiB, kept for
+// reuse while at most kStagingKeep bytes of them are unused; to keep a
+// released buffer, the unused buffers of the classes least recently used
+// are freed first. allocPinned and freePinned run outside the lock.
 
 namespace {
 
 constexpr int kStagingMinClass = 12;
 constexpr size_t kStagingKeep = (size_t)64 << 20;
 struct StagingPool {
+  std::mutex lock;
   std::vector<void *> unused[64];
   uint64_t used[64] = {}; // each class's last acquire or release (tick)
   uint64_t tick = 0;
   size_t kept = 0; // bytes in unused
 };
-thread_local StagingPool t_staging;
+StagingPool g_staging;
 
 int stagingClass(size_t n) {
   int k = kStagingMinClass;
@@ -205,14 +207,18 @@ int stagingClass(size_t n) {
 namespace cmi_region {
 
 void *stagingAcquire(size_t n, const char *call) {
+  StagingPool &s = g_staging;
   int k = stagingClass(n);
-  t_staging.used[k] = ++t_staging.tick;
-  std::vector<void *> &v = t_staging.unused[k];
-  if (!v.empty()) {
-    void *p = v.back();
-    v.pop_back();
-    t_staging.kept -= (size_t)1 << k;
-    return p;
+  {
+    std::lock_guard<std::mutex> g(s.lock);
+    s.used[k] = ++s.tick;
+    std::vector<void *> &v = s.unused[k];
+    if (!v.empty()) {
+      void *p = v.back();
+      v.pop_back();
+      s.kept -= (size_t)1 << k;
+      return p;
+    }
   }
   void *p = deviceOps()->allocPinned((size_t)1 << k);
   if (p == nullptr)
@@ -222,27 +228,33 @@ void *stagingAcquire(size_t n, const char *call) {
 }
 
 void stagingRelease(void *p, size_t n) {
-  StagingPool &s = t_staging;
+  StagingPool &s = g_staging;
   int k = stagingClass(n);
   size_t b = (size_t)1 << k;
-  s.used[k] = ++s.tick;
-  // p fits only if this class's unused buffers leave room for it
-  if (b * (s.unused[k].size() + 1) > kStagingKeep) {
-    deviceOps()->freePinned(p);
-    return;
+  std::vector<void *> drop; // freed after the lock
+  {
+    std::lock_guard<std::mutex> g(s.lock);
+    s.used[k] = ++s.tick;
+    // p fits only if this class's unused buffers leave room for it
+    if (b * (s.unused[k].size() + 1) > kStagingKeep) {
+      drop.push_back(p);
+    } else {
+      // free the other classes' unused buffers, least recently used first
+      while (s.kept + b > kStagingKeep) {
+        int j = -1;
+        for (int i = kStagingMinClass; i < 64; i++)
+          if (i != k && !s.unused[i].empty() &&
+              (j < 0 || s.used[i] < s.used[j]))
+            j = i;
+        drop.push_back(s.unused[j].back());
+        s.unused[j].pop_back();
+        s.kept -= (size_t)1 << j;
+      }
+      s.unused[k].push_back(p);
+      s.kept += b;
+    }
   }
-  // free the other classes' unused buffers, least recently used class first
-  while (s.kept + b > kStagingKeep) {
-    int j = -1;
-    for (int i = kStagingMinClass; i < 64; i++)
-      if (i != k && !s.unused[i].empty() && (j < 0 || s.used[i] < s.used[j]))
-        j = i;
-    deviceOps()->freePinned(s.unused[j].back());
-    s.unused[j].pop_back();
-    s.kept -= (size_t)1 << j;
-  }
-  s.unused[k].push_back(p);
-  s.kept += b;
+  for (void *q : drop) deviceOps()->freePinned(q);
 }
 
 } // namespace cmi_region

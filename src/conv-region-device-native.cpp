@@ -381,12 +381,14 @@ int nativeAllocationId(const void *p, uint64_t *id) {
   return 0;
 }
 
+// Portable: page-locked for every device of the process, since its PEs,
+// on any device, share the staging pool.
 void *nativeAllocPinned(size_t n) {
   void *p = nullptr;
 #if CMK_CUDA
-  if (cudaMallocHost(&p, n) != cudaSuccess) {
+  if (cudaHostAlloc(&p, n, cudaHostAllocPortable) != cudaSuccess) {
 #else
-  if (hipHostMalloc(&p, n, hipHostMallocDefault) != hipSuccess) {
+  if (hipHostMalloc(&p, n, hipHostMallocPortable) != hipSuccess) {
 #endif
     (void)GPU(GetLastError)();
     return nullptr;

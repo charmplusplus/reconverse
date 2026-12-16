@@ -919,26 +919,32 @@ copied in the handler, as for a host get. The caller's stream is not used
 after the call, so it needs to exist only until the batch closes, as on
 every other path.
 
-**Pinned buffers.** Each PE keeps its own pool (`stagingAcquire`,
-`stagingRelease` in `conv-region-device.cpp`), by power-of-two size class
-from 4 KiB; a buffer is taken and given back on the same PE (the origin's
-put, the owner's arrival and reply, the reader's reply). A released buffer
-is kept if the PE's unused buffers, it included, stay within 64 MiB; to make
-room, the unused buffers of the other classes are freed, the class least
-recently taken or given back first; a buffer that does not fit even then is
-freed (`freePinned`). So a workload whose buffers in use at once fit in
-64 MiB allocates and frees nothing once it has run a round, also after its
-sizes change (`staging_pool` checks both). One that needs more at once (for
-example three 24 MiB transfers, which take three 32 MiB buffers), and every
-transfer above 64 MiB, allocates and frees pinned memory each time, and
-`cudaFreeHost` synchronizes the device. There is no budget for buffers
+**Pinned buffers.** The process keeps one pool (`stagingAcquire`,
+`stagingRelease` in `conv-region-device.cpp`), shared by its PEs under a
+lock (staging is not a hot path; `allocPinned` and `freePinned` run outside
+it), by power-of-two size class from 4 KiB (decision Q109). A released
+buffer is kept if the process's unused buffers, it included, stay within
+64 MiB, with no option to change that; to make room, the unused buffers of
+the other classes are freed, the class least recently taken or given back
+first; a buffer that does not fit even then is freed (`freePinned`). So
+idle pinned memory is at most 64 MiB per process, and a workload whose
+buffers in use at once fit in 64 MiB allocates and frees nothing once it
+has run a round, also after its sizes change or another PE of the process
+takes over (`staging_pool` checks these with two origin PEs of one
+process). The pinned memory must be usable by every device of the process,
+since a buffer one PE released may serve a copy of another PE's device:
+the native table allocates it portable (`cudaHostAlloc` with
+`cudaHostAllocPortable`, `hipHostMalloc` with `hipHostMallocPortable`).
+One that needs more at once (for example three 24 MiB transfers, which take
+three 32 MiB buffers), and every transfer above 64 MiB, allocates and frees
+pinned memory each time, and `cudaFreeHost` synchronizes the device. There is no budget for buffers
 in use: as with a put message, which holds its bytes in host memory too,
 the application's puts in flight bound them. A message holds at most
 `INT_MAX` bytes, so a staged put or get larger than that aborts, as a host
 one through a message does.
 
-**Tables.** The native table's `allocPinned` is `cudaMallocHost` or
-`hipHostMalloc`; `runtimeStream` makes one non-blocking stream per PE and
+**Tables.** The native table's `allocPinned` is portable `cudaHostAlloc`
+or `hipHostMalloc`; `runtimeStream` makes one non-blocking stream per PE and
 device on first use, and its `copyAsync` returns that device for it (the
 NULL-stream rule of CUDA before 12.8 does not apply). The mock's pinned
 memory is `malloc` (not device memory), and its runtime streams are one
@@ -1059,9 +1065,11 @@ mock's device memory is host memory, a put message copied straight into
 the region would pass every byte check, so each staged run checks at the
 end that one copy into a pinned buffer at each origin matches one out of
 one at the owner per staged put (and the reverse for gets), that at least
-one happened, and that runs on other paths made none. `staging_pool` puts
-three 24 MiB pieces in one handler and checks that the origin's process
-frees exactly one pinned buffer (two kept: 64 MiB); `no_stage_ops` (the
+one happened, and that runs on other paths made none. `staging_pool` has two
+origin PEs of one process take turns putting three pieces from one handler
+(24 MiB, then 12 MiB) and checks each process's pinned allocations and
+frees after every round: one buffer of three freed at 64 MiB kept, the
+other PE reusing the two kept, and the size change freeing them; `no_stage_ops` (the
 origins' tables without the staging members) checks the refusal and its
 notice, `no_stage_ops_owner` the owner's abort under `+nordma` and, through
 the network, that a 0-byte put still lands. `sequence` writes the origin's
