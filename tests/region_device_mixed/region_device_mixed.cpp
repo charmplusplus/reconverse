@@ -115,8 +115,11 @@
                ahead on the other paths; host memory with a stream goes
                ahead
     staging_pool  one origin puts three 24 MiB pieces in one handler: staged,
-               its process allocates three pinned buffers, keeps two (64 MiB
-               of unused buffers per PE) and frees the third
+               each process allocates three pinned buffers, keeps two (64 MiB
+               of unused buffers per PE) and frees the third; then three
+               rounds of three 12 MiB pieces: the first allocates three and
+               frees the two kept buffers to keep them, the next two
+               allocate and free nothing
     freed_in_flight  two processes through the network, ends in CmiAbort:
                one origin frees a device source while its put is in flight
                and puts from an allocation over the same address
@@ -283,6 +286,12 @@ static void wOnComplete(void *st, int dev, void (*fn)(void *), void *arg) {
            "device %d", d, dev);
   if (t_hold) t_held.push_back({st, dev, fn, arg});
   else g_base->onComplete(st, dev, fn, arg);
+}
+// Gives this PE's held completions to the table, and stops holding.
+static void releaseHeld() {
+  t_hold = false;
+  for (const Held &h : t_held) g_base->onComplete(h.stream, h.dev, h.fn, h.arg);
+  t_held.clear();
 }
 
 // ------------------------------------------------------------ helpers
@@ -1208,9 +1217,7 @@ void on(Msg *m) {
     else sendOp(lastPe(), OP_RELEASE);
     break;
   case OP_RELEASE: // origin
-    t_hold = false;
-    for (const Held &h : t_held) g_base->onComplete(h.stream, h.dev, h.fn, h.arg);
-    t_held.clear();
+    releaseHeld();
     break;
   case OP_CHECKMAP: // origin, once the destroy has completed
     if (CmiRegionDeviceIpcMappings() != 0)
@@ -1813,53 +1820,86 @@ void start() {
 
 // ------------------------------------------------------------ staging_pool
 namespace pool {
-// The origin (last PE) puts three 24 MiB pieces of one device region in one
-// handler, into counter N = 3, and checks its process's pinned frees once
-// their local counters have fired: staged, the three pinned buffers (32 MiB
-// each) are allocated at the calls and released at one batch's completion,
-// two kept (64 MiB of unused buffers per PE) and the third freed; none on
-// any other path. The owner checks every byte. The region is on the device
-// that is not current on the owner's PE (with two), so the owner's copies
-// run on that device's runtime stream.
-const size_t kBytes = (size_t)24 << 20;
+// The origin (last PE) puts three pieces of one device region in one
+// handler each round, into counter N = 3. Round 0: 24 MiB pieces; staged,
+// each process takes three 32 MiB pinned buffers, keeps two (64 MiB of
+// unused buffers per PE) and frees the third. Rounds 1 to 3: 12 MiB pieces
+// (16 MiB buffers); round 1 takes three and frees the two 32 MiB buffers
+// to keep them, and rounds 2 and 3 allocate and free nothing. Checked in
+// the origin's process once a round's local counters have fired, and in
+// the owner's at each firing; the owner holds its copies' completions until
+// the round's three copies are issued, so that it takes three buffers at
+// once too. None on any other path. The owner checks every byte. The region
+// is on the device that is not current on the owner's PE (with two), so the
+// owner's copies run on that device's runtime stream.
+const int kRounds = 4;
+size_t bytes(int round) { return (size_t)(round == 0 ? 24 : 12) << 20; }
 CmiRegion r;
 CmiCounter c;
 void *mem;
-int dones;
+int dones, fired, nextRound;
+bool staged() { return g_expect == EXPECT_STAGED; }
 void destroyed(void *) {
-  if (++dones == 2) finish("three 24 MiB puts from one handler");
+  if (++dones == 2)
+    finish("three 24 MiB puts from one handler, then three rounds of three "
+           "12 MiB puts");
 }
-void onRound(void *, CmiCounter) {
+// this process's pinned allocations and frees once round `round` is done
+void checkPool(int round, const char *who) {
+  int allocs = !staged() ? 0 : round == 0 ? 3 : 6;
+  int frees = !staged() ? 0 : round == 0 ? 1 : 3;
+  if (g_pinnedAllocs.load() != allocs || g_pinnedFrees.load() != frees)
+    fail("the %s's process after round %d: %d pinned buffers allocated and "
+         "%d freed, expected %d and %d", who, round, g_pinnedAllocs.load(),
+         g_pinnedFrees.load(), allocs, frees);
+}
+// owner: hold the completions of round `round`'s three copies until all
+// three are issued
+bool copiesIssued() { return g_stagedOut.load() >= 3 * (nextRound + 1); }
+void holdRound(int round) {
+  if (!staged()) return;
+  nextRound = round;
+  t_hold = true;
+  waitUntil(copiesIssued, releaseHeld);
+}
+void putRound(int round) { // origin
+  size_t n = bytes(round);
   for (int i = 0; i < 3; i++)
-    expectBytes((char *)mem + i * kBytes, true, i, 1, kBytes, "a piece");
-  sendOp(lastPe(), OP_FINISH);
+    fillDev((char *)t_o.src + i * n, round * 3 + i, 1, n);
+  for (int i = 0; i < 3; i++)
+    if (CmiPut(t_o.att, i * n, (char *)t_o.src + i * n, n, nullptr,
+               localCounter(), myStream()) != CMI_REGION_OK)
+      fail("staging_pool needs a device path");
+}
+void onRound(void *, CmiCounter) { // owner
+  int round = fired++;
+  size_t n = bytes(round);
+  for (int i = 0; i < 3; i++)
+    expectBytes((char *)mem + i * n, true, round * 3 + i, 1, n, "a piece");
+  checkPool(round, "owner");
+  if (round + 1 < kRounds) holdRound(round + 1);
+  sendOp(lastPe(), OP_ROUND, round + 1);
 }
 void on(Msg *m) {
   switch (m->op) {
   case OP_START: // origin
     t_o.att = CmiAttachTarget(&m->t);
     t_o.able = true;
-    t_o.src = devAlloc(3 * kBytes);
-    for (int i = 0; i < 3; i++)
-      fillDev((char *)t_o.src + i * kBytes, i, 1, kBytes);
-    for (int i = 0; i < 3; i++)
-      if (CmiPut(t_o.att, i * kBytes, (char *)t_o.src + i * kBytes, kBytes,
-                 nullptr, localCounter(), myStream()) != CMI_REGION_OK)
-        fail("staging_pool needs a device path");
+    t_o.src = devAlloc(3 * bytes(0));
+    putRound(0);
     t_o.path = myPath(true);
     checkPath(true);
     break;
-  case OP_FINISH: // origin: the owner checked the pieces
-    goWhenFired(3);
+  case OP_ROUND: // origin: the owner checked round m->round - 1
+    nextRound = m->round;
+    goWhenFired(3 * m->round);
     break;
-  case OP_GO: { // origin: the three locals fired
-    int want = t_o.path == PATH_STAGED ? 1 : 0;
-    if (g_pinnedFrees.load() != want)
-      fail("%d pinned buffers freed through %s, expected %d",
-           g_pinnedFrees.load(), pathName(t_o.path), want);
-    CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DETACHED); }, nullptr);
+  case OP_GO: // origin: the round's three locals fired
+    checkPool(nextRound - 1, "origin");
+    if (nextRound < kRounds) putRound(nextRound);
+    else CmiDetachTarget(t_o.att, [](void *) { sendOp(0, OP_DETACHED); },
+                         nullptr);
     break;
-  }
   case OP_DETACHED: // owner
     CmiRegionDestroy(r, 0, destroyed, nullptr);
     CmiCounterDestroy(c, 0, destroyed, nullptr);
@@ -1867,9 +1907,11 @@ void on(Msg *m) {
   }
 }
 void start() {
-  mem = CmiRegionAlloc(3 * kBytes, CMI_MEM_DEVICE, (t_dev + 1) % g_devices, 0,
-                       &r);
-  c = CmiCounterCreate(3, CmiCounterActionFn(onRound, nullptr), 0);
+  mem = CmiRegionAlloc(3 * bytes(0), CMI_MEM_DEVICE, (t_dev + 1) % g_devices,
+                       0, &r);
+  c = CmiCounterCreate(3, CmiCounterActionFn(onRound, nullptr),
+                       CMI_COUNTER_AUTO_REARM);
+  holdRound(0);
   Msg *m = newMsg(OP_START);
   m->t = CmiTargetMake(r, CMI_PIECE_ALL, c);
   send(lastPe(), m);

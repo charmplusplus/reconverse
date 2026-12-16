@@ -923,9 +923,15 @@ every other path.
 `stagingRelease` in `conv-region-device.cpp`), by power-of-two size class
 from 4 KiB; a buffer is taken and given back on the same PE (the origin's
 put, the owner's arrival and reply, the reader's reply). A released buffer
-is kept while the PE keeps at most 64 MiB of unused buffers, and freed
-otherwise (`freePinned`; `cudaFreeHost` synchronizes the device, so the
-steady state allocates and frees nothing). There is no budget for buffers
+is kept if the PE's unused buffers, it included, stay within 64 MiB; to make
+room, the unused buffers of the other classes are freed, the class least
+recently taken or given back first; a buffer that does not fit even then is
+freed (`freePinned`). So a workload whose buffers in use at once fit in
+64 MiB allocates and frees nothing once it has run a round, also after its
+sizes change (`staging_pool` checks both). One that needs more at once (for
+example three 24 MiB transfers, which take three 32 MiB buffers), and every
+transfer above 64 MiB, allocates and frees pinned memory each time, and
+`cudaFreeHost` synchronizes the device. There is no budget for buffers
 in use: as with a put message, which holds its bytes in host memory too,
 the application's puts in flight bound them. A message holds at most
 `INT_MAX` bytes, so a staged put or get larger than that aborts, as a host
