@@ -212,13 +212,28 @@ struct DeviceCopy {
   // handle's peerLine, and the region's slot its peerSlot
   bool peer;
   uint8_t kind; // DeviceCopyKind
-  // kNetPut, kNetGet: the transfer's context (conv-region.cpp), which the
-  // completion issues and its network completion ends
+  // other kinds: the transfer's context (conv-region.cpp), which
+  // deviceEntryDone uses; handle and rec are null for the owner's entries
   void *net;
 };
 // What a batch entry's completion does: count a copy that has completed,
 // or issue a network transfer that waited for the stream (design 8.2 (c)).
-enum DeviceCopyKind : uint8_t { kDeviceCopy = 0, kNetPut = 1, kNetGet = 2 };
+// Staged transfers (deviceEntryDone): kStagedPut, the origin's copy into a
+// pinned buffer, then the put message; kStagedGet, the reader's wait for the
+// stream, then the get request; kStagedArrival, the owner's copy of a put
+// message into its device region; kStagedReply, the owner's copy out of its
+// device region, then the reply; kStagedGetDone, the reader's copy of the
+// reply into device memory.
+enum DeviceCopyKind : uint8_t {
+  kDeviceCopy = 0,
+  kNetPut,
+  kNetGet,
+  kStagedPut,
+  kStagedGet,
+  kStagedArrival,
+  kStagedReply,
+  kStagedGetDone
+};
 
 // Per-PE state, touched only by its PE.
 struct PeState {
@@ -272,16 +287,24 @@ const CmiDeviceOps *needDeviceOps(const char *call);
 // device, and one of 256, gets its completion recorded.
 void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c);
-// conv-region.cpp: issues a kNetPut or kNetGet entry's network transfer.
-void issueDeviceNetwork(const DeviceCopy &c);
-// Why device puts (gets) to t's region from another process cannot go
-// through the network, or null where they can: that needs a device region
-// registered with it, puts with signal (one-sided gets), and device
-// operations here with allocationBase and allocationId.
-const char *deviceNetworkRefusal(const CmiTarget &t, bool put);
-inline bool deviceNetworkPath(const CmiTarget &t, bool put = true) {
-  return deviceNetworkRefusal(t, put) == nullptr;
-}
+// conv-region.cpp: an entry of a kind other than kDeviceCopy, whose stream's
+// work has completed: issues a network transfer, sends a staged transfer's
+// message, or ends a staged transfer's copy.
+void deviceEntryDone(const DeviceCopy &c);
+// How device puts (gets) from this process to t's device region in another
+// process travel where they do not take the IPC path: a put with signal (a
+// one-sided get) through the network; staged through host memory where the
+// network has none (no one-sided transfers, no put with signal, or the
+// region not registered with it) and this process's operations have the
+// staging members; or not at all. *why, if not null, receives the reason
+// they do not take the network (kViaStaged, kViaNone), else null.
+enum DeviceVia : uint8_t { kViaNone, kViaNetwork, kViaStaged };
+DeviceVia deviceVia(const CmiTarget &t, bool put, const char **why = nullptr);
+// A pinned buffer of at least n bytes (allocPinned), from this PE's pool;
+// aborts if none can be allocated. stagingRelease gives it back, on the
+// same PE, with the same n.
+void *stagingAcquire(size_t n, const char *call);
+void stagingRelease(void *p, size_t n);
 // conv-region.cpp: a device copy's region and counter at its completion,
 // checked against the target's generations in every build; peerSlot is the
 // region's slot in a host peer's area for a peer copy, else null.
@@ -304,7 +327,7 @@ char *ipcMapped(const IpcMapping *m);
 struct SourceReg;
 // For a device put's source or a device get's destination [p, p + bytes),
 // bytes > 0, through the network; the installed operations have
-// allocationBase and allocationId (deviceNetworkPath). *reg receives the
+// allocationBase and allocationId (deviceVia). *reg receives the
 // registration of the allocation holding it, made on a miss, its in-flight
 // count raised, and *mr its mr. Where there is none (allocationId or
 // allocationBase fails, or the range runs past the allocation): host
