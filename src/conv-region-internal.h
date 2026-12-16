@@ -295,9 +295,9 @@ void deviceEntryDone(const DeviceCopy &c);
 // How device puts (gets) from this process to t's device region in another
 // process travel where they do not take the IPC path: a put with signal (a
 // one-sided get) through the network; staged through host memory where the
-// network has none (no one-sided transfers, no put with signal, or the
-// region not registered with it) and this process's operations have the
-// staging members; or not at all. *why, if not null, receives the reason
+// network has none (no one-sided transfers, or no put with signal for a
+// put) and this process's operations have the staging members; or not at
+// all. *why, if not null, receives the reason
 // they do not take the network (kViaStaged, kViaNone), else null.
 enum DeviceVia : uint8_t { kViaNone, kViaNetwork, kViaStaged };
 DeviceVia deviceVia(const CmiTarget &t, bool put, const char **why = nullptr);

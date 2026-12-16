@@ -2546,7 +2546,7 @@ void cmi_region::deviceEntryDone(const DeviceCopy &c) {
 DeviceVia cmi_region::deviceVia(const CmiTarget &t, bool put,
                                 const char **why) {
   // the network's reasons, alone and with no staging members
-  static const char *const kNet[3][2] = {
+  static const char *const kNet[2][2] = {
       {"the network has no one-sided transfers",
        "the network has no one-sided transfers, and this process's device "
        "operations have no allocPinned, freePinned or runtimeStream, which "
@@ -2554,18 +2554,11 @@ DeviceVia cmi_region::deviceVia(const CmiTarget &t, bool put,
       {"the network has no put with signal",
        "the network has no put with signal, and this process's device "
        "operations have no allocPinned, freePinned or runtimeStream, which "
-       "staging through host memory needs"},
-      {"the region is not registered with the network",
-       "the region is not registered with the network, and this process's "
-       "device operations have no allocPinned, freePinned or runtimeStream, "
-       "which staging through host memory needs"}};
+       "staging through host memory needs"}};
   const char *w = nullptr;
   DeviceVia v = kViaNone;
   const CmiDeviceOps *ops = deviceOps();
-  int net = !g_useRma                     ? 0
-            : put && !g_usePutSignal      ? 1
-            : !(t.flags & kTargetHasRkey) ? 2
-                                          : -1;
+  int net = !g_useRma ? 0 : put && !g_usePutSignal ? 1 : -1;
   if (t.memKind != CMI_MEM_DEVICE) {
     w = "the region is host memory";
   } else if (ops == nullptr) {
@@ -2579,6 +2572,9 @@ DeviceVia cmi_region::deviceVia(const CmiTarget &t, bool put,
     w = "this process's device operations have no allocationBase or "
         "allocationId, which register device memory with the network";
   } else {
+    // with one-sided transfers every region is registered when there is
+    // another process (CmiRegionCreate), so its target has an rkey
+    CmiAssert(t.flags & kTargetHasRkey);
     v = kViaNetwork;
   }
   if (why != nullptr) *why = w;
