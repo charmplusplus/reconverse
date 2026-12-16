@@ -997,16 +997,17 @@ int CommBackendLCI::registerPutSignalKind(PutSignalHandler handler, void *ctx,
 // Its local completion means only that the source may be reused: LCI's write
 // with immediate data asks for FI_DELIVERY_COMPLETE up to f54e1d8 and not
 // since LCI #247, and nothing here relies on more than source reuse.
-// Where the provider has none (cxi without FI_CXI_ENABLE_WRITEDATA), LCI
-// posts a plain write and, once it completes, a zero-length message with the
-// same immediate data. That write asks for FI_DELIVERY_COMPLETE, which cxi
-// honours (its completion follows a flushing read at the target, so the data
-// is visible), and that is what orders the message behind the data. But a
-// write small enough to inject (64 bytes, LCI's default inject limit) has no
-// completion to wait for, and LCI sends its message right away
-// (post_putImms_fallback); cxi does not order a send after a write
-// (FI_ORDER_SAW is not among its orderings), so the signal could arrive
-// first. Asking for network completion keeps LCI from injecting there.
+// Where the provider has none (cxi without FI_CXI_ENABLE_WRITEDATA or with a
+// libfabric older than 2.7), LCI posts a plain write and, once it completes,
+// a zero-length message with the same immediate data. That write asks for
+// FI_DELIVERY_COMPLETE, which cxi honours (its completion follows a flushing
+// read at the target, so the data is visible), and that is what orders the
+// message behind the data. But a write small enough to inject (64 bytes,
+// LCI's default inject limit) has no completion to wait for, and LCI sends
+// its message right away (post_putImms_fallback); cxi does not order a send
+// after a write (FI_ORDER_SAW is not among its orderings), so the signal
+// could arrive first. Asking for network completion keeps LCI from injecting
+// there.
 void CommBackendLCI::issueRputSignal(int rank, const void *local_buf,
                                      size_t size, mr_t local_mr,
                                      uintptr_t remote_disp, void *rmr,

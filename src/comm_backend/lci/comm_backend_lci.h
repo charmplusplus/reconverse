@@ -31,11 +31,11 @@ struct alignas(CMI_CACHE_LINE_SIZE) DeviceMRCalls {
 struct AllocatorLCI : lci::allocator_base_t {
   // LCI asks for 0 bytes for a message without payload, which is what carries
   // the signal where LCI emulates a put with signal: the write, then a
-  // zero-length message (cxi without FI_CXI_ENABLE_WRITEDATA, and
-  // +lci_put_signal_emulate). CmiAlloc refuses 0 bytes: it prints "CmiAlloc:
-  // size <= 0" and returns NULL, once per signal. Such a request gets a
-  // shared empty buffer instead, which nothing writes (LCI copies 0 bytes
-  // into it) and deallocate ignores.
+  // zero-length message (cxi without FI_CXI_ENABLE_WRITEDATA or with a
+  // libfabric older than 2.7, and +lci_put_signal_emulate). CmiAlloc refuses
+  // 0 bytes: it prints "CmiAlloc: size <= 0" and returns NULL, once per
+  // signal. Such a request gets a shared empty buffer instead, which nothing
+  // writes (LCI copies 0 bytes into it) and deallocate ignores.
   static void *emptyBuffer() {
     static char empty[1];
     return empty;
