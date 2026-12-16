@@ -99,8 +99,8 @@ static_assert(sizeof(CounterLine) == CMI_CACHE_LINE_SIZE,
 // or the next region's once the destroy has completed), which an in-process
 // put or get checks against its target's. Where the process has the shared
 // counter area, the slots are there too, for host peers (design 5.1).
-// flush holds kSlotDevice for a device region, set by the owner PE at
-// CmiRegionCreate, and kSlotFlushPending once a network put without a
+// flush holds kSlotDevice for a device region where the device table has
+// flushRemoteWrites, set by the owner PE at CmiRegionCreate, and kSlotFlushPending once a network put without a
 // counter has written the region since the owner PE last flushed its device
 // for it (regionSignalHandler; CmiRegionLandedUncounted clears it).
 struct RegionSlot {

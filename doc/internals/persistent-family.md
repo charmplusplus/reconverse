@@ -77,7 +77,8 @@ to another process").
 
 Only atomics are written by more than one thread, or read by other
 threads while their owner writes them: the fields of a counter line, a
-region slot's landed count and generation, the heads of the fired lists, an
+region slot's landed count, generation and flush word, the heads of the
+fired lists, an
 attachment's contribution count and in-flight count, and a registration's
 state and in-flight count. Everything else has one writer,
 which is why the owner's calls (`CmiRegionCreate`, `CmiRegionAddPiece`,
@@ -1075,8 +1076,9 @@ signalled after that put. The mechanism:
   the header says so. Flushing when the in-flight count drops to 0 is left
   for the origin's migration (G5).
   A put without a counter sets no counter's bit. Its region slot's `flush`
-  word holds `kSlotDevice` for a device region (set by the owner PE at
-  `CmiRegionCreate`) and `kSlotFlushPending`, which `regionSignalHandler`
+  word holds `kSlotDevice` for a device region where the table has
+  `flushRemoteWrites` (set by the owner PE at `CmiRegionCreate`, as
+  `CmiTargetMake` sets `devMask`) and `kSlotFlushPending`, which `regionSignalHandler`
   sets (a release `fetch_or`) before it raises the slot's landed count.
   `CmiRegionLandedUncounted` loads the count (acquire), then, if the flag
   is set, clears it (`fetch_and`) and calls `flushRemoteWrites` for the
@@ -1645,3 +1647,9 @@ as within a process.
 The hook is called from the scheduler and from completion callbacks at poll
 time, on any PE of the process; it must be installed before the first
 contribution, or created and processed never balance.
+For a device region, quiescence flushes nothing: after it, and before
+device work uses the data, the owner calls `CmiRegionLandedUncounted` for
+puts without a counter, or `CmiCounterLanded` for a counter (see "The
+GPUDirect flush"); a `CmiCounterValue` that returns 0 or less on a counter
+with no action also flushes, and a counter with an action is flushed at its
+firing.

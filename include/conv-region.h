@@ -508,7 +508,11 @@ CmiCounter CmiCounterCreateFrom(const CmiCounterState *s,
    data is in place at its completion; the detach notice waits for it. When the owner must know
    during the run, give the target a counter: one with no action costs the
    same, one atomic decrement where the put lands, and CmiCounterValue
-   shows it. */
+   shows it. For a device region, quiescence flushes nothing: after it, and
+   before device work uses the data, the owner calls
+   CmiRegionLandedUncounted (puts without a counter) or CmiCounterLanded (a
+   counter); a CmiCounterValue that returns 0 or less flushes a counter with
+   no action, and a counter with an action is flushed at its firing. */
 CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c);
 
 /* Origins (any PE). An attachment is one origin's handle on a target; the
@@ -828,7 +832,8 @@ typedef struct CmiDeviceOps {
   void *(*ipcOpen)(const void *handle64);
   /* unmaps a base ipcOpen returned; it may run on another PE of the process
      than the open did, whose current device may differ, so a table whose
-     runtime needs the opening device current makes it current itself */
+     runtime needs it makes current the device that was current when the
+     mapping was opened (CmiDeviceOpsNative records it at the open) */
   void (*ipcClose)(void *mappedBase);
   /* a 64-bit key of device dev, equal in every process that sees the
      device (a hash of its UUID), and unequal between devices; 0 if
@@ -842,8 +847,11 @@ typedef struct CmiDeviceOps {
      owns a counter whose round counted such writes (puts into a device
      region, or a get into device memory with that counter as local):
      before the counter's action runs (see "Device memory" above), when
-     CmiCounterValue finds a counter with no action complete, and in
-     CmiCounterMove; and in the destroy of a device region. dev need not be
+     CmiCounterValue finds a counter with no action complete, in
+     CmiCounterLanded, and in CmiCounterMove; on the PE that owns a device
+     region, in CmiRegionLandedUncounted when network puts without a counter
+     have landed in it, and in the destroy of a device region registered
+     with the network. dev need not be
      the calling PE's current device: the member makes dev current for the
      flush and restores the previous one. Optional: NULL where no flush is
      needed */
