@@ -934,7 +934,6 @@ const CmiDeviceOps *stagingOpsAt(int fromPe, const char *call) {
 // a batch entry of kind kind (deviceEntryDone).
 void ownerStagedCopy(const CmiDeviceOps *ops, const CmiRegionRec *r,
                      void *dst, const void *src, StagedOwner *s, uint8_t kind) {
-  qdCount(1, 0); // the batch entry
   DeviceCopy c{};
   c.put = kind == kStagedArrival;
   c.kind = kind;
@@ -1054,7 +1053,6 @@ void getReplyHandler(void *vmsg) {
     ctx->bounce = stagingAcquire(m->bytes, "CmiGet");
     memcpy(ctx->bounce, m + 1, m->bytes);
     CmiFree(m);
-    qdCount(1, 0); // the batch entry
     DeviceCopy c{};
     c.kind = kStagedGetDone;
     c.net = ctx;
@@ -2102,7 +2100,6 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
     if (hasCounter) L = liveLine(a, counted(a), call);
   }
   qdIssued(t, hasCounter, local, peer);
-  qdCount(1, 0);
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
   deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put, peer});
 }
@@ -2138,7 +2135,6 @@ int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
     return CMI_REGION_OK;
   }
   showPath(staged ? kPathPutDeviceStaged : kPathPutDeviceSignal, bytes, t);
-  qdCount(1, 0); // the batch entry, processed at the batch's completion
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
   DeviceCopy c{};
   c.local = local;
@@ -2184,7 +2180,6 @@ int getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
   showPath(staged ? kPathGetDeviceStaged : kPathGetDeviceRdma, bytes, t);
   qdCount(1, 0); // the get
   qdIssued(t, false, local);
-  qdCount(1, 0); // the batch entry
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
   DeviceCopy c{};
   c.local = local;

@@ -149,6 +149,7 @@ const CmiDeviceOps *needDeviceOps(const char *call) {
 
 void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c) {
+  qdCount(1, 0); // the batch entry, processed at the batch's completion
   const CmiDeviceOps *ops = deviceOps();
   // called for 0 bytes too: the table returns the stream's device
   int dev = ops->copyAsync(dst, src, bytes, stream);
