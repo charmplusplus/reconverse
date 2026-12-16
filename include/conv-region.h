@@ -721,6 +721,9 @@ typedef struct CmiDeviceOps {
   /* maps the allocation of handle64, exported by another process, on the
      calling PE's current device; its base in this process, or NULL */
   void *(*ipcOpen)(const void *handle64);
+  /* unmaps a base ipcOpen returned; it may run on another PE of the process
+     than the open did, whose current device may differ, so a table whose
+     runtime needs the opening device current makes it current itself */
   void (*ipcClose)(void *mappedBase);
   /* a 64-bit key of device dev, equal in every process that sees the
      device (a hash of its UUID), and unequal between devices; 0 if
