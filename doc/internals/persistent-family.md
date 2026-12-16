@@ -74,7 +74,8 @@ to another process").
 
 Only atomics are written by more than one thread, or read by other
 threads while their owner writes them: the fields of a counter line, a
-region slot's landed count and generation, the heads of the fired lists, an
+region slot's landed count, generation and flush word, the heads of the
+fired lists, an
 attachment's contribution count and in-flight count, and a registration's
 state and in-flight count. Everything else has one writer,
 which is why the owner's calls (`CmiRegionCreate`, `CmiRegionAddPiece`,
