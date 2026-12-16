@@ -451,7 +451,9 @@ void deviceNodeInit(char **argv) {
 // memory comes from its region arena; a handle names an arena range, and an
 // open maps the owner's arena (conv-region-shm.cpp) and records the range as
 // device memory here. Memory outside the arena has no handle, as VMM memory
-// has no legacy CUDA handle.
+// has no legacy CUDA handle. The last allocation freed outside the arena is
+// kept, and the next allocation of its size returns it, as a device
+// allocator's cache would: a test can allocate over a freed address.
 
 namespace {
 
@@ -467,6 +469,8 @@ struct MockAlloc {
 std::mutex g_mockLock;
 std::map<uintptr_t, MockAlloc> g_mockAllocs; // by base
 uint64_t g_mockSerial = 0;
+void *g_mockFreed = nullptr; // the last block freed outside the arena
+size_t g_mockFreedBytes = 0;
 
 constexpr uint32_t kMockIpcMagic = 0x4350494du; // "MIPC"
 struct MockIpcHandle {
@@ -520,9 +524,13 @@ void *mockAllocDevice(size_t n, int dev) {
   if (dev < 0 || dev >= kMockDevices || n == 0) return nullptr;
   void *p = hostPeers() ? arenaAlloc(n) : nullptr;
   bool inArena = p != nullptr;
+  std::lock_guard<std::mutex> g(g_mockLock);
+  if (p == nullptr && g_mockFreed != nullptr && g_mockFreedBytes == n) {
+    p = g_mockFreed;
+    g_mockFreed = nullptr;
+  }
   if (p == nullptr) p = malloc(n);
   if (p == nullptr) return nullptr;
-  std::lock_guard<std::mutex> g(g_mockLock);
   g_mockAllocs[(uintptr_t)p] = MockAlloc{n, dev, inArena, ++g_mockSerial, 0};
   return p;
 }
@@ -530,6 +538,7 @@ void *mockAllocDevice(size_t n, int dev) {
 void mockFreeDevice(void *p) {
   size_t bytes = 0;
   bool inArena = false;
+  void *release = p;
   {
     std::lock_guard<std::mutex> g(g_mockLock);
     auto it = g_mockAllocs.find((uintptr_t)p);
@@ -537,10 +546,15 @@ void mockFreeDevice(void *p) {
       bytes = it->second.bytes;
       inArena = it->second.inArena;
       g_mockAllocs.erase(it);
+      if (!inArena) {
+        release = g_mockFreed;
+        g_mockFreed = p;
+        g_mockFreedBytes = bytes;
+      }
     }
   }
   if (inArena) arenaFree(p, bytes);
-  else free(p);
+  else free(release);
 }
 
 int mockPoll(void) {
