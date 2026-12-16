@@ -52,7 +52,11 @@ static int reg_and_put_handler_idx;
 static int reg_and_get_handler_idx;
 static int put_signal_msg_handler_idx;
 
-// Invoked when this PE has to deregister the local memory
+// Invoked when this PE has to deregister the local memory. A buffer that is
+// not registered is not deregistered, and the acknowledgement is raised as for
+// one that is: Charm++'s entry-method completion asks for this by the buffer's
+// deregMode alone, and an unregistered buffer reaches it when a zero-length
+// transfer completed at the call (CmiIssueRget), with no registration made.
 static void remoteDeregHandler(ConverseRdmaMsg *deregMsg) {
   NcpyOperationInfo *ncpyOpInfo = reinterpret_cast<NcpyOperationInfo *>(
       reinterpret_cast<char *>(deregMsg) + sizeof(ConverseRdmaMsg));
@@ -67,9 +71,10 @@ static void remoteDeregHandler(ConverseRdmaMsg *deregMsg) {
   // Compare by node, not PE: in SMP the buffer's owning PE need not be the PE
   // that happens to run this handler.
   if (CmiMyNode() == CmiNodeOf(ncpyOpInfo->srcPe)) {
-    CmiDeregisterMem(ncpyOpInfo->srcPtr,
-                     ncpyOpInfo->srcLayerInfo + CmiGetRdmaCommonInfoSize(),
-                     ncpyOpInfo->srcPe, ncpyOpInfo->srcRegMode);
+    if (ncpyOpInfo->isSrcRegistered)
+      CmiDeregisterMem(ncpyOpInfo->srcPtr,
+                       ncpyOpInfo->srcLayerInfo + CmiGetRdmaCommonInfoSize(),
+                       ncpyOpInfo->srcPe, ncpyOpInfo->srcRegMode);
     ncpyOpInfo->isSrcRegistered = 0;
     ncpyOpInfo->ackMode = CMK_SRC_ACK;
     // Downgrade opMode so the upper layer only invokes the source callback.
@@ -78,9 +83,10 @@ static void remoteDeregHandler(ConverseRdmaMsg *deregMsg) {
     // loop forever, and would leak an unmatched QdCreate on every pass.
     ncpyOpInfo->opMode = CMK_EM_API_SRC_ACK_INVOKE;
   } else if (CmiMyNode() == CmiNodeOf(ncpyOpInfo->destPe)) {
-    CmiDeregisterMem(ncpyOpInfo->destPtr,
-                     ncpyOpInfo->destLayerInfo + CmiGetRdmaCommonInfoSize(),
-                     ncpyOpInfo->destPe, ncpyOpInfo->destRegMode);
+    if (ncpyOpInfo->isDestRegistered)
+      CmiDeregisterMem(ncpyOpInfo->destPtr,
+                       ncpyOpInfo->destLayerInfo + CmiGetRdmaCommonInfoSize(),
+                       ncpyOpInfo->destPe, ncpyOpInfo->destRegMode);
     ncpyOpInfo->isDestRegistered = 0;
     ncpyOpInfo->ackMode = CMK_DEST_ACK;
     ncpyOpInfo->opMode = CMK_EM_API_DEST_ACK_INVOKE;

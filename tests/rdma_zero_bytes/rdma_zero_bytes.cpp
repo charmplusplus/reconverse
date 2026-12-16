@@ -17,6 +17,14 @@
 // must raise its signal on the peer once, and when every PE has finished, no
 // byte of any buffer may have changed.
 //
+// After operation 1's acknowledgement the test asks the source's process to
+// deregister the source (CmiInvokeRemoteDeregAckHandler), as Charm++'s
+// entry-method completion does for a CK_BUFFER_DEREG source whether or not it
+// is registered. The source was never registered, so nothing may be
+// deregistered: the request must come back once as a source acknowledgement,
+// and each process must still hold exactly the registrations of its PEs' two
+// registered buffers (CmiRegisteredBuffers()).
+//
 // Usage: <launcher> -n 2 ./rdma_zero_bytes +pe 2R
 #include "conv-rdma.h"
 #include <converse.h>
@@ -53,7 +61,8 @@ struct SignalMsg {
   size_t size;
 };
 
-static int exchangeIdx, ackIdx, signalIdx, doneIdx, checkIdx, reportIdx;
+static int exchangeIdx, ackIdx, deregAckIdx, signalIdx, doneIdx, checkIdx,
+    reportIdx;
 static int kind = -1;
 
 CpvStaticDeclare(int, peer);
@@ -66,6 +75,7 @@ CpvStaticDeclare(CmiNcpyBuffer, dstRegH);
 CpvStaticDeclare(CmiNcpyBuffer, emptyH);
 CpvStaticDeclare(unsigned, acked); // bit op-1 for each ack received
 CpvStaticDeclare(int, signals);
+CpvStaticDeclare(int, deregAcks);
 CpvStaticDeclare(int, pesDone);
 CpvStaticDeclare(int, reports);
 
@@ -87,7 +97,8 @@ static void check(const char *what, const char *buf, size_t n) {
 }
 
 static void maybeDone() {
-  if (CpvAccess(acked) != (1u << kOps) - 1 || CpvAccess(signals) != 1)
+  if (CpvAccess(acked) != (1u << kOps) - 1 || CpvAccess(signals) != 1 ||
+      CpvAccess(deregAcks) != 1)
     return;
   void *done = CmiAlloc(CmiMsgHeaderSizeBytes);
   CmiSetHandler(done, doneIdx);
@@ -118,13 +129,31 @@ static void exchangeHandler(void *msg) {
   CmiRdmaPutRaw(empty, dstReg, 0);
 }
 
-// Runs where the operation completed; routes the ack to its initiator.
+// Runs where the operation completed; routes the ack to its initiator. For
+// operation 1 it then asks the source's process to deregister the source;
+// that request returns here, on the source, as CMK_EM_API_SRC_ACK_INVOKE.
 static void ncpyAckHandler(void *context) {
   NcpyOperationInfo *info = (NcpyOperationInfo *)context;
   AckMsg *m = (AckMsg *)CmiAlloc(sizeof(AckMsg));
-  CmiSetHandler(m, ackIdx);
   memcpy(&m->ack, info->srcAck, sizeof(Ack));
-  CmiSyncSendAndFree(m->ack.initiator, sizeof(AckMsg), m);
+  Ack ack = m->ack;
+  bool deregReturn = info->opMode == CMK_EM_API_SRC_ACK_INVOKE;
+  CmiSetHandler(m, deregReturn ? deregAckIdx : ackIdx);
+  CmiSyncSendAndFree(ack.initiator, sizeof(AckMsg), m);
+  if (!deregReturn && ack.op == 1)
+    CmiInvokeRemoteDeregAckHandler(info->srcPe, info);
+}
+
+static void deregAckHandler(void *msg) {
+  Ack ack = ((AckMsg *)msg)->ack;
+  CmiFree(msg);
+  if (ack.op != 1 || ack.initiator != CmiMyPe())
+    CmiAbort("rdma_zero_bytes: PE %d got a deregistration ack for op %d of "
+             "PE %d\n", CmiMyPe(), ack.op, ack.initiator);
+  if (++CpvAccess(deregAcks) > 1)
+    CmiAbort("rdma_zero_bytes: PE %d: the deregistration came back twice\n",
+             CmiMyPe());
+  maybeDone();
 }
 
 static void ackHandler(void *msg) {
@@ -177,6 +206,11 @@ static void checkHandler(void *msg) {
   CmiFree(msg);
   check("the buffers the peer used", CpvAccess(owned), 4 * kBytes);
   check("the buffer behind the empty handles", CpvAccess(local), kBytes);
+  long want = CmiUseCopyBasedRDMA ? 0 : 2L * CmiMyNodeSize();
+  if (CmiMyRank() == 0 && CmiRegisteredBuffers() != want)
+    CmiAbort("rdma_zero_bytes: process %d holds %ld registrations, expected "
+             "%ld: a buffer that was never registered was deregistered\n",
+             CmiMyNode(), CmiRegisteredBuffers(), want);
   void *r = CmiAlloc(CmiMsgHeaderSizeBytes);
   CmiSetHandler(r, reportIdx);
   CmiSyncSendAndFree(0, CmiMsgHeaderSizeBytes, r);
@@ -194,6 +228,7 @@ static void reportHandler(void *msg) {
 static void mymain(int argc, char **argv) {
   exchangeIdx = CmiRegisterHandler(exchangeHandler);
   ackIdx = CmiRegisterHandler(ackHandler);
+  deregAckIdx = CmiRegisterHandler(deregAckHandler);
   signalIdx = CmiRegisterHandler(signalArrived);
   doneIdx = CmiRegisterHandler(doneHandler);
   checkIdx = CmiRegisterHandler(checkHandler);
@@ -212,10 +247,12 @@ static void mymain(int argc, char **argv) {
   CpvInitialize(CmiNcpyBuffer, emptyH);
   CpvInitialize(unsigned, acked);
   CpvInitialize(int, signals);
+  CpvInitialize(int, deregAcks);
   CpvInitialize(int, pesDone);
   CpvInitialize(int, reports);
   CpvAccess(acked) = 0;
   CpvAccess(signals) = CpvAccess(pesDone) = CpvAccess(reports) = 0;
+  CpvAccess(deregAcks) = 0;
   CpvAccess(peer) = CmiNodeFirst(1 - CmiMyNode()) + CmiMyRank();
 
   char *owned = (char *)malloc(4 * kBytes);
