@@ -147,10 +147,10 @@ void emulatedSignalPutDone(lci::status_t status) {
 
 // What an mr_t from registerMemory() points to: the buffer, and one LCI
 // registration per device, each made the first time a transfer asks for that
-// device (getDeviceMR). A transfer reads one device's registration on each
-// side, the device the buffer's owner exported (see WireRMR), so registering
-// on every device up front cost +lci_ndevices registrations per buffer where
-// one or two were used.
+// device (getDeviceMR; none for a region of 0 bytes). A transfer reads one
+// device's registration on each side, the device the buffer's owner exported
+// (see WireRMR), so registering on every device up front cost +lci_ndevices
+// registrations per buffer where one or two were used.
 struct LazyMR {
   void *addr;
   size_t size;
@@ -1247,7 +1247,10 @@ size_t CommBackendLCI::getRMR(mr_t mr, void *addr, size_t size) {
       dev = 0;
     WireRMR w{};
     w.device_idx = dev;
-    w.rmr = lci::get_rmr(getDeviceMR(mr, dev));
+    // A region of 0 bytes has no registration, and its rmr stays zero.
+    lci::mr_t local = getDeviceMR(mr, dev);
+    if (!local.is_empty())
+      w.rmr = lci::get_rmr(local);
     std::memcpy(addr, &w, sizeof(w));
   }
   return sizeof(WireRMR);
@@ -1391,11 +1394,17 @@ public:
 // Registers the region on the device the first time it is asked for. Two
 // threads can ask at once, e.g. the initiators of two gets from one buffer:
 // both register, the first to publish wins, and the other releases its own.
+// A region of 0 bytes is registered on no device and gets the empty mr_t:
+// libfabric's efa provider refuses a registration of 0 bytes, and no transfer
+// reaches the backend with 0 bytes (CmiIssueRget, CmiIssueRput).
 lci::mr_t CommBackendLCI::getDeviceMR(mr_t mr, int device_idx) {
   if (mr == MR_NULL) {
     return lci::mr_t();
   }
   auto region = static_cast<LazyMR *>(mr);
+  if (region->size == 0) {
+    return lci::mr_t();
+  }
   std::atomic<lci::mr_impl_t *> &slot = region->slots[device_idx];
   lci::mr_impl_t *impl = slot.load(std::memory_order_acquire);
   if (impl == nullptr) {

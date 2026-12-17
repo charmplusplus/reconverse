@@ -12,10 +12,23 @@
 //   3. put of 0 bytes into an unregistered 16-byte destination
 //   4. put of 0 bytes into a registered 16-byte destination
 //   5. put with signal of 0 bytes into that registered destination
-//   6. CmiRdmaPutRaw of 0 bytes into it
-// Operations 1-5 must each raise exactly one acknowledgement, operation 5
+//   6. get into this PE's registered 0-byte buffer from the peer's registered
+//      16-byte source
+//   7. get into that 0-byte buffer from the peer's registered 0-byte buffer
+//   8. put from that 0-byte buffer into the peer's registered 0-byte buffer
+//   9. CmiRdmaPutRaw of 0 bytes into the registered 16-byte destination
+// Operations 1-8 must each raise exactly one acknowledgement, operation 5
 // must raise its signal on the peer once, and when every PE has finished, no
 // byte of any buffer may have changed.
+//
+// Each PE registers a 0-byte buffer with CmiSetRdmaBufferInfo (registerMem),
+// as Charm++'s zero-copy post API does for an empty destination. The LCI
+// backend registers such a region on no device (libfabric's efa provider
+// refuses a registration of 0 bytes); the test checks that the handle's
+// backend info does not name the buffer, as an LCI registration's rmr would
+// (the registered 16-byte source must name its own, as a control), that the
+// registration, its use in operations 6-8 and its deregistration complete,
+// and that CmiRegisteredBuffers() counts it.
 //
 // After operation 1's acknowledgement the test asks the source's process to
 // deregister the source (CmiInvokeRemoteDeregAckHandler), as Charm++'s
@@ -23,7 +36,9 @@
 // is registered. The source was never registered, so nothing may be
 // deregistered: the request must come back once as a source acknowledgement,
 // and each process must still hold exactly the registrations of its PEs' two
-// registered buffers (CmiRegisteredBuffers()).
+// registered 16-byte buffers and its registered 0-byte buffer
+// (CmiRegisteredBuffers()), and after each PE deregisters its 0-byte buffer,
+// only the two 16-byte buffers.
 //
 // Usage: <launcher> -n 2 ./rdma_zero_bytes +pe 2R
 #include "conv-rdma.h"
@@ -31,7 +46,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { kOps = 5, kBytes = 16, kSignal = 7 };
+enum { kOps = 8, kBytes = 16, kSignal = 7 };
 
 // Carried as the operation's ack. A get from an unregistered source completes
 // on the source's process when it is a real transfer, so the ack is routed
@@ -47,6 +62,7 @@ struct ExchangeMsg {
   CmiNcpyBuffer srcReg;        // 16 bytes, registered
   CmiNcpyBuffer dstUnreg;      // 16 bytes, unregistered
   CmiNcpyBuffer dstReg;        // 16 bytes, registered
+  CmiNcpyBuffer emptyReg;      // 0 bytes, registered
 };
 
 struct AckMsg {
@@ -62,7 +78,7 @@ struct SignalMsg {
 };
 
 static int exchangeIdx, ackIdx, deregAckIdx, signalIdx, doneIdx, checkIdx,
-    reportIdx;
+    reportIdx, countIdx, finalIdx;
 static int kind = -1;
 
 CpvStaticDeclare(int, peer);
@@ -73,11 +89,13 @@ CpvStaticDeclare(CmiNcpyBuffer, srcRegH);
 CpvStaticDeclare(CmiNcpyBuffer, dstUnregH);
 CpvStaticDeclare(CmiNcpyBuffer, dstRegH);
 CpvStaticDeclare(CmiNcpyBuffer, emptyH);
+CpvStaticDeclare(CmiNcpyBuffer, emptyRegH);
 CpvStaticDeclare(unsigned, acked); // bit op-1 for each ack received
 CpvStaticDeclare(int, signals);
 CpvStaticDeclare(int, deregAcks);
 CpvStaticDeclare(int, pesDone);
 CpvStaticDeclare(int, reports);
+CpvStaticDeclare(int, finals);
 
 static char pattern(int owner, size_t i) {
   return (char)((owner * 31 + i + 1) & 0xff);
@@ -109,12 +127,22 @@ static void exchangeHandler(void *msg) {
   ExchangeMsg *m = (ExchangeMsg *)msg;
   CmiNcpyBuffer srcEmptyUnreg = m->srcEmptyUnreg, srcReg = m->srcReg;
   CmiNcpyBuffer dstUnreg = m->dstUnreg, dstReg = m->dstReg;
+  CmiNcpyBuffer peerEmptyReg = m->emptyReg;
   CmiFree(msg);
   if (srcEmptyUnreg.isRegistered || dstUnreg.isRegistered ||
-      !srcReg.isRegistered || !dstReg.isRegistered)
+      !srcReg.isRegistered || !dstReg.isRegistered ||
+      !peerEmptyReg.isRegistered)
     CmiAbort("rdma_zero_bytes: the peer's handles are not registered as "
              "expected\n");
+  // Every PE registered its buffers before the barrier, and nothing is
+  // deregistered before checkHandler.
+  long want = CmiUseCopyBasedRDMA ? 0 : 3L * CmiMyNodeSize();
+  if (CmiMyRank() == 0 && CmiRegisteredBuffers() != want)
+    CmiAbort("rdma_zero_bytes: process %d holds %ld registrations, expected "
+             "%ld: two 16-byte buffers and one 0-byte buffer per PE\n",
+             CmiMyNode(), CmiRegisteredBuffers(), want);
   CmiNcpyBuffer &empty = CpvAccess(emptyH);
+  CmiNcpyBuffer &emptyReg = CpvAccess(emptyRegH);
   Ack a[kOps];
   for (int op = 0; op < kOps; op++)
     a[op] = Ack{op + 1, CmiMyPe()};
@@ -126,6 +154,9 @@ static void exchangeHandler(void *msg) {
       empty, dstReg, sizeof(Ack), (char *)&a[4], (char *)&a[4], -1,
       CMK_DIRECT_API, nullptr);
   CmiIssueRputSignal(info, CpvAccess(peer), kind, kSignal);
+  emptyReg.rdmaGet(srcReg, sizeof(Ack), (char *)&a[5], (char *)&a[5]);
+  emptyReg.rdmaGet(peerEmptyReg, sizeof(Ack), (char *)&a[6], (char *)&a[6]);
+  emptyReg.rdmaPut(peerEmptyReg, sizeof(Ack), (char *)&a[7], (char *)&a[7]);
   CmiRdmaPutRaw(empty, dstReg, 0);
 }
 
@@ -202,27 +233,69 @@ static void doneHandler(void *msg) {
   CmiSyncBroadcastAllAndFree(CmiMsgHeaderSizeBytes, m);
 }
 
+// On every PE, once every PE has finished: no peer uses this PE's 0-byte
+// registered buffer any more, so it is deregistered here.
 static void checkHandler(void *msg) {
   CmiFree(msg);
   check("the buffers the peer used", CpvAccess(owned), 4 * kBytes);
   check("the buffer behind the empty handles", CpvAccess(local), kBytes);
-  long want = CmiUseCopyBasedRDMA ? 0 : 2L * CmiMyNodeSize();
-  if (CmiMyRank() == 0 && CmiRegisteredBuffers() != want)
-    CmiAbort("rdma_zero_bytes: process %d holds %ld registrations, expected "
-             "%ld: a buffer that was never registered was deregistered\n",
-             CmiMyNode(), CmiRegisteredBuffers(), want);
+  CpvAccess(emptyRegH).deregisterMem();
   void *r = CmiAlloc(CmiMsgHeaderSizeBytes);
   CmiSetHandler(r, reportIdx);
   CmiSyncSendAndFree(0, CmiMsgHeaderSizeBytes, r);
 }
 
+// On PE 0: every PE has deregistered its 0-byte buffer; each process's first
+// PE counts what its process still holds.
 static void reportHandler(void *msg) {
   CmiFree(msg);
   if (++CpvAccess(reports) < CmiNumPes())
     return;
+  for (int n = 0; n < CmiNumNodes(); n++) {
+    void *m = CmiAlloc(CmiMsgHeaderSizeBytes);
+    CmiSetHandler(m, countIdx);
+    CmiSyncSendAndFree(CmiNodeFirst(n), CmiMsgHeaderSizeBytes, m);
+  }
+}
+
+static void countHandler(void *msg) {
+  CmiFree(msg);
+  long want = CmiUseCopyBasedRDMA ? 0 : 2L * CmiMyNodeSize();
+  if (CmiRegisteredBuffers() != want)
+    CmiAbort("rdma_zero_bytes: process %d holds %ld registrations, expected "
+             "%ld: the 0-byte buffers were not deregistered once each, or a "
+             "buffer that was never registered was deregistered\n",
+             CmiMyNode(), CmiRegisteredBuffers(), want);
+  void *f = CmiAlloc(CmiMsgHeaderSizeBytes);
+  CmiSetHandler(f, finalIdx);
+  CmiSyncSendAndFree(0, CmiMsgHeaderSizeBytes, f);
+}
+
+static void finalHandler(void *msg) {
+  CmiFree(msg);
+  if (++CpvAccess(finals) < CmiNumNodes())
+    return;
   CmiPrintf("rdma_zero_bytes: %d PEs: every zero-byte get and put "
             "acknowledged once, nothing written PASS\n", CmiNumPes());
   CmiExit(0);
+}
+
+// Whether a registered handle's backend info names its buffer. The LCI
+// backend writes the 8-byte mr_t and then a WireRMR {device, reserved, rmr},
+// whose rmr.base is the registered address; a region it did not register with
+// LCI leaves the rmr zero. Scans words 1-4 of the 40 bytes; layerInfo follows
+// a bool and is unaligned, so each word is copied out.
+static bool exportsAddress(const CmiNcpyBuffer &h) {
+  const char *info = h.layerInfo + CmiGetRdmaCommonInfoSize();
+  uintptr_t want = (uintptr_t)h.ptr;
+  for (size_t off = 8; off + sizeof(uintptr_t) <= CMK_NOCOPY_DIRECT_BYTES;
+       off += sizeof(uintptr_t)) {
+    uintptr_t word;
+    memcpy(&word, info + off, sizeof(word));
+    if (word == want)
+      return true;
+  }
+  return false;
 }
 
 static void mymain(int argc, char **argv) {
@@ -233,6 +306,8 @@ static void mymain(int argc, char **argv) {
   doneIdx = CmiRegisterHandler(doneHandler);
   checkIdx = CmiRegisterHandler(checkHandler);
   reportIdx = CmiRegisterHandler(reportHandler);
+  countIdx = CmiRegisterHandler(countHandler);
+  finalIdx = CmiRegisterHandler(finalHandler);
   // Peers in the same process would take the memcpy shortcut.
   if (CmiNumNodes() != 2)
     CmiAbort("rdma_zero_bytes: needs exactly 2 processes\n");
@@ -245,13 +320,16 @@ static void mymain(int argc, char **argv) {
   CpvInitialize(CmiNcpyBuffer, dstUnregH);
   CpvInitialize(CmiNcpyBuffer, dstRegH);
   CpvInitialize(CmiNcpyBuffer, emptyH);
+  CpvInitialize(CmiNcpyBuffer, emptyRegH);
   CpvInitialize(unsigned, acked);
   CpvInitialize(int, signals);
   CpvInitialize(int, deregAcks);
   CpvInitialize(int, pesDone);
   CpvInitialize(int, reports);
+  CpvInitialize(int, finals);
   CpvAccess(acked) = 0;
   CpvAccess(signals) = CpvAccess(pesDone) = CpvAccess(reports) = 0;
+  CpvAccess(finals) = 0;
   CpvAccess(deregAcks) = 0;
   CpvAccess(peer) = CmiNodeFirst(1 - CmiMyNode()) + CmiMyRank();
 
@@ -271,6 +349,22 @@ static void mymain(int argc, char **argv) {
                                      CMK_BUFFER_REG, CMK_BUFFER_NODEREG);
   CpvAccess(emptyH) =
       CmiNcpyBuffer(local, 0, CMK_BUFFER_UNREG, CMK_BUFFER_NODEREG);
+  // init registers only a nonempty buffer; registerMem calls
+  // CmiSetRdmaBufferInfo with 0 bytes
+  CpvAccess(emptyRegH) =
+      CmiNcpyBuffer(local, 0, CMK_BUFFER_REG, CMK_BUFFER_NODEREG);
+  CpvAccess(emptyRegH).registerMem();
+  if (!CpvAccess(emptyRegH).isRegistered)
+    CmiAbort("rdma_zero_bytes: the 0-byte buffer is not registered\n");
+  if (!CmiUseCopyBasedRDMA) {
+    if (!exportsAddress(CpvAccess(srcRegH)))
+      CmiAbort("rdma_zero_bytes: the registered 16-byte source's backend "
+               "info does not name its address, so the 0-byte check below "
+               "would test nothing\n");
+    if (exportsAddress(CpvAccess(emptyRegH)))
+      CmiAbort("rdma_zero_bytes: the 0-byte buffer was registered with LCI "
+               "(its rmr names the buffer); libfabric's efa refuses that\n");
+  }
   CmiSetDirectNcpyAckHandler(ncpyAckHandler);
   if (CmiMyRank() == 0)
     kind = CmiRegisterRputSignalKind(signalHandler, nullptr);
@@ -285,6 +379,7 @@ static void mymain(int argc, char **argv) {
   m->srcReg = CpvAccess(srcRegH);
   m->dstUnreg = CpvAccess(dstUnregH);
   m->dstReg = CpvAccess(dstRegH);
+  m->emptyReg = CpvAccess(emptyRegH);
   CmiSyncSendAndFree(CpvAccess(peer), sizeof(ExchangeMsg), m);
 }
 
