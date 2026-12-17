@@ -536,9 +536,23 @@ them; the native and mock tables have them). The process's PEs share one
 pool of pinned buffers, kept for reuse up to 64 MiB of unused ones. A
 process that stages says so once. For a host region with a stream, where
 the device operations lack `allocationBase` or `allocationId` and the
-transfer would take the network, and for device memory the network cannot
-register (one notice), a device put or get to another process without the
-IPC path returns `CMI_REGION_EUNSUPPORTED`.
+transfer would take the network, and for device memory whose allocation
+they cannot find (one notice), a device put or get to another process
+without the IPC path returns `CMI_REGION_EUNSUPPORTED`.
+
+**Device memory must be registrable with the NIC.** In a run of several
+processes where the network has one-sided transfers and put with signal,
+the memory of every device region, the device source of a put and the
+device destination of a get to another process are registered with the
+NIC, which needs GPUDirect RDMA (the peermem kernel module, or DMA-BUF).
+If a registration fails, LCI aborts inside it: at `CmiRegionCreate` for a
+region, when the transfer is issued for a source or destination. Such a
+transfer is not staged. The remedy is `+nordma`, which also turns off
+one-sided transfers for host regions, or `+lci_no_put_signal`; with
+either, device puts and gets to another process without the IPC path are
+staged as above. A fallback that stages a transfer whose registration
+fails will follow in a separate pull request, once uiuc-hpc/lci#248 is
+available.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`

@@ -2536,10 +2536,9 @@ namespace fif {
 // allocation still has the put in flight). The origin (last PE, another
 // process) puts from src without local; the put is issued from its
 // scheduler, so it is in flight when CmiPut returns, and the rest runs in
-// the same handler. It frees src, allocates until an allocation overlaps
-// src's range (the mock's allocations off the region arena are malloc's,
-// which hands the freed block back at once in practice), and puts from it.
-// The CTest entry matches the abort.
+// the same handler. It frees src, allocates again (the mock returns the
+// block it freed last to the next allocation of its size), and puts from
+// the new allocation at src's address. The CTest entry matches the abort.
 CmiRegion r;
 CmiCounter c;
 void onPut(void *, CmiCounter) { fail("a put reached the owner"); }
@@ -2557,15 +2556,10 @@ void on(Msg *m) {
          CmiAttachmentInFlight(t_o.att));
   uintptr_t old = (uintptr_t)src;
   g_ops.freeDevice(src);
-  std::vector<void *> others;
-  void *again = nullptr;
-  for (int i = 0; i < 64 && again == nullptr; i++) {
-    void *p = devAlloc(4096);
-    if ((uintptr_t)p < old + 4096 && old < (uintptr_t)p + 4096) again = p;
-    else others.push_back(p);
-  }
-  if (again == nullptr)
-    fail("no allocation of 64 overlapped the freed source at %p", (void *)old);
+  void *again = devAlloc(4096);
+  if ((uintptr_t)again != old)
+    fail("the mock's allocation after a free is at %p, not at the freed "
+         "source's %p", again, (void *)old);
   CmiPrintf("region_device_mixed freed_in_flight: putting from %p, over the "
             "freed source at %p\n", again, (void *)old);
   rc = CmiPut(t_o.att, 0, again, 4096, nullptr, nullptr, myStream());

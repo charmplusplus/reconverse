@@ -29,7 +29,7 @@ signal, staged through host memory in the put and get messages (G3b).
 Strided pieces, variable-size pieces, and device puts and gets to another
 process with none of these paths (an origin whose device operations lack
 the members of the path the transfer would take) or from or into device
-memory the network cannot register are refused where they would be given
+memory whose allocation cannot be found are refused where they would be given
 (`CMI_REGION_EUNSUPPORTED`). For a runtime that migrates the owners
 and origins of regions and counters (Charm++, design 10.3) there are
 owner-side contributions, landed counts, the migration of a counter's state
@@ -50,7 +50,7 @@ attachment.
 | device put or get, host peer, `+ipc`, device region | an asynchronous copy on the stream through the registration's IPC mapping, batched as above | the origin's PE at the batch's completion, k at once, through the counter area | push onto the owner PE's fired list |
 | device put or get, any other process, into or from a device region | a put with signal or a one-sided get (GPUDirect), issued from the origin's scheduler at its batch's completion | at the owner, where the network is polled (a get: `local`, at the origin's local completion) | `CmiPushPE` there, after the GPUDirect flush |
 | device put or get, any other process, where the network has no one-sided transfers (`+nordma`, LCW) or no put with signal | staged through host memory: the origin's copy on its stream into a pinned buffer, the put message (a get: the request, the owner's copy out on its runtime stream, the reply, and a copy into device `dst` on the reader's runtime stream) | at the owner, at its copy's completion on the runtime stream of the region's device (a get: `local`, at the reader's copy's completion) | `CmiPushPE` there, no flush |
-| device put or get to another process with no path (the origin's table lacks the network members where the network has the transfer), or device memory the network cannot register | none: `CMI_REGION_EUNSUPPORTED` | | |
+| device put or get to another process with no path (the origin's table lacks the network members where the network has the transfer), or device memory whose allocation cannot be found | none: `CMI_REGION_EUNSUPPORTED` | | |
 
 A host peer uses the shared memory only when every piece it needs is there:
 a put or get through shared memory needs the piece (arena or xpmem) and the
@@ -816,9 +816,22 @@ avoids it: device transfers to another process are then staged, and no
 transfer uses the registration. Measuring the cost per re-created region (an
 owner's migration) is left to the cluster runs.
 
+**A registration the NIC refuses.** Where the network has put with signal,
+a device region's memory, and a device source or get destination through
+the network, must be registrable with the NIC (GPUDirect RDMA: the peermem
+kernel module, or DMA-BUF). LCI aborts inside `register_memory` when a
+registration fails: at `CmiRegionCreate` for a region (`getRMR`), at
+`issueDeviceNetwork` for a source or destination. Such a transfer is not
+staged. The remedy is `+nordma`, which also turns off one-sided transfers
+for host regions, or `+lci_no_put_signal`: device transfers to another
+process are then staged (below). A fallback that stages such transfers through
+host memory instead follows in a separate pull request, once
+uiuc-hpc/lci#248 lets LCI report a failed registration instead of
+aborting.
+
 **Issue.** `putDeviceNetwork` (`conv-region.cpp`) first takes the source's
-registration from the cache (`sourceAcquire`; device memory it cannot
-register returns `CMI_REGION_EUNSUPPORTED` before anything is counted),
+registration from the cache (`sourceAcquire`; device memory whose
+allocation it cannot find returns `CMI_REGION_EUNSUPPORTED` before anything is counted),
 then makes the checks and counts of `CmiPut`'s host path to another process (`beginRemote`, the
 contribution for the notice, created for QD), adds created(1) for its batch
 entry, raises the attachment's in-flight count, and calls `deviceIssue` with a 0-byte copy and
@@ -858,14 +871,19 @@ with the NIC instead of always preceding it. `stream_after` asserts each
 path's order on the mock.
 
 **Ordering.** The write carries the signal (LCI: a write with immediate
-data, or, where the provider has none, as on cxi, the write with delivery
-completion followed by a zero-length message); the owner's
+data, or, where the provider has none, as on cxi, a plain write with
+delivery completion followed by a zero-length message); the owner's
 `counterSignalHandler` decrements at poll time as for host memory. The data
 is in device memory when the signal arrives; whether device work then sees
-it is the flush's business (below). A put's local completion, and so `local`
-and `CmiAttachmentInFlight`, can come before the owner has handled the
-signal: a program, or a test, that wants the contribution counted waits for
-the counter.
+it is the flush's business (below). A put's local completion means only
+that its source may be reused: LCI's write with immediate data asked for
+delivery completion up to the pin f54e1d8 and does not since LCI #247, and
+no region protocol relies on more (`putLocalDone` lowers the attachment's
+in-flight count, which a detach waits for; the owner learns of the data
+only from the signal). So `local` and `CmiAttachmentInFlight` can come
+before the data has landed and before the owner has handled the signal: a
+program, or a test, that wants the contribution counted waits for the
+counter.
 
 ### Staging through host memory
 
@@ -885,9 +903,10 @@ Gets are staged with puts because no production network has one-sided
 gets without put with signal (LCW has neither; LCI has both wherever its
 immediate data holds 16 bits), so the split would serve only
 `+lci_no_put_signal`; this reverses G3a's per-direction notice (commit
-b7aabea). Host gets stay on RMA there; only device paths change. Device
-memory the network cannot register, where the network path exists, stays
-refused (decisions Q106, Q108): it is not staged around. Staging does not depend on the size: a small device put
+b7aabea). Host gets stay on RMA there; only device paths change. Where
+the network path exists, device memory whose allocation cannot be found
+stays refused (decisions Q106, Q108), and a registration the NIC refuses
+aborts (above): neither is staged around. Staging does not depend on the size: a small device put
 across hosts takes the network's write where it exists (decision P4: G0's
 E1 measured 9.7-13.6 us one way up to 64 KiB for the device write, against
 7-11 us for a host message plus two GPU copies).
