@@ -2137,7 +2137,7 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
 // batch's completion sends the put message from it, which ends the put
 // (putDone). A 0-byte put has nothing to wait for: it is the put message at
 // the call. CMI_REGION_EUNSUPPORTED, with nothing done, for device memory
-// as src that the network cannot register (sourceAcquire).
+// as src whose allocation cannot be found (sourceAcquire).
 int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
                      size_t bytes, CmiCounter local, void *stream,
                      bool staged) {
@@ -2184,7 +2184,7 @@ int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
 // batch's completion sends the get request, and a reply into device memory
 // is copied in on the runtime stream (getReplyHandler). A 0-byte get
 // completes at the call, as a host one does. CMI_REGION_EUNSUPPORTED, with
-// nothing done, for device memory as dst that the network cannot register.
+// nothing done, for device memory as dst whose allocation cannot be found.
 int getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
                      size_t offset, CmiCounter local, void *stream,
                      bool staged) {
