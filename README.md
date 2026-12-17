@@ -76,16 +76,50 @@ Currently, Reconverse has two communication backends:
 ##### LCI Backend Options
 
 * **`RECONVERSE_TRY_ENABLE_COMM_LCI2`** (`ON` by default)
-  Attempts to find an external LCI installation and enable the LCI backend.
+  Enables the LCI backend, with the LCI chosen as described under "Which LCI is used" below. `OFF` builds without it.
 
-* **`RECONVERSE_AUTOFETCH_LCI2`** (`OFF` by default)
-  Automatically fetches LCI from GitHub if no external installation is found.
+* **`RECONVERSE_AUTOFETCH_LCI2`** (`ON` by default)
+  Fetches and builds the pinned LCI commit when no installed LCI is named. `OFF` turns the fetch off: an installed LCI is then looked for wherever CMake looks by default, and without one the LCI backend is left out.
 
-* **`RECONVERSE_AUTOFETCH_LCI2_TAG`** (defaults to a predefined commit hash)
-  Specifies the Git commit hash, tag, or branch to use when fetching LCI.
+* **`RECONVERSE_AUTOFETCH_LCI2_TAG`** (defaults to the pinned commit hash)
+  The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with.
 
 * **`FETCHCONTENT_SOURCE_DIR_LCI`** (not set by default)
-  Path to a local LCI source tree. If set, autofetch uses this local copy instead of fetching from GitHub.
+  Path to a local LCI source tree, built in place of the fetched one (for working on LCI itself).
+
+* **`LCI_ROOT`** (CMake variable or environment variable) or **`LCI_DIR`**
+  Use the installed LCI at that prefix (`LCI_ROOT`), or whose `LCIConfig.cmake` is in that directory (`LCI_DIR`).
+
+##### Which LCI is used
+
+Reconverse is tested with one LCI commit, `RECONVERSE_AUTOFETCH_LCI2_TAG` in
+`CMakeLists.txt`, and builds that commit unless told otherwise. In order:
+
+1. `FETCHCONTENT_SOURCE_DIR_LCI` set: that source tree.
+2. An installed LCI named by `LCI_ROOT` (`-DLCI_ROOT=` or the environment), `-DLCI_DIR=`, or `LCI_DIR` in the environment. Only those locations are searched; if no usable LCI 2 is there, configuring stops with an error.
+3. An installed LCI under the CMake variable `CMAKE_PREFIX_PATH` (`-DCMAKE_PREFIX_PATH=` on the cmake line). Only those prefixes are searched; without an LCI there, the next rule applies. The environment variable `CMAKE_PREFIX_PATH` does not count: module systems set it for whatever packages are loaded, so it does not show that you chose this LCI. Set `LCI_ROOT` instead.
+4. Otherwise the pinned commit is fetched from GitHub and built, unless `RECONVERSE_AUTOFETCH_LCI2=OFF`, in which case CMake's default search is used (system prefixes such as `/usr/local`, `/opt/lci*`, and the prefixes of directories on `PATH`). LCI needs libibverbs or libfabric: when neither is found (for example on Windows, or on macOS without libfabric), LCI is not fetched and the LCI backend is left out.
+
+An LCI installed in a system prefix is therefore not used by default. Before
+this rule, CMake's default search took any LCI it found there over the pinned
+one without a message, and a build linked an LCI from another branch.
+
+Configuring prints one line saying which LCI was chosen, for example
+
+```
+-- LCI: <build>/_deps/lci-src, LCI 2.0.0-dev, fetched at 60e829841181701ef37f34f4f1def0661b9345fe
+-- LCI: /opt/lci/lib/cmake/LCI, LCI 2.0.0-dev-14fc08e, installed (named by LCI_ROOT=/opt/lci (environment)), not the pinned commit 60e829841181701ef37f34f4f1def0661b9345fe
+```
+
+An installed LCI is compared with the pin through the commit hash at the end
+of its `LCI_VERSION_FULL` (in its `lci_config.hpp`); when they differ, or the
+installed LCI does not record one, configuring also prints a warning that the
+combination is untested.
+
+`LCI_DIR` is kept in the CMake cache. A value that reconverse's own search
+found is dropped when the build directory is reconfigured, so removing
+`LCI_ROOT` or the `CMAKE_PREFIX_PATH` entry goes back to the pinned LCI; an
+`LCI_DIR` you passed stays until you remove it (`-ULCI_DIR`).
 
 If LCI is autofetched, you can further customize the LCI build by passing additional CMake variables. Important ones include
 - **`-DLCI_NETWORK_BACKENDS=[ofi|ibv]`** (`ibv;ofi` by default): explicitly select the LCI backend to be libfabric (ofi) or libibverbs (ibv). `ibv` should be used for Infiniband and RoCE clusters. `ofi` should be used for shared memory system (e.g. laptop) and slingshot-11 clusters.
@@ -105,6 +139,9 @@ If LCI is autofetched, you can further customize the LCI build by passing additi
 
 * **`FETCHCONTENT_SOURCE_DIR_LCW`** (not set by default)
   Path to a local LCW source tree. If set, autofetch uses this local copy instead of fetching from GitHub.
+
+* **`LCW_FETCH_LCI_TAG`** (defaults to `RECONVERSE_AUTOFETCH_LCI2_TAG`)
+  The LCI commit that a fetched LCW fetches and builds when no LCI is found, for example with `RECONVERSE_TRY_ENABLE_COMM_LCI2=OFF`. When Reconverse fetches LCI itself, LCW uses that LCI.
 
 LCW needs its MPI backend for the default `+lcw_backend mpi`; it has it whenever CMake finds MPI when LCW is configured. LCW also builds its LCI backend when LCI is present: `+lcw_backend lci` selects it. `+lcw_backend auto` selects MPI when LCW has it (the environment variable `LCW_BACKEND_AUTO` overrides). An unknown name ends the run with a message.
 
@@ -1043,9 +1080,10 @@ $ git clone https://github.com/charmplusplus/reconverse.git
 $ cd reconverse
 $ mkdir build
 $ cd build
-$ cmake -DRECONVERSE_AUTOFETCH_LCI2=ON ..
+$ cmake ..
 $ make
 ```
+The pinned LCI is fetched and built by default (see "Which LCI is used").
 
 #### Run reconverse
 Using `lcrun` to run the reconverse example is typically the most simplest way. First, you need to locate LCI's `lcrun` executable. It is located in the LCI source directory and will be installed to the `bin` folder if you installed LCI by yourself. If you used the cmake autofetch support, it will typically be located in the `<build_directory>/_deps/lci-src` folder.
@@ -1070,7 +1108,7 @@ $ git clone https://github.com/charmplusplus/reconverse.git
 $ cd reconverse
 $ mkdir build
 $ cd build
-$ cmake -DRECONVERSE_AUTOFETCH_LCI2=ON -DLCI_NETWORK_BACKENDS=ofi ..
+$ cmake -DLCI_NETWORK_BACKENDS=ofi ..
 $ make
 ```
 Note: Explicitly specifying `-DLCI_NETWORK_BACKENDS=ofi` is only needed for Slingshot-11 systems.
@@ -1100,6 +1138,10 @@ $ mkdir build && cd build
 $ cmake ..
 $ make
 ```
+
+`LCI_ROOT`, exported above, is what makes the build use this LCI; without it
+the pinned LCI is fetched. Unless the installed LCI is the pinned commit,
+configuring warns that the combination is untested.
 
 Run the reconverse example with `srun`:
 
