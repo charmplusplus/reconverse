@@ -374,6 +374,64 @@ int nativeNumDevices(void) {
   return n;
 }
 
+#if CMK_CUDA && defined(CUDART_VERSION) && CUDART_VERSION >= 11030
+// Per device: 0 not asked yet, 1 the device orders the NIC's writes for its
+// own work (no flush), 2 it does not (flush). Devices past the table flush.
+std::atomic<int8_t> g_flushNeeded[kKeyCache];
+
+// cudaDeviceFlushGPUDirectRDMAWrites on dev, made current for the call,
+// unless the device reports cudaGPUDirectRDMAWritesOrderingOwner or more.
+void nativeFlushRemoteWrites(int dev) {
+  if (dev < 0) return;
+  int8_t need = dev < kKeyCache
+                    ? g_flushNeeded[dev].load(std::memory_order_relaxed)
+                    : 2;
+  if (need == 0) {
+    int order = 0;
+    if (cudaDeviceGetAttribute(&order, cudaDevAttrGPUDirectRDMAWritesOrdering,
+                               dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      order = cudaGPUDirectRDMAWritesOrderingNone;
+    }
+    need = order >= cudaGPUDirectRDMAWritesOrderingOwner ? 1 : 2;
+    g_flushNeeded[dev].store(need, std::memory_order_relaxed);
+  }
+  if (need == 1) return;
+  int cur = currentDevice();
+  if (cur != dev && cudaSetDevice(dev) != cudaSuccess)
+    CmiAbort("regions: could not make device %d current for the GPUDirect "
+             "flush\n", dev);
+  cudaError_t e = cudaDeviceFlushGPUDirectRDMAWrites(
+      cudaFlushGPUDirectRDMAWritesTargetCurrentDevice,
+      cudaFlushGPUDirectRDMAWritesToOwner);
+  if (cur != dev) (void)cudaSetDevice(cur);
+  if (e != cudaSuccess)
+    CmiAbort("regions: cudaDeviceFlushGPUDirectRDMAWrites on device %d: %s\n",
+             dev, cudaGetErrorString(e));
+}
+#endif
+
+// The driver's buffer id, unique per allocation for the life of the process.
+int nativeAllocationId(const void *p, uint64_t *id) {
+#if CMK_CUDA
+  unsigned long long v = 0;
+  if (cuPointerGetAttribute(&v, CU_POINTER_ATTRIBUTE_BUFFER_ID,
+                            (CUdeviceptr)(uintptr_t)p) != CUDA_SUCCESS)
+    return -1;
+  *id = (uint64_t)v;
+#else
+  unsigned long long v = 0;
+  if (hipPointerGetAttribute(&v, HIP_POINTER_ATTRIBUTE_BUFFER_ID,
+                             (hipDeviceptr_t)const_cast<void *>(p)) !=
+      hipSuccess) {
+    (void)hipGetLastError();
+    return -1;
+  }
+  *id = (uint64_t)v;
+#endif
+  return 0;
+}
+
 CmiDeviceOps makeNativeOps() {
   CmiDeviceOps o{};
   o.pointerDevice = nativePointerDevice;
@@ -388,6 +446,13 @@ CmiDeviceOps makeNativeOps() {
   o.ipcClose = nativeIpcClose;
   o.deviceKey = nativeDeviceKey;
   o.numDevices = nativeNumDevices;
+  // HIP: no flush. The switch: set a HIP flush here once G0's E1 and E2
+  // kernel checks on MI250X say one is needed (doc/internals/
+  // persistent-family.md, "The GPUDirect flush").
+#if CMK_CUDA && defined(CUDART_VERSION) && CUDART_VERSION >= 11030
+  o.flushRemoteWrites = nativeFlushRemoteWrites;
+#endif
+  o.allocationId = nativeAllocationId;
   return o;
 }
 const CmiDeviceOps g_nativeOps = makeNativeOps();

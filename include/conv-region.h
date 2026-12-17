@@ -13,9 +13,11 @@
     pieces are refused.
   * Device memory (CMI_MEM_DEVICE) and streams, through device operations
     the layer above installs (CmiRegionSetDeviceOps, below): within the
-    owner's process, and from a host peer through a CUDA or HIP IPC mapping
-    of the owner's allocation (with +ipc). Every other device put or get to
-    another process, and one whose IPC open failed, returns
+    owner's process, from a host peer through a CUDA or HIP IPC mapping of
+    the owner's allocation (with +ipc), and from any other process through
+    the network (GPUDirect). Where the network path is missing (+nordma, no
+    one-sided transfers, device operations without the network members), a
+    device put or get to another process without the IPC path returns
     CMI_REGION_EUNSUPPORTED.
   * Origins on the owner's PE, on other PEs of its process, and in other
     processes. With +ipc, a process on the owner's host decrements the
@@ -159,8 +161,10 @@ typedef struct CmiLayout CmiLayout;
 #define CMI_REGION_ENOREGION (-2)    /* a put or get through a counter-only target */
 #define CMI_REGION_ENOCOUNTER (-3)   /* a signal through a target with no counter */
 #define CMI_REGION_EUNSUPPORTED (-4) /* a layout; a device put or get to
-                                        another process with no same-host
-                                        device path */
+                                        another process with neither the
+                                        IPC nor the network path, or from
+                                        or into device memory whose
+                                        allocation cannot be found */
 
 /* A counter's action, run on the owner PE from the scheduler each time a
    round completes: a function, a Converse handler, or nothing (the owner
@@ -299,7 +303,10 @@ size_t CmiRegionPieceLength(CmiRegion r, int piece);
 /* Completes once every attached process has detached and every contribution
    their detach notices report has landed; then done(arg) runs on this PE,
    and memory from CmiRegionAlloc is freed. Memory given to CmiRegionCreate
-   may be freed once done has run. done may be NULL.
+   may be freed once done has run. done may be NULL. For a device region
+   registered with the network (several processes, one-sided transfers),
+   flushRemoteWrites runs for its device before done, so device work issued
+   from done sees the network writes into it.
    When to call it, one of two points:
    (1) The action of a round that every origin's puts counted toward has
    started on the region's counter (for CMI_ACTION_NONE: CmiCounterValue
@@ -345,7 +352,10 @@ CmiCounter CmiCounterCreate(int32_t n, CmiCounterAction action, int flags);
    completions count toward its next round in every build. */
 void CmiCounterRearm(CmiCounter c, int32_t n);
 /* Contributions still expected in the armed round; 0 or less once it is
-   complete (an acquire load). */
+   complete (an acquire load). Owner PE: every build aborts on another PE.
+   For a counter with no action that network writes into device memory
+   feed, the call that finds the round complete also flushes them (see
+   "Device memory") before device work uses the data. */
 int32_t CmiCounterValue(CmiCounter c);
 /* Completes once every process attached to it has detached, every
    contribution their notices report has landed, and every region it was
@@ -388,7 +398,10 @@ void CmiCounterContribute(CmiCounter c, int32_t k);
 /* The contributions that have reached c's word since it was created, by
    any path: targets in this process, host peers, the network and
    CmiCounterContribute. Owner PE; an acquire load, so the data of every
-   contribution it counts is in place. A runtime that knows how many
+   contribution it counts is in place; for network writes into device
+   memory, the call runs flushRemoteWrites for their devices before it
+   returns, so device work issued after it sees them (see "Device
+   memory"). A runtime that knows how many
    contributions its origins made compares them with this count to learn
    that they have all landed, when no round's firing says so (Charm++ will,
    before a destroy or a migration). */
@@ -398,7 +411,10 @@ int64_t CmiCounterLanded(CmiCounter c);
    shared memory. A put without a counter made within r's process is not
    counted: a host put's data is in place when CmiPut returns, and a device
    put's at its completion, which only a detach notice waits for. Owner PE; an
-   acquire load, as for CmiCounterLanded. */
+   acquire load, as for CmiCounterLanded: for a device region, when network
+   puts have landed since the previous flush, the call runs
+   flushRemoteWrites for the region's device before it returns, so device
+   work issued after it sees every put it counts. */
 uint64_t CmiRegionLandedUncounted(CmiRegion r);
 
 /* Migrating a counter to another PE, for a runtime that migrates the counter's
@@ -429,7 +445,9 @@ int CmiCounterActionPending(CmiCounter c);
    not been destroyed (call CmiRegionDestroy first: a put into the region
    would decrement this counter), and while CmiCounterActionPending(c) is 1
    (call it once the round's action has started, in the action or later).
-   It waits for nothing:
+   It runs flushRemoteWrites for the devices of the network writes into
+   device regions that reached c since its last firing, so device work
+   issued after it sees them. It waits for nothing:
    * Every contribution to c must have landed before the call; Charm++
      compares CmiCounterLanded with the contributions its origins report. A
      contribution through a target that arrives later finds the counter
@@ -487,7 +505,11 @@ CmiCounter CmiCounterCreateFrom(const CmiCounterState *s,
    data is in place at its completion; the detach notice waits for it. When the owner must know
    during the run, give the target a counter: one with no action costs the
    same, one atomic decrement where the put lands, and CmiCounterValue
-   shows it. */
+   shows it. For a device region, quiescence flushes nothing: after it, and
+   before device work uses the data, the owner calls
+   CmiRegionLandedUncounted (puts without a counter) or CmiCounterLanded (a
+   counter); a CmiCounterValue that returns 0 or less flushes a counter with
+   no action, and a counter with an action is flushed at its firing. */
 CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c);
 
 /* Origins (any PE). An attachment is one origin's handle on a target; the
@@ -553,18 +575,25 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    device put.
    A device put: into a device region, or with a stream (NULL is the
    default stream for a device region). src may be device or host memory.
-   The copy is issued on stream before CmiPut returns, after the work
-   already queued there and before any queued later; the counter, and
-   local, are decremented from this PE's scheduler once the copy and the
-   work queued on stream until this PE's next scheduler iteration have
-   completed (see "Device memory" below). stream must not be destroyed
-   before that iteration. Error-checking builds abort on
-   device memory as src of a put that is not a device put. A device put
-   goes ahead within the owner's process, and from a host peer into a
-   device region through its IPC mapping (see "Device memory" below).
-   Every other device put to another
-   process, a host region with a stream among them, returns
-   CMI_REGION_EUNSUPPORTED.
+   Within the owner's process and from a host peer into a device region
+   through its IPC mapping, the copy is issued on stream before CmiPut
+   returns, after the work already queued there and before any queued
+   later; the counter, and local, are decremented from this PE's scheduler
+   once the copy and the work queued on stream until this PE's next
+   scheduler iteration have completed (see "Device memory" below). From any
+   other process into a device region it is a put with signal through the
+   network, issued from this PE's scheduler once the work queued on stream
+   has completed, which includes work the handler queues there after
+   CmiPut. On every path src is read until local's decrement: work queued
+   on stream after CmiPut must not change src before then. stream must not
+   be destroyed before this PE's next scheduler iteration. Error-checking
+   builds abort on device memory as src of a put that is not a device put.
+   A device put to another process without the IPC path returns
+   CMI_REGION_EUNSUPPORTED where the network has no put with signal or no
+   one-sided transfers (+nordma), for a host region with a stream, where
+   this process's device operations lack the network members, and for
+   device memory as src whose allocation cannot be found (see "Device
+   memory" below).
    When src may be reused: local, if not NULL, is a counter of this process
    decremented once src may be overwritten; a completion that comes before
    the local counter's re-arm is not an error, and counts toward its next
@@ -574,7 +603,11 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    returns; a put with signal reads src until its local completion, which
    only local shows. So without local, change src only when something else
    says the put has landed (for example the owner's next round of data,
-   design 4.5), or keep a separate buffer per round. */
+   design 4.5), or keep a separate buffer per round. A device put's src
+   and a device get's dst must stay allocated, not only unchanged, until
+   local's decrement, or, without local, until CmiAttachmentInFlight(a) is
+   0; a reply from the owner does not show it (the network registration of
+   src or dst is released at the local completion). */
 CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
                                   const void *src, size_t bytes,
                                   const CmiLayout *srcLayout, CmiCounter local,
@@ -582,11 +615,22 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
 /* Reads bytes at offset within the target's piece into dst; decrements local
    once they are in place (within the owner's process, from a host peer
    through shared memory, and for 0 bytes, before CmiGet returns, except for
-   a device get). The target's counter is not touched. A device get (from a
-   device region, or with a stream) copies on stream and decrements local
-   once the copy has completed, as a device put does, and returns
-   CMI_REGION_EUNSUPPORTED where a device put would. Error-checking builds
-   abort on device memory as dst of a get that is not a device get. */
+   a device get within the process or through IPC). The target's counter is
+   not touched. A device get (from a device region, or with a stream)
+   copies on stream and decrements local once the copy has completed, as a
+   device put does; from another process without the IPC path it is a
+   one-sided get through the network, issued once the work queued on
+   stream has completed (including work the handler queues there after
+   CmiGet), and local is decremented once the data is in dst. Work queued
+   on stream after CmiGet may not see the data in dst until local's
+   decrement: through the network it runs before the read is issued. It
+   returns CMI_REGION_EUNSUPPORTED, from another process without the IPC
+   path, where the network has no one-sided transfers, for a host region
+   with a stream, where this process's device operations lack the network
+   members, and for device memory as dst whose allocation cannot be found.
+   A device get's dst stays allocated as CmiPut states for a device put's
+   src. Error-checking builds abort on device memory as dst of a get that
+   is not a device get. */
 CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                                   const CmiLayout *dstLayout, CmiAttachment a,
                                   size_t offset, CmiCounter local,
@@ -666,9 +710,51 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    notice is sent; the copy is issued and completed as within the owner's
    process, and its completion decrements the counter through the shared
    counter area. Without +ipc, from another host, when the owner's device
-   is not visible here, or when the open fails, the attachment takes no
-   device path: its device puts and gets return CMI_REGION_EUNSUPPORTED,
-   with one notice per process.
+   is not visible here, when the open fails, and under +region_device_ipc
+   off, it goes through the network: a put with signal into the owner's
+   device region or a one-sided get from it, entered in the batch below
+   with a 0-byte copyAsync and issued from this PE's scheduler at the
+   batch's completion, so after the work queued on the stream. A 0-byte
+   device put or get through the network is the exception: it does not
+   wait for the stream, and local is decremented at the call (a put's
+   counter when its message lands). In a run of several processes with
+   one-sided transfers, CmiRegionCreate registers every device region with
+   the network (GPUDirect), whichever path its transfers take; only +nordma
+   avoids that. The NIC must be able to register device memory (GPUDirect
+   RDMA: the peermem kernel module, or DMA-BUF): a region's memory, and a
+   device source or get destination through the network. If a registration
+   fails, LCI aborts inside it (at CmiRegionCreate for a region, when the
+   transfer is issued otherwise); the remedy is +nordma, which also turns
+   off one-sided transfers for host regions. A fallback that stages instead
+   follows separately, once uiuc-hpc/lci#248 is available. The network path needs allocationBase and allocationId in
+   the origin's table: the source (get: destination), when it is device
+   memory, is registered once per allocation and kept
+   (+region_device_reg_cache, default 1024), checked against the
+   allocation's id at every later transfer. Device memory for which no
+   registration can be obtained (either call fails, or the range runs past
+   the allocation) is refused with CMI_REGION_EUNSUPPORTED and one notice
+   per process; host memory goes ahead. A host peer that uses the network
+   prints one notice saying why. On the owner, a counter whose round
+   received such a write runs flushRemoteWrites for the region's device
+   once before its action (a counter with no action: in CmiCounterValue,
+   on its owner PE, when it reads the round complete), so device work the
+   action issues sees the data; a get's local counter does the same for
+   the destination's device; CmiCounterMove flushes a partial round's
+   writes, and the destroy of a device region registered with the network
+   flushes its device before done runs. CmiCounterLanded flushes the
+   network writes the counter's count includes, and
+   CmiRegionLandedUncounted those of the puts without a counter that the
+   region's count includes. Device work sees a network write into a device
+   region only after one of these calls, on the owner PE, that covers it; a
+   CmiSignal from another process writes no device memory and sets no
+   device for a firing to flush, so the firing of a counter fed only by
+   signals does not make a put without a counter visible to device work. A get without local
+   is never flushed:
+   device work may not see the data in dst even once CmiAttachmentInFlight
+   is 0. Where the network path is missing (no one-sided transfers, or
+   this process has no device operations or a table without allocationBase
+   or allocationId), such device puts and gets return
+   CMI_REGION_EUNSUPPORTED, with one notice.
    CmiPut and CmiGet issue a device copy with copyAsync on the caller's
    stream before they return, and abort if it fails. The completions are
    batched: a PE's device puts and gets on one stream of one device (the
@@ -710,8 +796,9 @@ typedef struct CmiDeviceOps {
   int (*poll)(void);
   /* The same-host members (optional; a table without allocationBase,
      ipcGetHandle, ipcOpen or ipcClose has no same-host device path, and
-     its transfers to another process return CMI_REGION_EUNSUPPORTED).
-     Each leaves no error pending in the device runtime when it fails. */
+     its transfers to a host peer go through the network, which needs
+     allocationBase and allocationId too). Each leaves no error pending in
+     the device runtime when it fails. */
   /* *base and *bytes receive the first address and the size of the
      allocation holding p; 0 on success */
   int (*allocationBase)(const void *p, uintptr_t *base, size_t *bytes);
@@ -732,6 +819,28 @@ typedef struct CmiDeviceOps {
      is visible to it; without them it tries the open. */
   uint64_t (*deviceKey)(int dev);
   int (*numDevices)(void); /* devices visible to this process */
+  /* The network members. */
+  /* makes the writes the network has completed into device dev's memory
+     visible to device work issued after this call. Called on the PE that
+     owns a counter whose round counted such writes (puts into a device
+     region, or a get into device memory with that counter as local):
+     before the counter's action runs (see "Device memory" above), when
+     CmiCounterValue finds a counter with no action complete, in
+     CmiCounterLanded, and in CmiCounterMove; on the PE that owns a device
+     region, in CmiRegionLandedUncounted when network puts without a counter
+     have landed in it, and in the destroy of a device region registered
+     with the network. dev need not be
+     the calling PE's current device: the member makes dev current for the
+     flush and restores the previous one. Optional: NULL where no flush is
+     needed */
+  void (*flushRemoteWrites)(int dev);
+  /* *id receives a number naming the allocation that holds p, never reused
+     for another allocation of this process; 0 on success. With
+     allocationBase, it registers device sources and destinations with the
+     network once per allocation. Required for the network path: a table
+     without either has none, and its device puts and gets to another
+     process without the IPC path return CMI_REGION_EUNSUPPORTED */
+  int (*allocationId)(const void *p, uint64_t *id);
 } CmiDeviceOps;
 /* Installs ops for the process, from any PE; the table must outlive the
    run. Installing the same table again is allowed; another one aborts.

@@ -150,8 +150,9 @@
     contribute_destroying  a contribution to a counter whose destroy waits
     contribute_zero  a contribution of weight 0
     contribute_early  (error-checking builds) above
-    action_pending_wrong_pe, move_wrong_pe  CmiCounterActionPending and
-                 CmiCounterMove on a PE that does not own the counter
+    action_pending_wrong_pe, move_wrong_pe, value_wrong_pe
+                 CmiCounterActionPending, CmiCounterMove and CmiCounterValue
+                 on a PE that does not own the counter
     move_pending   CmiCounterMove while the round's action is pending
     move_paired    CmiCounterMove while a region paired with the counter is
                    live
@@ -2909,6 +2910,7 @@ void wrongNewOnCtl(Ctl *m) {
   else if (m->round == 1) (void)CmiCounterLanded(c);
   else if (m->round == 2) (void)CmiRegionLandedUncounted(wrongRegion);
   else if (m->round == 3) (void)CmiCounterActionPending(c);
+  else if (m->round == 5) (void)CmiCounterValue(c);
   else CmiCounterMove(c, &st);
   fail("an owner call on PE %d was not refused", CmiMyPe());
 }
@@ -2924,6 +2926,7 @@ void landedWrongPe() { wrongPeNew(1); }
 void landedUncountedWrongPe() { wrongPeNew(2); }
 void actionPendingWrongPe() { wrongPeNew(3); }
 void moveWrongPe() { wrongPeNew(4); }
+void valueWrongPe() { wrongPeNew(5); }
 // A round fired and its action not started yet: CmiCounterMove refuses.
 void movePending() {
   c = CmiCounterCreate(1, CmiCounterActionFn(never, nullptr), 0);
@@ -3155,6 +3158,7 @@ static const Case kCases[] = {
     {"move", movem::start},         {"late_move", lateReg::startMove},
     {"action_pending_wrong_pe", aborts::actionPendingWrongPe},
     {"move_wrong_pe", aborts::moveWrongPe},
+    {"value_wrong_pe", aborts::valueWrongPe},
     {"move_pending", aborts::movePending},
     {"move_paired", aborts::movePaired},
     {"move_destroying", aborts::moveDestroying},

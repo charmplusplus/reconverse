@@ -74,7 +74,17 @@ struct alignas(CMI_CACHE_LINE_SIZE) CounterLine {
   std::atomic<void *> fireMsg;
   // the next line on the owner PE's fired list, as index + 1; 0 ends it
   std::atomic<uint32_t> firedNext;
+  // The GPUDirect flush (doc/internals/persistent-family.md): devMask holds
+  // a bit per device of the device regions in targets naming this counter
+  // (devBit), set by the owner PE; devPending the bits of the network
+  // writes that have arrived and not been flushed. Both 0 for a new counter.
+  std::atomic<uint32_t> devMask;
+  std::atomic<uint32_t> devPending;
 };
+// A device's bit in devMask and devPending; bit 31 means every device.
+inline uint32_t devBit(int dev) {
+  return dev >= 0 && dev < 31 ? 1u << dev : 1u << 31;
+}
 // address-free, so that two mappings of one page work (design 5.2)
 static_assert(std::atomic<int32_t>::is_always_lock_free,
               "the counter word must be lock-free");
@@ -89,11 +99,16 @@ static_assert(sizeof(CounterLine) == CMI_CACHE_LINE_SIZE,
 // or the next region's once the destroy has completed), which an in-process
 // put or get checks against its target's. Where the process has the shared
 // counter area, the slots are there too, for host peers (design 5.1).
+// flush holds kSlotDevice for a device region where the device table has
+// flushRemoteWrites, set by the owner PE at CmiRegionCreate, and kSlotFlushPending once a network put without a
+// counter has written the region since the owner PE last flushed its device
+// for it (regionSignalHandler; CmiRegionLandedUncounted clears it).
 struct RegionSlot {
   std::atomic<uint64_t> landed;
   std::atomic<uint32_t> generation;
-  uint32_t pad;
+  std::atomic<uint32_t> flush;
 };
+constexpr uint32_t kSlotDevice = 1, kSlotFlushPending = 2;
 static_assert(sizeof(RegionSlot) == 16, "a region slot is 16 bytes");
 
 // A PE's counters, in chunks of a page of lines, allocated by the owner PE
@@ -201,7 +216,14 @@ struct DeviceCopy {
   // the piece is a host peer's, reached through shared memory: line is the
   // handle's peerLine, and the region's slot its peerSlot
   bool peer;
+  uint8_t kind; // DeviceCopyKind
+  // kNetPut, kNetGet: the transfer's context (conv-region.cpp), which the
+  // completion issues and its network completion ends
+  void *net;
 };
+// What a batch entry's completion does: count a copy that has completed,
+// or issue a network transfer that waited for the stream (design 8.2 (c)).
+enum DeviceCopyKind : uint8_t { kDeviceCopy = 0, kNetPut = 1, kNetGet = 2 };
 
 // Per-PE state, touched only by its PE.
 struct PeState {
@@ -255,6 +277,16 @@ const CmiDeviceOps *needDeviceOps(const char *call);
 // device, and one of 256, gets its completion recorded.
 void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c);
+// conv-region.cpp: issues a kNetPut or kNetGet entry's network transfer.
+void issueDeviceNetwork(const DeviceCopy &c);
+// Why device puts (gets) to t's region from another process cannot go
+// through the network, or null where they can: that needs a device region
+// registered with it, puts with signal (one-sided gets), and device
+// operations here with allocationBase and allocationId.
+const char *deviceNetworkRefusal(const CmiTarget &t, bool put);
+inline bool deviceNetworkPath(const CmiTarget &t, bool put = true) {
+  return deviceNetworkRefusal(t, put) == nullptr;
+}
 // conv-region.cpp: a device copy's region and counter at its completion,
 // checked against the target's generations in every build; peerSlot is the
 // region's slot in a host peer's area for a peer copy, else null.
@@ -274,6 +306,25 @@ IpcMapping *ipcAcquire(const CmiTarget &t, const char **why);
 void ipcRelease(IpcMapping *m);
 // The mapped base of m.
 char *ipcMapped(const IpcMapping *m);
+// A network registration of a device allocation (conv-region-device.cpp).
+struct SourceReg;
+// For a device put's source or a device get's destination [p, p + bytes),
+// bytes > 0, through the network; the installed operations have
+// allocationBase and allocationId (deviceNetworkPath). *reg receives the
+// registration of the allocation holding it, made on a miss, its in-flight
+// count raised, and *mr its mr. Where there is none (allocationId or
+// allocationBase fails, or the range runs past the allocation): host
+// memory gets *reg null and *mr MR_NULL (the backend registers it for the
+// transfer); device memory returns false, with one notice per process.
+// Aborts if an entry of a freed allocation still has transfers in flight.
+// On the calling PE, never inside a network completion.
+bool sourceAcquire(const void *p, size_t bytes, const char *call,
+                   SourceReg **reg, comm_backend::mr_t *mr);
+// Lowers its in-flight count; any thread. Null is allowed.
+void sourceRelease(SourceReg *e);
+// +region_device_ipc and +region_device_reg_cache
+void deviceNodeInit(char **argv);
+bool deviceIpcOn();
 #if CMI_REGION_CHECKS
 // +region_test_completion_delay: spin in operationDone, for tests
 void testCompletionDelay();

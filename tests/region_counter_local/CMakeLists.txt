@@ -222,6 +222,8 @@ foreach(_pes 2 4)
     "CmiCounterActionPending: the counter belongs to PE 0; call this on that PE")
   region_counter_abort_test(move_wrong_pe ${_pes}
     "CmiCounterMove: the counter belongs to PE 0; call this on that PE")
+  region_counter_abort_test(value_wrong_pe ${_pes}
+    "CmiCounterValue: the counter belongs to PE 0; call this on that PE")
   # either refusal: see the test's comment
   region_counter_abort_test(detach_all_put ${_pes}
     "CmiPut: (the owner, PE 0, destroyed this target's region and detached this process|region slot 0 .generation 0. of PE 0 was destroyed)")

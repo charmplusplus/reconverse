@@ -5,6 +5,7 @@
 // (section 8).
 
 #include <algorithm>
+#include <iterator>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -72,7 +73,8 @@ void contributePeerRuns(std::vector<std::pair<CounterLine *, CmiAttachmentRec *>
   }
 }
 
-// The completion of one batch, on the PE that issued it: each copy's
+// The completion of one batch, on the PE that issued it: each network
+// entry issues its transfer, which its own completion ends; each copy's
 // region and counter are checked against its target's generations (a host
 // peer's through the owner's area); each counter is decremented once by the
 // number of the batch's puts it received (design 5.3 (a) and (b) with weight
@@ -85,6 +87,10 @@ void batchDone(void *arg) {
   std::vector<std::pair<CounterLine *, CmiAttachmentRec *>> peerLines;
   std::vector<RegionSlot *> peerSlots;
   for (const DeviceCopy &c : b->copies) {
+    if (c.kind != kDeviceCopy) {
+      issueDeviceNetwork(c);
+      continue;
+    }
     checkLiveAtCompletion(c.handle->target, c.line,
                           c.peer ? c.handle->peerSlot : nullptr,
                           c.put ? "CmiPut" : "CmiGet");
@@ -107,6 +113,7 @@ void batchDone(void *arg) {
   }
   contributeRuns(locals, false);
   for (const DeviceCopy &c : b->copies) {
+    if (c.kind != kDeviceCopy) continue; // ended by its network completion
     c.handle->inFlight.fetch_sub(1, std::memory_order_release);
     operationDone(c.rec);
   }
@@ -268,6 +275,171 @@ int CmiRegionDeviceIpcMappings(void) {
 }
 
 // ---------------------------------------------------------------------------
+// The process's network registrations of device sources and destinations
+// (doc/internals/persistent-family.md, "The registration cache"): one per
+// allocation, keyed by its base and checked against its allocation id at
+// every lookup. An entry leaves the table only with nothing in flight, and
+// is deregistered by the lookup that removes it, on a PE.
+
+namespace cmi_region {
+
+struct SourceReg {
+  uintptr_t base;
+  size_t bytes;
+  uint64_t id;
+  comm_backend::mr_t mr;
+  int inFlight; // transfers issued and not locally complete
+  uint64_t lastUse;
+};
+
+} // namespace cmi_region
+
+namespace {
+
+std::atomic<bool> g_unregWarned{false};
+
+// No registration for [p, p + bytes): true for host memory (the backend
+// registers it for the transfer); false for device memory, with one
+// notice per process.
+bool unregistered(const CmiDeviceOps *ops, const void *p, size_t bytes,
+                  const char *call, const char *why) {
+  if (ops->pointerDevice(p) < 0) return true;
+  if (!g_unregWarned.exchange(true))
+    CmiError("Reconverse> regions: %s from process %d: device memory at %p "
+             "(%zu bytes) cannot be registered with the network: %s; such "
+             "device puts and gets to another process return "
+             "CMI_REGION_EUNSUPPORTED\n", call, CmiMyNode(), p, bytes, why);
+  return false;
+}
+
+std::mutex g_regLock;
+std::map<uintptr_t, SourceReg *> g_regs; // by base
+uint64_t g_regClock = 0;
+size_t g_regMax = 1024; // +region_device_reg_cache
+bool g_deviceIpc = true; // +region_device_ipc
+
+// Takes e, an entry of a freed allocation, out of the table; dead collects
+// it for deregistration. Under g_regLock.
+void regRemoveFreed(SourceReg *e, std::vector<SourceReg *> &dead) {
+  if (e->inFlight > 0)
+    CmiAbort("CmiPut/CmiGet: the device allocation at %p (%zu bytes) was "
+             "freed while %d device puts from it or gets into it to another "
+             "process were in flight; a device put's source and a device "
+             "get's destination must stay allocated until local's decrement, "
+             "or, without local, until CmiAttachmentInFlight(a) is 0 "
+             "(conv-region.h, CmiPut)\n",
+             (void *)e->base, e->bytes, e->inFlight);
+  g_regs.erase(e->base);
+  dead.push_back(e);
+}
+
+} // namespace
+
+namespace cmi_region {
+
+bool sourceAcquire(const void *p, size_t bytes, const char *call,
+                   SourceReg **reg, comm_backend::mr_t *mr) {
+  *reg = nullptr;
+  *mr = comm_backend::MR_NULL;
+  const CmiDeviceOps *ops = deviceOps();
+  uint64_t id = 0;
+  if (ops->allocationId(p, &id) != 0)
+    return unregistered(ops, p, bytes, call,
+                        "the device operations' allocationId failed for it");
+  const char *why = nullptr;
+  uintptr_t a = (uintptr_t)p;
+  std::vector<SourceReg *> dead;
+  SourceReg *e = nullptr;
+  {
+    std::lock_guard<std::mutex> g(g_regLock);
+    auto it = g_regs.upper_bound(a);
+    if (it != g_regs.begin()) {
+      SourceReg *c = std::prev(it)->second;
+      if (a - c->base < c->bytes) {
+        if (c->id != id) regRemoveFreed(c, dead); // another allocation now
+        else if (bytes > c->bytes - (a - c->base))
+          why = "it runs past the end of its allocation";
+        else e = c;
+      }
+    }
+    if (e == nullptr && why == nullptr) {
+      uintptr_t base = 0;
+      size_t n = 0;
+      if (ops->allocationBase(p, &base, &n) != 0) {
+        why = "the device operations' allocationBase failed for it";
+      } else if (a < base || a - base > n || bytes > n - (a - base)) {
+        why = "it runs past the end of its allocation";
+      } else {
+        // entries over this allocation's range are of freed allocations
+        for (auto o = g_regs.lower_bound(base);
+             o != g_regs.end() && o->first < base + n;)
+          regRemoveFreed((o++)->second, dead);
+        e = new SourceReg{base, n, id,
+                          comm_backend::registerMemory((void *)base, n), 0, 0};
+        g_regs[base] = e;
+        while (g_regs.size() > g_regMax) {
+          SourceReg *lru = nullptr;
+          for (auto &kv : g_regs)
+            if (kv.second != e && kv.second->inFlight == 0 &&
+                (lru == nullptr || kv.second->lastUse < lru->lastUse))
+              lru = kv.second;
+          if (lru == nullptr) break; // every other entry is in flight
+          g_regs.erase(lru->base);
+          dead.push_back(lru);
+        }
+        CmiAssert(g_regs.size() <= g_regMax ||
+                  std::all_of(g_regs.begin(), g_regs.end(),
+                              [e](const std::pair<const uintptr_t,
+                                                  SourceReg *> &kv) {
+                                return kv.second == e ||
+                                       kv.second->inFlight > 0;
+                              }));
+      }
+    }
+    if (e != nullptr) {
+      e->inFlight++;
+      e->lastUse = ++g_regClock;
+      *mr = e->mr;
+    }
+  }
+  for (SourceReg *d : dead) {
+    comm_backend::deregisterMemory(d->mr);
+    delete d;
+  }
+  *reg = e;
+  return e != nullptr || unregistered(ops, p, bytes, call, why);
+}
+
+void sourceRelease(SourceReg *e) {
+  if (e == nullptr) return;
+  std::lock_guard<std::mutex> g(g_regLock);
+  e->inFlight--;
+}
+
+bool deviceIpcOn() { return g_deviceIpc; }
+
+void deviceNodeInit(char **argv) {
+  int n = (int)g_regMax;
+  if (CmiGetArgIntDesc(argv, "+region_device_reg_cache", &n,
+                       "network registrations of device sources and "
+                       "destinations a process keeps (default 1024)")) {
+    if (n < 1) CmiAbort("+region_device_reg_cache %d: give at least 1\n", n);
+    g_regMax = (size_t)n;
+  }
+  char *v = nullptr;
+  if (CmiGetArgStringDesc(argv, "+region_device_ipc", &v,
+                          "on (default) or off: whether a device put or get "
+                          "from a host peer goes through a CUDA or HIP IPC "
+                          "mapping (+ipc); off, it goes through the network")) {
+    if (strcmp(v, "off") == 0) g_deviceIpc = false;
+    else if (strcmp(v, "on") != 0)
+      CmiAbort("+region_device_ipc %s: give on or off\n", v);
+  }
+}
+
+} // namespace cmi_region
+
+// ---------------------------------------------------------------------------
 // The mock operations: device memory is host memory, recorded with its
 // device (two devices, 0 and 1). Each PE has a current device (0 at start;
 // CmiDeviceOpsMockSetDevice), which copyAsync returns as the device of every
@@ -279,7 +451,9 @@ int CmiRegionDeviceIpcMappings(void) {
 // memory comes from its region arena; a handle names an arena range, and an
 // open maps the owner's arena (conv-region-shm.cpp) and records the range as
 // device memory here. Memory outside the arena has no handle, as VMM memory
-// has no legacy CUDA handle.
+// has no legacy CUDA handle. The last allocation freed outside the arena is
+// kept, and the next allocation of its size returns it, as a device
+// allocator's cache would: a test can allocate over a freed address.
 
 namespace {
 
@@ -295,6 +469,8 @@ struct MockAlloc {
 std::mutex g_mockLock;
 std::map<uintptr_t, MockAlloc> g_mockAllocs; // by base
 uint64_t g_mockSerial = 0;
+void *g_mockFreed = nullptr; // the last block freed outside the arena
+size_t g_mockFreedBytes = 0;
 
 constexpr uint32_t kMockIpcMagic = 0x4350494du; // "MIPC"
 struct MockIpcHandle {
@@ -348,9 +524,13 @@ void *mockAllocDevice(size_t n, int dev) {
   if (dev < 0 || dev >= kMockDevices || n == 0) return nullptr;
   void *p = hostPeers() ? arenaAlloc(n) : nullptr;
   bool inArena = p != nullptr;
+  std::lock_guard<std::mutex> g(g_mockLock);
+  if (p == nullptr && g_mockFreed != nullptr && g_mockFreedBytes == n) {
+    p = g_mockFreed;
+    g_mockFreed = nullptr;
+  }
   if (p == nullptr) p = malloc(n);
   if (p == nullptr) return nullptr;
-  std::lock_guard<std::mutex> g(g_mockLock);
   g_mockAllocs[(uintptr_t)p] = MockAlloc{n, dev, inArena, ++g_mockSerial, 0};
   return p;
 }
@@ -358,6 +538,7 @@ void *mockAllocDevice(size_t n, int dev) {
 void mockFreeDevice(void *p) {
   size_t bytes = 0;
   bool inArena = false;
+  void *release = p;
   {
     std::lock_guard<std::mutex> g(g_mockLock);
     auto it = g_mockAllocs.find((uintptr_t)p);
@@ -365,10 +546,15 @@ void mockFreeDevice(void *p) {
       bytes = it->second.bytes;
       inArena = it->second.inArena;
       g_mockAllocs.erase(it);
+      if (!inArena) {
+        release = g_mockFreed;
+        g_mockFreed = p;
+        g_mockFreedBytes = bytes;
+      }
     }
   }
   if (inArena) arenaFree(p, bytes);
-  else free(p);
+  else free(release);
 }
 
 int mockPoll(void) {
@@ -449,6 +635,19 @@ uint64_t mockDeviceKey(int dev) {
 
 int mockNumDevices(void) { return kMockDevices; }
 
+// The mock's device memory is host memory: nothing to flush. Tests count
+// the calls through a table that forwards to this one.
+void mockFlushRemoteWrites(int) {}
+
+// The allocation's serial number (an opened IPC range: the owner's).
+int mockAllocationId(const void *p, uint64_t *id) {
+  std::lock_guard<std::mutex> g(g_mockLock);
+  auto it = mockFind(p);
+  if (it == g_mockAllocs.end()) return -1;
+  *id = it->second.serial;
+  return 0;
+}
+
 CmiDeviceOps makeMockOps() {
   CmiDeviceOps o{};
   o.pointerDevice = mockPointerDevice;
@@ -463,6 +662,8 @@ CmiDeviceOps makeMockOps() {
   o.ipcClose = mockIpcClose;
   o.deviceKey = mockDeviceKey;
   o.numDevices = mockNumDevices;
+  o.flushRemoteWrites = mockFlushRemoteWrites;
+  o.allocationId = mockAllocationId;
   return o;
 }
 const CmiDeviceOps g_mockOps = makeMockOps();
