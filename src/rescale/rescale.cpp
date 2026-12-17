@@ -192,7 +192,7 @@ const char *CmiRescaleRefusal(void) {
 void CmiRescaleRefuseAtStartup(void) {
   const char *why = CmiRescaleRefusal();
   if (why == nullptr) return;
-  if (comm_backend::getMyNodeId() == 0) fprintf(stderr, "Error: %s\n", why);
+  if (comm_backend::getMyNodeId() == 0) CmiError("Error: %s\n", why);
   CmiStartupExit();
 }
 

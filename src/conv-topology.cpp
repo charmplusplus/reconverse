@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #define DEBUGP(x) /** CmiPrintf x; */
@@ -173,17 +174,19 @@ public:
 
   void print()
   {
-    int i;
+    // each line is assembled first and printed with one CmiPrintf
     CmiPrintf("Charm++> Cpu topology info:\n");
-    CmiPrintf("PE to node map: ");
-    for (i = 0; i < CmiNumPes(); i++) CmiPrintf("%d ", nodeIDs[i]);
-    CmiPrintf("\n");
+    std::string line = "PE to node map: ";
+    for (int i = 0; i < CmiNumPes(); i++)
+      line += std::to_string(nodeIDs[i]) + " ";
+    CmiPrintf("%s\n", line.c_str());
     CmiPrintf("Node to PE map:\n");
-    for (i = 0; i < numNodes; i++)
+    for (int i = 0; i < numNodes; i++)
     {
-      CmiPrintf("Chip #%d: ", i);
-      for (int j = 0; j < bynodes[i].size(); j++) CmiPrintf("%d ", bynodes[i][j]);
-      CmiPrintf("\n");
+      line = "Chip #" + std::to_string(i) + ": ";
+      for (int j = 0; j < bynodes[i].size(); j++)
+        line += std::to_string(bynodes[i][j]) + " ";
+      CmiPrintf("%s\n", line.c_str());
     }
   }
 };
