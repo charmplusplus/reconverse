@@ -107,8 +107,8 @@ one without a message, and a build linked an LCI from another branch.
 Configuring prints one line saying which LCI was chosen, for example
 
 ```
--- LCI: <build>/_deps/lci-src, LCI 2.0.0-dev, fetched at f54e1d863c409a74bf96bfefe0df5aef6ee55143
--- LCI: /opt/lci/lib/cmake/LCI, LCI 2.0.0-dev-14fc08e, installed (named by LCI_ROOT=/opt/lci (environment)), not the pinned commit f54e1d863c409a74bf96bfefe0df5aef6ee55143
+-- LCI: <build>/_deps/lci-src, LCI 2.0.0-dev, fetched at 60e829841181701ef37f34f4f1def0661b9345fe
+-- LCI: /opt/lci/lib/cmake/LCI, LCI 2.0.0-dev-14fc08e, installed (named by LCI_ROOT=/opt/lci (environment)), not the pinned commit 60e829841181701ef37f34f4f1def0661b9345fe
 ```
 
 An installed LCI is compared with the pin through the commit hash at the end
@@ -552,25 +552,42 @@ one of these on the owner PE; a `CmiSignal` from another process writes no
 device memory and sets no device for a firing to flush. Work queued on the stream after
 such a put or get runs before the transfer: do not change a put's source
 before its `local` fires, and do not read a get's destination before then.
-In a run of several processes with one-sided transfers every device region
-is registered with the network when it is created, whichever path its
-transfers take; only `+nordma` avoids it. Where the network has no
-one-sided transfers (`+nordma`), for a host region with a stream, where the
-device operations lack `allocationBase` or `allocationId`, and for device
-memory whose allocation they cannot find (one notice), a device put or get
-to another process without the IPC path returns `CMI_REGION_EUNSUPPORTED`.
+In a run of several processes where the network has one-sided transfers and
+put with signal, every device region is registered with the network when it
+is created, whichever path its transfers take; `+nordma` avoids it, and so
+does a network without put with signal (`+lci_no_put_signal`), where device
+transfers are staged and no registration is used. Where the network has no
+one-sided transfers (`+nordma`, the LCW backend), or no put with signal,
+device puts and gets to another process without the
+IPC path are staged through host memory: the origin copies a put's source
+into pinned memory on its stream and sends the put message, and the owner
+copies it into the region on a stream of its own and decrements the
+counter once that copy has completed; a get is the get request, a copy out
+of the region at the owner and the reply, copied into device memory at the
+reader. Every device operations table must have `allocPinned`,
+`freePinned` and `runtimeStream` (`CmiRegionSetDeviceOps` aborts without
+them; the native and mock tables have them). The process's PEs share one
+pool of pinned buffers, kept for reuse up to 64 MiB of unused ones. A
+process that stages says so once. For a host region with a stream, where
+the device operations lack `allocationBase` or `allocationId` and the
+transfer would take the network, and for device memory whose allocation
+they cannot find (one notice), a device put or get to another process
+without the IPC path returns `CMI_REGION_EUNSUPPORTED`.
 
 **Device memory must be registrable with the NIC.** In a run of several
-processes with one-sided transfers, the memory of every device region, the
-device source of a put and the device destination of a get to another
-process are registered with the NIC, which needs GPUDirect RDMA (the
-peermem kernel module, or DMA-BUF). If a registration fails, LCI aborts
-inside it: at `CmiRegionCreate` for a region, when the transfer is issued
-for a source or destination. The remedy is `+nordma`, which also turns off
-one-sided transfers for host regions; device puts and gets to another
-process without the IPC path then return `CMI_REGION_EUNSUPPORTED`. A
-fallback that stages such transfers through host memory instead will
-follow in a separate pull request, once uiuc-hpc/lci#248 is available.
+processes where the network has one-sided transfers and put with signal,
+the memory of every device region, the device source of a put and the
+device destination of a get to another process are registered with the
+NIC, which needs GPUDirect RDMA (the peermem kernel module, or DMA-BUF).
+If a registration fails, LCI aborts inside it: at `CmiRegionCreate` for a
+region, when the transfer is issued for a source or destination. Such a
+transfer is not staged. The remedy is `+nordma`, which also turns off
+one-sided transfers for host regions, or `+lci_no_put_signal`; with
+either, device puts and gets to another process without the IPC path are
+staged as above. A fallback that stages a transfer whose registration
+fails is tracked in
+[reconverse#395](https://github.com/charmplusplus/reconverse/issues/395); it depends on
+uiuc-hpc/lci#248, which lets LCI report a failed registration.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`

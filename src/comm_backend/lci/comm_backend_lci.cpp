@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #if CMK_CUDA
+#include <cuda.h>
 #include <cuda_runtime.h>
 #elif CMK_HIP
 #include <hip/hip_runtime.h>
@@ -1307,6 +1308,24 @@ namespace {
 // into the other GPU. Host memory, managed memory and memory on the current
 // GPU leave the current device alone. The previous device is made current
 // again at the end of the scope.
+//
+// Every registration passes through here, host memory included, so the
+// pointer is classified with the CUDA driver call cuPointerGetAttributes,
+// as LCI's own get_buffer_attr does: it reads the memory type and device
+// ordinal without creating a context, where cudaPointerGetAttributes
+// initializes the CUDA runtime and can create a primary context on device 0
+// in a process that never used CUDA. For memory the driver does not know,
+// the call succeeds and leaves the memory type 0; before cuInit (LCI's CUDA
+// accelerator calls it at startup) it fails with CUDA_ERROR_NOT_INITIALIZED,
+// and no device memory can exist then. The runtime calls cudaGetDevice and
+// cudaSetDevice run only for device memory, whose owner already uses CUDA.
+//
+// HIP has no call below the runtime for this: hipPointerGetAttributes and
+// the driver-style hipDrvPointerGetAttributes both initialize the HIP
+// runtime, which sets up every device at once rather than a context per
+// device on first use. LCI's HIP accelerator already calls hipInit at
+// startup and hipPointerGetAttributes for every registration, so the call
+// here initializes nothing new.
 class BufferDeviceScope {
   int prev_ = -1;
 
@@ -1314,18 +1333,23 @@ public:
   explicit BufferDeviceScope(const void *p) {
     int cur = -1;
 #if CMK_CUDA
-    cudaPointerAttributes a;
-    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
-      (void)cudaGetLastError();
+    CUmemorytype type = (CUmemorytype)0;
+    unsigned int managed = 0;
+    int dev = -1;
+    CUpointer_attribute attrs[3] = {CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                                    CU_POINTER_ATTRIBUTE_IS_MANAGED,
+                                    CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL};
+    void *data[3] = {&type, &managed, &dev};
+    if (cuPointerGetAttributes(3, attrs, data, (CUdeviceptr)p) !=
+        CUDA_SUCCESS)
       return;
-    }
-    if (a.type != cudaMemoryTypeDevice) return;
+    if (type != CU_MEMORYTYPE_DEVICE || managed || dev < 0) return;
     if (cudaGetDevice(&cur) != cudaSuccess) {
       (void)cudaGetLastError();
       return;
     }
-    if (cur == a.device) return;
-    if (cudaSetDevice(a.device) != cudaSuccess) {
+    if (cur == dev) return;
+    if (cudaSetDevice(dev) != cudaSuccess) {
       (void)cudaGetLastError();
       return;
     }

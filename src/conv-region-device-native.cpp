@@ -61,9 +61,14 @@ int currentDevice() {
   return d;
 }
 
-// The device of stream: the runtime's answer where it has one, else the
-// current device.
+// This PE's runtime streams (runtimeStream), by device; null where not made.
+thread_local std::vector<GpuStream> t_runtimeStreams;
+
+// The device of stream: a runtime stream's, the runtime's answer where it
+// has one, else the current device.
 int streamDevice(void *stream) {
+  for (size_t d = 0; stream != nullptr && d < t_runtimeStreams.size(); d++)
+    if ((void *)t_runtimeStreams[d] == stream) return (int)d;
 #if CMK_CUDA && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
   int d = 0;
   if (stream != nullptr) {
@@ -432,6 +437,45 @@ int nativeAllocationId(const void *p, uint64_t *id) {
   return 0;
 }
 
+// Portable: page-locked for every device of the process, since its PEs,
+// on any device, share the staging pool.
+void *nativeAllocPinned(size_t n) {
+  void *p = nullptr;
+#if CMK_CUDA
+  if (cudaHostAlloc(&p, n, cudaHostAllocPortable) != cudaSuccess) {
+#else
+  if (hipHostMalloc(&p, n, hipHostMallocPortable) != hipSuccess) {
+#endif
+    (void)GPU(GetLastError)();
+    return nullptr;
+  }
+  return p;
+}
+
+void nativeFreePinned(void *p) {
+#if CMK_CUDA
+  (void)cudaFreeHost(p);
+#else
+  (void)hipHostFree(p);
+#endif
+}
+
+// A non-blocking stream of dev per PE, made on first use with dev current.
+void *nativeRuntimeStream(int dev) {
+  if (dev < 0) return nullptr;
+  if ((int)t_runtimeStreams.size() <= dev) t_runtimeStreams.resize(dev + 1);
+  if (t_runtimeStreams[dev] != nullptr) return (void *)t_runtimeStreams[dev];
+  int cur = currentDevice();
+  if (cur != dev && GPU(SetDevice)(dev) != GPU(Success))
+    CmiAbort("regions: could not make device %d current\n", dev);
+  GpuStream s;
+  if (GPU(StreamCreateWithFlags)(&s, GPU(StreamNonBlocking)) != GPU(Success))
+    CmiAbort("regions: could not create a stream on device %d\n", dev);
+  if (cur != dev) (void)GPU(SetDevice)(cur);
+  t_runtimeStreams[dev] = s;
+  return (void *)s;
+}
+
 CmiDeviceOps makeNativeOps() {
   CmiDeviceOps o{};
   o.pointerDevice = nativePointerDevice;
@@ -453,6 +497,9 @@ CmiDeviceOps makeNativeOps() {
   o.flushRemoteWrites = nativeFlushRemoteWrites;
 #endif
   o.allocationId = nativeAllocationId;
+  o.allocPinned = nativeAllocPinned;
+  o.freePinned = nativeFreePinned;
+  o.runtimeStream = nativeRuntimeStream;
   return o;
 }
 const CmiDeviceOps g_nativeOps = makeNativeOps();

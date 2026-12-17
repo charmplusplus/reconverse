@@ -59,6 +59,8 @@ enum Path {
   kPathGetDeviceIpc,
   kPathPutDeviceSignal, // a device put with signal through the network
   kPathGetDeviceRdma,   // a device get through the network
+  kPathPutDeviceStaged, // a device put staged through host memory
+  kPathGetDeviceStaged,
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
@@ -893,20 +895,63 @@ void checkInRegion(const CmiRegionRec *r, uint64_t addr, uint64_t bytes,
              (unsigned long long)base);
 }
 
+// A put that a message carried is in place: its counter, or its region's
+// landed count.
+void putLanded(uint16_t flags, uint32_t counterIndex, uint32_t counterGen,
+               uint32_t regionSlot) {
+  if (flags & kTargetHasCounter) {
+    contributeArrived(arrivedLine(peState()->rank, counterIndex, &counterGen,
+                                  "CmiPut"),
+                      "CmiPut");
+  } else {
+    regionSlotOf(peState()->rank, regionSlot)
+        ->landed.fetch_add(1, std::memory_order_release);
+    qdCount(0, 1);
+  }
+}
+
+// The owner's copy of a staged put into its device region (kStagedArrival)
+// or out of it for a staged get (kStagedReply): the pinned buffer, and what
+// its completion lands or replies to.
+struct StagedOwner {
+  void *bounce;
+  uint64_t bytes;
+  uint32_t counterIndex, counterGen, regionSlot, regionGen;
+  uint16_t flags;
+  int32_t pe;  // the origin, or the reader
+  void *reply; // the reader's GetCtx
+};
+
+// Issues the owner's copy on the runtime stream of the region's device, as
+// a batch entry of kind kind (deviceEntryDone).
+void ownerStagedCopy(const CmiRegionRec *r, void *dst, const void *src,
+                     StagedOwner *s, uint8_t kind) {
+  DeviceCopy c{};
+  c.put = kind == kStagedArrival;
+  c.kind = kind;
+  c.net = s;
+  deviceIssue(dst, src, s->bytes, deviceOps()->runtimeStream(r->devId), c);
+}
+
+// A put into a device region lands at the owner's copy's completion; one of
+// 0 bytes (a device put through the network sends those) has nothing to
+// copy and lands here.
 void putDataHandler(void *vmsg) {
   auto *m = static_cast<PutDataMsg *>(vmsg);
   CmiRegionRec *r = liveRegion(m->regionSlot, m->regionGen, m->fromPe, "CmiPut");
   checkInRegion(r, m->pieceAddr + m->offset, m->bytes, m->fromPe, "CmiPut");
-  memcpy((char *)(uintptr_t)m->pieceAddr + m->offset, m + 1, m->bytes);
-  if (m->flags & kTargetHasCounter) {
-    contributeArrived(arrivedLine(peState()->rank, m->counterIndex,
-                                  &m->counterGen, "CmiPut"),
-                      "CmiPut");
-  } else {
-    regionSlotOf(peState()->rank, m->regionSlot)
-        ->landed.fetch_add(1, std::memory_order_release);
-    qdCount(0, 1);
+  char *dst = (char *)(uintptr_t)m->pieceAddr + m->offset;
+  if (r->kind == CMI_MEM_DEVICE && m->bytes > 0) {
+    auto *s = new StagedOwner{stagingAcquire(m->bytes, "CmiPut"), m->bytes,
+                              m->counterIndex, m->counterGen, m->regionSlot,
+                              m->regionGen, m->flags, m->fromPe, nullptr};
+    memcpy(s->bounce, m + 1, m->bytes);
+    CmiFree(m);
+    ownerStagedCopy(r, dst, s->bounce, s, kStagedArrival);
+    return;
   }
+  memcpy(dst, m + 1, m->bytes);
+  putLanded(m->flags, m->counterIndex, m->counterGen, m->regionSlot);
   CmiFree(m);
 }
 
@@ -917,13 +962,18 @@ struct GetCtx {
   CmiCounter local;
   void *dst;
   CmiAttachmentRec *handle; // its in-flight count
-  // a device get through the network (issueDeviceNetwork): its
+  // a device get through the network (deviceEntryDone): its
   // destination's registration, or null; and what the batch issues
   SourceReg *reg;
   comm_backend::mr_t mr;
   uint64_t src;
   size_t bytes;
   uint32_t flushBits; // devBit of a device dst, for local's flush; or 0
+  // a staged get into device memory: dst's device, and the pinned buffer
+  // the reply is copied through
+  bool stageDst;
+  int dstDev;
+  void *bounce;
 };
 struct GetRequestMsg {
   char core[CmiMsgHeaderSizeBytes];
@@ -939,19 +989,33 @@ struct GetReplyMsg {
   // the data follows
 };
 
+// The reader checked that the reply fits a message (CmiGet).
+void sendGetReply(int replyPe, GetCtx *ctx, const void *data, uint64_t bytes) {
+  int size = (int)(sizeof(GetReplyMsg) + bytes);
+  auto *r = static_cast<GetReplyMsg *>(CmiAlloc(size));
+  r->bytes = bytes;
+  r->ctx = ctx;
+  memcpy(r + 1, data, bytes);
+  CmiSetHandler(r, CpvAccess(regionGetReplyHandlerIdx));
+  CmiSyncSendAndFree(replyPe, size, r);
+}
+
+// From a device region (a staged get), the reply waits for the owner's copy
+// out of it.
 void getRequestHandler(void *vmsg) {
   auto *m = static_cast<GetRequestMsg *>(vmsg);
   CmiRegionRec *reg = liveRegion(m->regionSlot, m->regionGen, m->replyPe,
                                  "CmiGet");
   checkInRegion(reg, m->src, m->bytes, m->replyPe, "CmiGet");
-  // the reader checked that the reply fits a message (CmiGet)
-  int size = (int)(sizeof(GetReplyMsg) + m->bytes);
-  auto *r = static_cast<GetReplyMsg *>(CmiAlloc(size));
-  r->bytes = m->bytes;
-  r->ctx = m->ctx;
-  memcpy(r + 1, (const void *)(uintptr_t)m->src, m->bytes);
-  CmiSetHandler(r, CpvAccess(regionGetReplyHandlerIdx));
-  CmiSyncSendAndFree(m->replyPe, size, r);
+  const void *src = (const void *)(uintptr_t)m->src;
+  if (reg->kind == CMI_MEM_DEVICE) {
+    auto *s = new StagedOwner{stagingAcquire(m->bytes, "CmiGet"), m->bytes, 0,
+                              0, 0, 0, 0, m->replyPe, m->ctx};
+    CmiFree(m);
+    ownerStagedCopy(reg, s->bounce, src, s, kStagedReply);
+    return;
+  }
+  sendGetReply(m->replyPe, m->ctx, src, m->bytes);
   CmiFree(m);
 }
 
@@ -971,10 +1035,24 @@ void getDone(GetCtx *ctx) {
   delete ctx;
 }
 
+// Into device memory (a staged get), through a pinned buffer and a copy on
+// the runtime stream of dst's device, which completes the get.
 void getReplyHandler(void *vmsg) {
   auto *m = static_cast<GetReplyMsg *>(vmsg);
-  memcpy(m->ctx->dst, m + 1, m->bytes);
-  getDone(m->ctx);
+  GetCtx *ctx = m->ctx;
+  if (ctx->stageDst) {
+    ctx->bounce = stagingAcquire(m->bytes, "CmiGet");
+    memcpy(ctx->bounce, m + 1, m->bytes);
+    CmiFree(m);
+    DeviceCopy c{};
+    c.kind = kStagedGetDone;
+    c.net = ctx;
+    deviceIssue(ctx->dst, ctx->bounce, ctx->bytes,
+                deviceOps()->runtimeStream(ctx->dstDev), c);
+    return;
+  }
+  memcpy(ctx->dst, m + 1, m->bytes);
+  getDone(ctx);
   CmiFree(m);
 }
 
@@ -987,21 +1065,27 @@ struct PutCtx {
   CmiAttachRec *rec;
   CmiCounter local;
   CmiAttachmentRec *handle; // its in-flight count
-  // a device put through the network (issueDeviceNetwork): its source's
-  // registration, or null; and what the batch's completion issues
+  // a device put through the network (deviceEntryDone): its source's
+  // registration, or null; and what the batch's completion issues (a
+  // staged put: src is the pinned buffer its message is made from)
   SourceReg *reg;
   comm_backend::mr_t mr;
   const void *src;
   size_t bytes, offset;
 };
 
-void putLocalDone(comm_backend::Status status) {
-  auto *ctx = static_cast<PutCtx *>(status.user_context);
+// A put's source may be reused: a put with signal's local completion, or a
+// staged put's message sent.
+void putDone(PutCtx *ctx) {
   sourceRelease(ctx->reg);
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiPut");
   ctx->handle->inFlight.fetch_sub(1, std::memory_order_release); // as getDone
   operationDone(ctx->rec);
   delete ctx;
+}
+
+void putLocalDone(comm_backend::Status status) {
+  putDone(static_cast<PutCtx *>(status.user_context));
 }
 
 } // namespace
@@ -1484,7 +1568,11 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   r->generation = ps->regionGen[slot];
   r->mr = comm_backend::MR_NULL;
   memset(r->rkey, 0, sizeof(r->rkey));
-  if (g_useRma && CmiNumNodes() > 1) {
+  // A device region is registered only where the network has put with
+  // signal: without it, device puts and gets to another process are staged
+  // through host memory (deviceVia) and no transfer uses the rkey.
+  if (g_useRma && CmiNumNodes() > 1 &&
+      (kind != CMI_MEM_DEVICE || g_usePutSignal)) {
     // registered once, on this PE's network device (design 6); the backend
     // registers device memory by the pointer's kind (GPUDirect)
     r->mr = comm_backend::registerMemory(base, bytes);
@@ -1909,10 +1997,32 @@ void showPath(Path path, size_t bytes, const CmiTarget &t) {
               "reads device memory through the network, issued once the "
               "stream's work has completed\n", bytes, t.ownerNode);
     break;
+  case kPathPutDeviceStaged:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiPut to process %d "
+              "is staged through host memory: a copy to pinned memory on the "
+              "stream, a message, and the owner's copy into the region\n",
+              bytes, t.ownerNode);
+    break;
+  case kPathGetDeviceStaged:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiGet from process %d "
+              "is staged through host memory: a request once the stream's "
+              "work has completed, the owner's copy out of the region, and "
+              "a reply\n", bytes, t.ownerNode);
+    break;
   default:
     break;
   }
 }
+
+void checkPutMessageBytes(size_t bytes);
+void checkGetMessageBytes(size_t bytes) {
+  if (bytes > (size_t)INT_MAX - sizeof(GetReplyMsg))
+    CmiAbort("CmiGet: a get of %zu bytes from another process travels in one "
+             "message here, and a message holds at most %zu bytes of data; "
+             "split the get\n", bytes, (size_t)INT_MAX - sizeof(GetReplyMsg));
+}
+void sendPutMessage(const CmiTarget &t, size_t offset, const void *src,
+                    size_t bytes);
 
 void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
                const void *src, size_t bytes, CmiCounter local) {
@@ -1929,11 +2039,22 @@ void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
         new PutCtx{rec, local, a, nullptr, comm_backend::MR_NULL, nullptr, 0, 0});
     return;
   }
+  checkPutMessageBytes(bytes);
+  showPath(kPathPutMessage, bytes, t);
+  sendPutMessage(t, offset, src, bytes);
+  if (local != nullptr) contributeLocal(local, "CmiPut");
+  operationDone(rec);
+}
+
+void checkPutMessageBytes(size_t bytes) {
   if (bytes > (size_t)INT_MAX - sizeof(PutDataMsg))
     CmiAbort("CmiPut: a put of %zu bytes to another process travels in one "
              "message here, and a message holds at most %zu bytes of data; "
              "split the put\n", bytes, (size_t)INT_MAX - sizeof(PutDataMsg));
-  showPath(kPathPutMessage, bytes, t);
+}
+
+void sendPutMessage(const CmiTarget &t, size_t offset, const void *src,
+                    size_t bytes) {
   int size = (int)(sizeof(PutDataMsg) + bytes);
   auto *m = static_cast<PutDataMsg *>(CmiAlloc(size));
   m->pieceAddr = t.pieceAddr;
@@ -1949,8 +2070,6 @@ void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
   memcpy(m + 1, src, bytes);
   CmiSetHandler(m, CpvAccess(regionPutDataHandlerIdx));
   CmiSyncSendAndFree(t.ownerPe, size, m);
-  if (local != nullptr) contributeLocal(local, "CmiPut");
-  operationDone(rec);
 }
 
 // A host peer's put (design 5.2 (b), 6): one copy into the piece through
@@ -2005,7 +2124,6 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
     if (hasCounter) L = liveLine(a, counted(a), call);
   }
   qdIssued(t, hasCounter, local, peer);
-  qdCount(1, 0);
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
   deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put, peer});
 }
@@ -2014,16 +2132,21 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
 // counted, checked and created for QD as a put with signal is (CmiPut's
 // host path), then deferred as a batch entry on stream, so that the write
 // starts after the work queued there; the batch's completion issues it
-// (issueDeviceNetwork), and its local completion ends it (putLocalDone). A
-// 0-byte put has nothing to wait for: it is the put message at the call.
-// CMI_REGION_EUNSUPPORTED, with nothing done, for device memory as src
-// that cannot be registered (sourceAcquire).
+// (deviceEntryDone), and its local completion ends it (putLocalDone).
+// Staged: src is copied on stream into a pinned buffer at the call, and the
+// batch's completion sends the put message from it, which ends the put
+// (putDone). A 0-byte put has nothing to wait for: it is the put message at
+// the call. CMI_REGION_EUNSUPPORTED, with nothing done, for device memory
+// as src whose allocation cannot be found (sourceAcquire).
 int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
-                     size_t bytes, CmiCounter local, void *stream) {
+                     size_t bytes, CmiCounter local, void *stream,
+                     bool staged) {
   const CmiTarget &t = a->target;
   comm_backend::mr_t mr = comm_backend::MR_NULL;
   SourceReg *reg = nullptr;
-  if (bytes > 0) {
+  if (staged) {
+    checkPutMessageBytes(bytes);
+  } else if (bytes > 0) {
     checkLocalState(a, "CmiPut");
     if (!sourceAcquire(src, bytes, "CmiPut", &reg, &mr))
       return CMI_REGION_EUNSUPPORTED;
@@ -2035,28 +2158,36 @@ int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
     putRemote(a, rec, offset, src, 0, local);
     return CMI_REGION_OK;
   }
-  showPath(kPathPutDeviceSignal, bytes, t);
-  qdCount(1, 0); // the batch entry, processed at the batch's completion
+  showPath(staged ? kPathPutDeviceStaged : kPathPutDeviceSignal, bytes, t);
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
   DeviceCopy c{};
   c.local = local;
   c.handle = a;
   c.rec = rec;
   c.put = true;
-  c.kind = kNetPut;
-  c.net = new PutCtx{rec, local, a, reg, mr, src, bytes, offset};
-  deviceIssue(nullptr, nullptr, 0, stream, c);
+  c.kind = staged ? kStagedPut : kNetPut;
+  if (staged) {
+    void *bounce = stagingAcquire(bytes, "CmiPut");
+    c.net = new PutCtx{rec, local, a, nullptr, mr, bounce, bytes, offset};
+    deviceIssue(bounce, src, bytes, stream, c);
+  } else {
+    c.net = new PutCtx{rec, local, a, reg, mr, src, bytes, offset};
+    deviceIssue(nullptr, nullptr, 0, stream, c);
+  }
   return CMI_REGION_OK;
 }
 
 // A device get from another process through the network: counted as
 // CmiGet's RMA get is (created at the call, processed at its completion),
 // plus the batch entry, and deferred on stream as putDeviceNetwork defers a
-// put, so that the read starts after the work queued there. A 0-byte get
+// put, so that the read starts after the work queued there. Staged: the
+// batch's completion sends the get request, and a reply into device memory
+// is copied in on the runtime stream (getReplyHandler). A 0-byte get
 // completes at the call, as a host one does. CMI_REGION_EUNSUPPORTED, with
-// nothing done, for device memory as dst that cannot be registered.
+// nothing done, for device memory as dst whose allocation cannot be found.
 int getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
-                     size_t offset, CmiCounter local, void *stream) {
+                     size_t offset, CmiCounter local, void *stream,
+                     bool staged) {
   const CmiTarget &t = a->target;
   checkLocalState(a, "CmiGet");
   if (bytes == 0) {
@@ -2064,32 +2195,49 @@ int getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
     if (local != nullptr) contributeLocal(local, "CmiGet");
     return CMI_REGION_OK;
   }
-  comm_backend::mr_t mr;
-  SourceReg *reg;
-  if (!sourceAcquire(dst, bytes, "CmiGet", &reg, &mr))
+  comm_backend::mr_t mr = comm_backend::MR_NULL;
+  SourceReg *reg = nullptr;
+  if (staged) checkGetMessageBytes(bytes);
+  else if (!sourceAcquire(dst, bytes, "CmiGet", &reg, &mr))
     return CMI_REGION_EUNSUPPORTED;
   CmiAttachRec *rec = beginRemote(a, "CmiGet");
-  showPath(kPathGetDeviceRdma, bytes, t);
+  showPath(staged ? kPathGetDeviceStaged : kPathGetDeviceRdma, bytes, t);
   qdCount(1, 0); // the get
   qdIssued(t, false, local);
-  qdCount(1, 0); // the batch entry
   a->inFlight.fetch_add(1, std::memory_order_relaxed);
   DeviceCopy c{};
   c.local = local;
   c.handle = a;
   c.rec = rec;
   c.put = false;
-  c.kind = kNetGet;
+  c.kind = staged ? kStagedGet : kNetGet;
   const CmiDeviceOps *ops = deviceOps();
   uint32_t flushBits = 0;
-  if (local != nullptr && ops->flushRemoteWrites != nullptr) {
-    int d = ops->pointerDevice(dst);
-    if (d >= 0) flushBits = devBit(d);
-  }
-  c.net = new GetCtx{rec, local, dst, a, reg, mr, t.pieceAddr + offset, bytes,
-                     flushBits};
+  int d = staged || (local != nullptr && ops->flushRemoteWrites != nullptr)
+              ? ops->pointerDevice(dst)
+              : CMI_DEVICE_NONE;
+  if (!staged && d >= 0) flushBits = devBit(d);
+  auto *ctx = new GetCtx{rec, local, dst, a, reg, mr, t.pieceAddr + offset,
+                         bytes, flushBits};
+  ctx->stageDst = staged && d >= 0;
+  ctx->dstDev = d;
+  c.net = ctx;
   deviceIssue(nullptr, nullptr, 0, stream, c);
   return CMI_REGION_OK;
+}
+
+// The get request of a get without one-sided support (CmiGet's host path,
+// and a staged device get); the reply ends it (getReplyHandler).
+void sendGetRequest(const CmiTarget &t, GetCtx *ctx) {
+  auto *m = static_cast<GetRequestMsg *>(CmiAlloc(sizeof(GetRequestMsg)));
+  m->src = ctx->src;
+  m->bytes = ctx->bytes;
+  m->regionSlot = t.regionSlot;
+  m->regionGen = t.regionGen;
+  m->replyPe = CmiMyPe();
+  m->ctx = ctx;
+  CmiSetHandler(m, CpvAccess(regionGetRequestHandlerIdx));
+  CmiSyncSendAndFree(t.ownerPe, sizeof(GetRequestMsg), m);
 }
 
 #if CMI_REGION_CHECKS
@@ -2141,13 +2289,17 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
-  // another process without the IPC path: the network, for a device region
+  // another process without the IPC path: the network, or staged through
+  // host memory, for a device region
   bool net = peer && !sameHostDevice(a);
-  if (srcLayout != nullptr || (net && !deviceNetworkPath(tg, true)))
+  DeviceVia via = net ? deviceVia(tg) : kViaNone;
+  if (srcLayout != nullptr || (net && via == kViaNone))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
-  if (net) return putDeviceNetwork(a, offset, src, bytes, local, stream);
+  if (net)
+    return putDeviceNetwork(a, offset, src, bytes, local, stream,
+                            via == kViaStaged);
   if (device) {
     char *dst = peer ? a->peerPiece : (char *)(uintptr_t)tg.pieceAddr;
     deviceTransfer(a, dst + offset, src, bytes, true, local, stream, "CmiPut",
@@ -2189,11 +2341,14 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
   bool net = peer && !sameHostDevice(a); // as in CmiPut
-  if (dstLayout != nullptr || (net && !deviceNetworkPath(tg, false)))
+  DeviceVia via = net ? deviceVia(tg) : kViaNone;
+  if (dstLayout != nullptr || (net && via == kViaNone))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
-  if (net) return getDeviceNetwork(dst, bytes, a, offset, local, stream);
+  if (net)
+    return getDeviceNetwork(dst, bytes, a, offset, local, stream,
+                            via == kViaStaged);
   if (device) {
     const char *src = peer ? a->peerPiece : (const char *)(uintptr_t)tg.pieceAddr;
     deviceTransfer(a, dst, src + offset, bytes, false, local, stream, "CmiGet",
@@ -2233,10 +2388,7 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
     return CMI_REGION_OK;
   }
   bool rma = g_useRma && (tg.flags & kTargetHasRkey);
-  if (!rma && bytes > (size_t)INT_MAX - sizeof(GetReplyMsg))
-    CmiAbort("CmiGet: a get of %zu bytes from another process travels in one "
-             "message here, and a message holds at most %zu bytes of data; "
-             "split the get\n", bytes, (size_t)INT_MAX - sizeof(GetReplyMsg));
+  if (!rma) checkGetMessageBytes(bytes);
   CmiAttachRec *rec = beginRemote(a, "CmiGet");
   // created here, processed at its completion (design 4.8)
   qdCount(1, 0);
@@ -2251,15 +2403,9 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
                             const_cast<uint8_t *>(tg.rkey), getLocalDone, ctx);
     return CMI_REGION_OK;
   }
-  auto *m = static_cast<GetRequestMsg *>(CmiAlloc(sizeof(GetRequestMsg)));
-  m->src = tg.pieceAddr + offset;
-  m->bytes = bytes;
-  m->regionSlot = tg.regionSlot;
-  m->regionGen = tg.regionGen;
-  m->replyPe = CmiMyPe();
-  m->ctx = ctx;
-  CmiSetHandler(m, CpvAccess(regionGetRequestHandlerIdx));
-  CmiSyncSendAndFree(tg.ownerPe, sizeof(GetRequestMsg), m);
+  ctx->src = tg.pieceAddr + offset;
+  ctx->bytes = bytes;
+  sendGetRequest(tg, ctx);
   return CMI_REGION_OK;
 }
 
@@ -2363,10 +2509,12 @@ int CmiRegionTakeFired(void) {
   return n;
 }
 
-// A network entry of a device batch: its stream's work has completed.
-void cmi_region::issueDeviceNetwork(const DeviceCopy &c) {
-  const CmiTarget &t = c.handle->target;
-  if (c.kind == kNetPut) {
+// A device batch's entry other than a copy within the process or through
+// IPC: its stream's work has completed.
+void cmi_region::deviceEntryDone(const DeviceCopy &c) {
+  switch (c.kind) {
+  case kNetPut: {
+    const CmiTarget &t = c.handle->target;
     auto *ctx = static_cast<PutCtx *>(c.net);
     comm_backend::issueRputSignal(
         CmiNodeToGlobal(t.ownerNode), ctx->src, ctx->bytes, ctx->mr,
@@ -2375,27 +2523,84 @@ void cmi_region::issueDeviceNetwork(const DeviceCopy &c) {
         ctx);
     return;
   }
-  if (c.kind == kNetGet) {
+  case kNetGet: {
+    const CmiTarget &t = c.handle->target;
     auto *ctx = static_cast<GetCtx *>(c.net);
     comm_backend::issueRget(CmiNodeToGlobal(t.ownerNode), ctx->dst,
                             ctx->bytes, ctx->mr, (void *)(uintptr_t)ctx->src,
                             const_cast<uint8_t *>(t.rkey), getLocalDone, ctx);
     return;
   }
-  CmiAbort("regions: a device batch entry of unknown kind %d\n", (int)c.kind);
+  case kStagedPut: { // the pinned buffer holds src
+    auto *ctx = static_cast<PutCtx *>(c.net);
+    void *bounce = const_cast<void *>(ctx->src);
+    sendPutMessage(c.handle->target, ctx->offset, bounce, ctx->bytes);
+    stagingRelease(bounce, ctx->bytes);
+    putDone(ctx);
+    return;
+  }
+  case kStagedGet:
+    sendGetRequest(c.handle->target, static_cast<GetCtx *>(c.net));
+    return;
+  case kStagedArrival: { // the owner's copy into its region
+    auto *s = static_cast<StagedOwner *>(c.net);
+    // the destroy waits for the copy, unless the counter it waited on was
+    // moved before the put landed (CmiCounterMove)
+    PeState *ps = peState();
+    if (s->regionSlot >= ps->regions.size() ||
+        ps->regions[s->regionSlot] == nullptr ||
+        ps->regions[s->regionSlot]->generation != s->regionGen)
+      CmiAbort("CmiPut: a put from PE %d staged through host memory was "
+               "copied into region slot %u (generation %u) of PE %d after "
+               "the region's destroy had completed. A counter moved "
+               "(CmiCounterMove) before every contribution to it had landed "
+               "lets the destroy complete; move it once CmiCounterLanded "
+               "shows them all\n",
+               s->pe, s->regionSlot, s->regionGen, CmiMyPe());
+    stagingRelease(s->bounce, s->bytes);
+    putLanded(s->flags, s->counterIndex, s->counterGen, s->regionSlot);
+    delete s;
+    return;
+  }
+  case kStagedReply: { // the owner's copy out of its region
+    auto *s = static_cast<StagedOwner *>(c.net);
+    sendGetReply(s->pe, static_cast<GetCtx *>(s->reply), s->bounce, s->bytes);
+    stagingRelease(s->bounce, s->bytes);
+    delete s;
+    return;
+  }
+  case kStagedGetDone: { // the reader's copy into dst
+    auto *ctx = static_cast<GetCtx *>(c.net);
+    stagingRelease(ctx->bounce, ctx->bytes);
+    getDone(ctx);
+    return;
+  }
+  default:
+    CmiAbort("regions: a device batch entry of unknown kind %d\n", (int)c.kind);
+  }
 }
 
-const char *cmi_region::deviceNetworkRefusal(const CmiTarget &t, bool put) {
-  if (t.memKind != CMI_MEM_DEVICE) return "the region is host memory";
-  if (!g_useRma) return "the network has no one-sided transfers";
-  if (put && !g_usePutSignal) return "the network has no put with signal";
-  if (!(t.flags & kTargetHasRkey))
-    return "the region is not registered with the network";
+DeviceVia cmi_region::deviceVia(const CmiTarget &t, const char **why) {
+  const char *w = nullptr;
+  DeviceVia v = kViaNone;
   const CmiDeviceOps *ops = deviceOps();
-  if (ops == nullptr)
-    return "this process has no device operations (CmiRegionSetDeviceOps)";
-  if (ops->allocationBase == nullptr || ops->allocationId == nullptr)
-    return "this process's device operations have no allocationBase or "
-           "allocationId, which register device memory with the network";
-  return nullptr;
+  if (t.memKind != CMI_MEM_DEVICE) {
+    w = "the region is host memory";
+  } else if (ops == nullptr) {
+    w = "this process has no device operations (CmiRegionSetDeviceOps)";
+  } else if (!g_usePutSignal) { // false also without one-sided transfers
+    w = !g_useRma ? "the network has no one-sided transfers"
+                  : "the network has no put with signal";
+    v = kViaStaged;
+  } else if (ops->allocationBase == nullptr || ops->allocationId == nullptr) {
+    w = "this process's device operations have no allocationBase or "
+        "allocationId, which register device memory with the network";
+  } else {
+    // with put with signal every region is registered when there is another
+    // process (CmiRegionCreate), so its target has an rkey
+    CmiAssert(t.flags & kTargetHasRkey);
+    v = kViaNetwork;
+  }
+  if (why != nullptr) *why = w;
+  return v;
 }

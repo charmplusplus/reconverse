@@ -26,7 +26,8 @@ foreach(_case local qd stream_change detach_inflight detach_inflight_create
 endforeach()
 
 # Two processes: device targets and streams from the other process, through
-# the network, from a host peer (+ipc), and with no network path (+nordma).
+# the network, from a host peer (+ipc), and staged through host memory
+# (+nordma).
 add_test(NAME region_device_local_remote_2proc
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
           $<TARGET_FILE:region_device_local> remote +pe 4)
@@ -91,6 +92,8 @@ region_device_abort_test(copy_fails
   "CmiPut: a device copy of 64 bytes from [0-9a-fA-Fx]+ to [0-9a-fA-Fx]+ on stream [0-9a-fA-Fx()nil]+ failed")
 region_device_abort_test(ops_change
   "CmiRegionSetDeviceOps: another table is installed already")
+region_device_abort_test(no_stage_members
+  "CmiRegionSetDeviceOps: the table needs pointerDevice, copyAsync, onComplete, allocDevice, freeDevice, allocPinned, freePinned and runtimeStream")
 if(RECONVERSE_REGION_CHECKS)
   region_device_abort_test(device_src_host
     "CmiPut: src [0-9a-fA-Fx]+ is memory of device 0; with a host region, device memory needs a stream")

@@ -21,7 +21,8 @@ endif()
 # The entries that use the network's one-sided transfers between processes
 # (every expect=network entry, and nocounter and move with +ipc, whose
 # region's destroy flushes because the region is registered with the
-# network) need LCI: LCW has no one-sided transfers.
+# network) need LCI: LCW has no one-sided transfers, and stages device puts
+# and gets through host memory (the _nordma_2proc entries' path).
 set(_cases mixed get nocounter two_regions refcount qd sequence local_order
     regcache flush noreg move stream_after)
 foreach(_case ${_cases})
@@ -122,14 +123,16 @@ if(RECONVERSE_ENABLE_COMM_LCI2)
 endif()
 
 # Same-host origins that cannot take IPC go through the network, with one
-# notice naming the reason; under +nordma (no network path for device
-# memory) they get CMI_REGION_EUNSUPPORTED from every device put and get,
-# hold no mapping and leave nothing in flight, and the owner's process's
-# origins still feed the counter. The notice and the PASS line come from
+# notice naming the reason; under +nordma (no one-sided transfers) their
+# device puts and gets are staged through host memory; with neither path
+# they get CMI_REGION_EUNSUPPORTED from every device put and get, hold no
+# mapping and leave nothing in flight, and the owner's process's origins
+# still feed the counter. The notice and the PASS line come from
 # different processes, in either order (region_any_order, in
 # region_counter_mixed's CMakeLists.txt).
 set(_net "device puts and gets from process 1 to a device region of process 0 go through the network: ")
 set(_refused "device puts and gets from process 1 to a device region of process 0 return CMI_REGION_EUNSUPPORTED: ")
+set(_staged "device puts and gets from process 1 to a device region of process 0 are staged through host memory ")
 function(region_device_notice_test name case notice expect)
   add_test(NAME region_device_mixed_${name}
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
@@ -164,10 +167,20 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
   region_device_notice_test(detach_all_open_fail_2proc detach_all
     "${_net}the IPC open of the owner's allocation failed" network
     +ipc open_fail)
-  # gets only: the network has no put with signal
-  region_device_notice_test(get_no_put_signal_2proc get
-    "device gets from process 1 to a device region of process 0 go through the network, and device puts return CMI_REGION_EUNSUPPORTED \\(the network has no put with signal\\): this process runs without \\+ipc"
-    network +lci_no_put_signal)
+  # the network has one-sided transfers but no put with signal: puts and
+  # gets staged, the device regions not registered (the destroy flushes
+  # nothing)
+  region_device_notice_test(mixed_no_put_signal_2proc mixed
+    "${_staged}\\(the network has no put with signal\\): this process runs without \\+ipc"
+    staged +lci_no_put_signal)
+  foreach(_case get sequence nocounter move local_order)
+    add_test(NAME region_device_mixed_${_case}_no_put_signal_2proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+              $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=staged
+              +lci_no_put_signal)
+    set_tests_properties(region_device_mixed_${_case}_no_put_signal_2proc
+      PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+  endforeach()
   # a table without allocationBase and allocationId has no network path for
   # device memory (under LCW the network's lack of one-sided transfers is
   # the reason given instead)
@@ -180,14 +193,59 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
     network)
 endif()
 # Under +nordma no transfer between processes uses the network's one-sided
-# transfers: every backend.
+# transfers, on every backend: device puts and gets to the other process are
+# staged through host memory (the test counts the pinned buffers' copies).
 if(NOT WIN32)
-  region_device_notice_test(mixed_nordma_2proc mixed
-    "${_refused}this process runs without \\+ipc" fallback +nordma)
-  region_device_notice_test(sequence_nordma_2proc sequence
-    "${_refused}this process runs without \\+ipc" fallback +nordma)
-  region_device_notice_test(detach_all_nordma_2proc detach_all
-    "${_refused}this process runs without \\+ipc" fallback +nordma)
+  foreach(_case ${_cases} detach_all staging_pool owner_hold)
+    add_test(NAME region_device_mixed_${_case}_nordma_2proc
+      COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+              $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=staged
+              +nordma)
+    set_tests_properties(region_device_mixed_${_case}_nordma_2proc PROPERTIES
+      PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+  endforeach()
+  # the owner's region on the device that is not current on its PE: the
+  # owner's staged copies run on that device's runtime stream
+  add_test(NAME region_device_mixed_mixed_region_other_dev_nordma_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_device_mixed> mixed +pe 4 expect=staged
+            +nordma region_dev=other show_dev)
+  set_tests_properties(region_device_mixed_mixed_region_other_dev_nordma_2proc
+    PROPERTIES PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
+  region_device_notice_test(mixed_staged_notice_2proc mixed
+    "${_staged}\\(the network has no one-sided transfers\\): this process runs without \\+ipc"
+    staged +nordma)
+  # staged puts in other message orders (the name matches CI's
+  # _nordma_2proc pattern)
+  add_test(NAME region_device_mixed_mixed_randomized_nordma_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+            $<TARGET_FILE:region_device_mixed> mixed +pe 4 expect=staged
+            +nordma +randomized_msgq)
+  set_tests_properties(region_device_mixed_mixed_randomized_nordma_2proc
+    PROPERTIES PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
+  # LCW has no one-sided transfers: staged without +nordma (+backend lcw;
+  # CI's LCW step also builds LCI2, the default backend)
+  if(RECONVERSE_ENABLE_COMM_LCW)
+    region_device_notice_test(mixed_lcw_2proc mixed
+      "${_staged}\\(the network has no one-sided transfers\\): this process runs without \\+ipc"
+      staged +backend lcw +lcw_backend auto)
+    foreach(_case get staging_pool)
+      add_test(NAME region_device_mixed_${_case}_lcw_2proc
+        COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+                $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 expect=staged
+                +backend lcw +lcw_backend auto)
+      set_tests_properties(region_device_mixed_${_case}_lcw_2proc PROPERTIES
+        PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+    endforeach()
+  endif()
+  list(JOIN RECONVERSE_TEST_LAUNCHER " " _rdm_launcher2)
+  # a counter moved before a staged put into it landed lets the region's
+  # destroy complete: the owner's copy's completion aborts
+  add_test(NAME region_device_mixed_move_early_nordma_2proc
+    COMMAND sh -c "${_rdm_launcher2} -n 2 $<TARGET_FILE:region_device_mixed> move_early +pe 4 expect=staged +nordma 2>&1; true")
+  set_tests_properties(region_device_mixed_move_early_nordma_2proc PROPERTIES
+    PASS_REGULAR_EXPRESSION "CmiPut: a put from PE [0-9]+ staged through host memory was copied into region slot [0-9]+ \\(generation [0-9]+\\) of PE 0 after the region's destroy had completed"
+    FAIL_REGULAR_EXPRESSION "region_device_mixed [a-z_]+ FAIL" TIMEOUT 60)
 endif()
 
 # The CUDA or HIP operations (77: no device). Single process only: a

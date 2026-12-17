@@ -73,8 +73,9 @@ void contributePeerRuns(std::vector<std::pair<CounterLine *, CmiAttachmentRec *>
   }
 }
 
-// The completion of one batch, on the PE that issued it: each network
-// entry issues its transfer, which its own completion ends; each copy's
+// The completion of one batch, on the PE that issued it: each entry of
+// another kind (a network transfer, a staged transfer's step) goes on
+// (deviceEntryDone), and is ended there or later; each copy's
 // region and counter are checked against its target's generations (a host
 // peer's through the owner's area); each counter is decremented once by the
 // number of the batch's puts it received (design 5.3 (a) and (b) with weight
@@ -88,7 +89,7 @@ void batchDone(void *arg) {
   std::vector<RegionSlot *> peerSlots;
   for (const DeviceCopy &c : b->copies) {
     if (c.kind != kDeviceCopy) {
-      issueDeviceNetwork(c);
+      deviceEntryDone(c);
       continue;
     }
     checkLiveAtCompletion(c.handle->target, c.line,
@@ -113,7 +114,7 @@ void batchDone(void *arg) {
   }
   contributeRuns(locals, false);
   for (const DeviceCopy &c : b->copies) {
-    if (c.kind != kDeviceCopy) continue; // ended by its network completion
+    if (c.kind != kDeviceCopy) continue; // ended by deviceEntryDone or later
     c.handle->inFlight.fetch_sub(1, std::memory_order_release);
     operationDone(c.rec);
   }
@@ -148,6 +149,7 @@ const CmiDeviceOps *needDeviceOps(const char *call) {
 
 void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
                  const DeviceCopy &c) {
+  qdCount(1, 0); // the batch entry, processed at the batch's completion
   const CmiDeviceOps *ops = deviceOps();
   // called for 0 bytes too: the table returns the stream's device
   int dev = ops->copyAsync(dst, src, bytes, stream);
@@ -173,12 +175,99 @@ void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
 
 } // namespace cmi_region
 
+// ---------------------------------------------------------------------------
+// The process's pinned buffers for staging through host memory (doc/
+// internals/persistent-family.md, "Staging through host memory"), shared by
+// its PEs under a lock: by power-of-two size class from 4 KiB, kept for
+// reuse while at most kStagingKeep bytes of them are unused; to keep a
+// released buffer, the unused buffers of the classes least recently used
+// are freed first. allocPinned and freePinned run outside the lock.
+
+namespace {
+
+constexpr int kStagingMinClass = 12;
+constexpr size_t kStagingKeep = (size_t)64 << 20;
+struct StagingPool {
+  std::mutex lock;
+  std::vector<void *> unused[64];
+  uint64_t used[64] = {}; // each class's last acquire or release (tick)
+  uint64_t tick = 0;
+  size_t kept = 0; // bytes in unused
+};
+StagingPool g_staging;
+
+int stagingClass(size_t n) {
+  int k = kStagingMinClass;
+  while (((size_t)1 << k) < n) k++;
+  return k;
+}
+
+} // namespace
+
+namespace cmi_region {
+
+void *stagingAcquire(size_t n, const char *call) {
+  StagingPool &s = g_staging;
+  int k = stagingClass(n);
+  {
+    std::lock_guard<std::mutex> g(s.lock);
+    s.used[k] = ++s.tick;
+    std::vector<void *> &v = s.unused[k];
+    if (!v.empty()) {
+      void *p = v.back();
+      v.pop_back();
+      s.kept -= (size_t)1 << k;
+      return p;
+    }
+  }
+  void *p = deviceOps()->allocPinned((size_t)1 << k);
+  if (p == nullptr)
+    CmiAbort("%s: could not allocate %zu bytes of pinned host memory to stage "
+             "a device transfer through\n", call, (size_t)1 << k);
+  return p;
+}
+
+void stagingRelease(void *p, size_t n) {
+  StagingPool &s = g_staging;
+  int k = stagingClass(n);
+  size_t b = (size_t)1 << k;
+  std::vector<void *> drop; // freed after the lock
+  {
+    std::lock_guard<std::mutex> g(s.lock);
+    s.used[k] = ++s.tick;
+    // p fits only if this class's unused buffers leave room for it
+    if (b * (s.unused[k].size() + 1) > kStagingKeep) {
+      drop.push_back(p);
+    } else {
+      // free the other classes' unused buffers, least recently used first
+      while (s.kept + b > kStagingKeep) {
+        int j = -1;
+        for (int i = kStagingMinClass; i < 64; i++)
+          if (i != k && !s.unused[i].empty() &&
+              (j < 0 || s.used[i] < s.used[j]))
+            j = i;
+        drop.push_back(s.unused[j].back());
+        s.unused[j].pop_back();
+        s.kept -= (size_t)1 << j;
+      }
+      s.unused[k].push_back(p);
+      s.kept += b;
+    }
+  }
+  for (void *q : drop) deviceOps()->freePinned(q);
+}
+
+} // namespace cmi_region
+
 void CmiRegionSetDeviceOps(const CmiDeviceOps *ops) {
   if (ops == nullptr || ops->pointerDevice == nullptr ||
       ops->copyAsync == nullptr || ops->onComplete == nullptr ||
-      ops->allocDevice == nullptr || ops->freeDevice == nullptr)
+      ops->allocDevice == nullptr || ops->freeDevice == nullptr ||
+      ops->allocPinned == nullptr || ops->freePinned == nullptr ||
+      ops->runtimeStream == nullptr)
     CmiAbort("CmiRegionSetDeviceOps: the table needs pointerDevice, "
-             "copyAsync, onComplete, allocDevice and freeDevice\n");
+             "copyAsync, onComplete, allocDevice, freeDevice, allocPinned, "
+             "freePinned and runtimeStream\n");
   const CmiDeviceOps *old = nullptr;
   if (!g_ops.compare_exchange_strong(old, ops, std::memory_order_acq_rel) &&
       old != ops)
@@ -443,7 +532,7 @@ void deviceNodeInit(char **argv) {
 // The mock operations: device memory is host memory, recorded with its
 // device (two devices, 0 and 1). Each PE has a current device (0 at start;
 // CmiDeviceOpsMockSetDevice), which copyAsync returns as the device of every
-// stream, as CUDA before 12.8 does. Each PE keeps one queue of copies and
+// stream but the runtime streams, as CUDA before 12.8 does. Each PE keeps one queue of copies and
 // completions, whatever their stream, in issue order; its poll runs those
 // that were queued before its previous poll, so a copy lands, and its
 // completion runs, one scheduler iteration after it was issued.
@@ -511,8 +600,14 @@ int mockPointerDevice(const void *p) {
   return it == g_mockAllocs.end() ? CMI_DEVICE_NONE : it->second.dev;
 }
 
-int mockCopyAsync(void *dst, const void *src, size_t n, void *) {
+// runtimeStream(dev): one per device, the same for every PE
+char g_mockRuntimeStreams[kMockDevices];
+
+int mockCopyAsync(void *dst, const void *src, size_t n, void *stream) {
   if (n > 0) t_mock.issued.push_back(MockOp{dst, src, n, nullptr, nullptr});
+  char *s = static_cast<char *>(stream);
+  if (s >= g_mockRuntimeStreams && s < g_mockRuntimeStreams + kMockDevices)
+    return (int)(s - g_mockRuntimeStreams);
   return t_mockDev;
 }
 
@@ -648,6 +743,15 @@ int mockAllocationId(const void *p, uint64_t *id) {
   return 0;
 }
 
+// Pinned memory is host memory from malloc; it is not device memory.
+void *mockAllocPinned(size_t n) { return malloc(n); }
+void mockFreePinned(void *p) { free(p); }
+
+void *mockRuntimeStream(int dev) {
+  if (dev < 0 || dev >= kMockDevices) return nullptr;
+  return &g_mockRuntimeStreams[dev];
+}
+
 CmiDeviceOps makeMockOps() {
   CmiDeviceOps o{};
   o.pointerDevice = mockPointerDevice;
@@ -664,6 +768,9 @@ CmiDeviceOps makeMockOps() {
   o.numDevices = mockNumDevices;
   o.flushRemoteWrites = mockFlushRemoteWrites;
   o.allocationId = mockAllocationId;
+  o.allocPinned = mockAllocPinned;
+  o.freePinned = mockFreePinned;
+  o.runtimeStream = mockRuntimeStream;
   return o;
 }
 const CmiDeviceOps g_mockOps = makeMockOps();
