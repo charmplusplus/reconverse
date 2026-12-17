@@ -140,6 +140,9 @@ If LCI is autofetched, you can further customize the LCI build by passing additi
 * **`FETCHCONTENT_SOURCE_DIR_LCW`** (not set by default)
   Path to a local LCW source tree. If set, autofetch uses this local copy instead of fetching from GitHub.
 
+* **`LCW_FETCH_LCI_TAG`** (defaults to `RECONVERSE_AUTOFETCH_LCI2_TAG`)
+  The LCI commit that a fetched LCW fetches and builds when no LCI is found, for example with `RECONVERSE_TRY_ENABLE_COMM_LCI2=OFF`. When Reconverse fetches LCI itself, LCW uses that LCI.
+
 LCW needs its MPI backend for the default `+lcw_backend mpi`; it has it whenever CMake finds MPI when LCW is configured. LCW also builds its LCI backend when LCI is present: `+lcw_backend lci` selects it. `+lcw_backend auto` selects MPI when LCW has it (the environment variable `LCW_BACKEND_AUTO` overrides). An unknown name ends the run with a message.
 
 ##### MPI interoperation over LCW

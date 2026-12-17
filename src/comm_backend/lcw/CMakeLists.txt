@@ -27,6 +27,13 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCW)
           "LCW will be include throught FetchContent from GIT_TAG ${RECONVERSE_AUTOFETCH_LCW_TAG}"
       )
     endif()
+    # When reconverse has not fetched LCI itself, LCW fetches LCI at
+    # LCW_FETCH_LCI_TAG. Make that the commit reconverse pins: LCW's own
+    # default (f72956b) has a bundled UCX that GCC 15 does not compile.
+    if(NOT DEFINED LCW_FETCH_LCI_TAG)
+      set(LCW_FETCH_LCI_TAG "${RECONVERSE_AUTOFETCH_LCI2_TAG}"
+          CACHE STRING "The LCI commit LCW fetches when no LCI is found")
+    endif()
     include(FetchContent)
     FetchContent_Declare(
       lcw
