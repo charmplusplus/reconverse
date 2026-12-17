@@ -1,43 +1,169 @@
 if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
-  # Try to find LCIv2 externally
-  find_package(
-    LCI
-    CONFIG
-    HINTS
-    ${LCI_ROOT}
-    $ENV{LCI_ROOT}
-    PATH_SUFFIXES
-    lib/cmake
-    lib64/cmake)
-  if(NOT LCI_FOUND)
-    message(STATUS "Existing LCI installation not found.")
-  elseif(LCI_WITH_LCT_ONLY)
-    message(
-      STATUS
-        "Existing LCI installation found, but it is only LCT."
-    )
-  elseif(LCI_VERSION VERSION_LESS 2.0.0)
-    message(
-      STATUS
-        "Existing LCI installation found, but it is LCIv1."
-    )
-  else()
-    message(STATUS "Existing LCI installation found.")
-    set(RECONVERSE_ENABLE_COMM_LCI2 ON)
+  # Which LCI reconverse builds against (README.md, "Which LCI is used"):
+  #
+  #  1. FETCHCONTENT_SOURCE_DIR_LCI set: that LCI source tree, built here.
+  #  2. An installed LCI the user names with LCI_DIR or LCI_ROOT (CMake
+  #     variable or environment): only those locations are searched, and an
+  #     unusable or missing LCI there is an error.
+  #  3. An installed LCI under the CMake variable CMAKE_PREFIX_PATH (-D on the
+  #     cmake line, not the environment variable, which module systems set
+  #     for unrelated packages): only those prefixes are searched.
+  #  4. Otherwise, with RECONVERSE_AUTOFETCH_LCI2=ON (the default), the
+  #     pinned commit RECONVERSE_AUTOFETCH_LCI2_TAG is fetched and built.
+  #     With it OFF, CMake's default search for an installed LCI, which
+  #     includes the system prefixes and <prefix>/lci*, as before.
+  #
+  # CMake's default search is used only when the fetch is turned off: it
+  # takes any LCI in /usr/local, /opt/lci* or a prefix on PATH, and a Charm++
+  # build once linked an LCI from another branch that way, with nothing at
+  # configure time saying so.
+
+  # find_package caches LCI_DIR. Forget a value that this file's own search
+  # left, so that changing or removing LCI_ROOT or CMAKE_PREFIX_PATH takes
+  # effect when an existing build directory is reconfigured. An LCI_DIR the
+  # user passed differs from it and is kept.
+  if(LCI_DIR AND "${LCI_DIR}" STREQUAL "${_RECONVERSE_LCI_DIR_SEARCHED}")
+    unset(LCI_DIR CACHE)
+  endif()
+  set(_lci_dir_from_user "${LCI_DIR}")
+
+  # Sets _lci_problem to "" if the LCI that find_package just looked for is
+  # usable, and otherwise to the reason it is not.
+  macro(_reconverse_lci_check)
+    if(NOT _lci_dir_from_user)
+      set(_RECONVERSE_LCI_DIR_SEARCHED "${LCI_DIR}"
+          CACHE INTERNAL "LCI_DIR as reconverse's own search left it")
+    endif()
+    if(NOT LCI_FOUND)
+      set(_lci_problem "no LCI installation was found")
+    elseif(LCI_WITH_LCT_ONLY)
+      set(_lci_problem "the LCI at ${LCI_DIR} is only LCT")
+    elseif(LCI_VERSION VERSION_LESS 2.0.0)
+      set(_lci_problem "the LCI at ${LCI_DIR} is LCIv1 (${LCI_VERSION})")
+    else()
+      set(_lci_problem "")
+    endif()
+  endmacro()
+
+  set(_lci_named_by "")
+  if(LCI_DIR)
+    list(APPEND _lci_named_by "LCI_DIR=${LCI_DIR}")
+  endif()
+  if(LCI_ROOT)
+    list(APPEND _lci_named_by "LCI_ROOT=${LCI_ROOT}")
+  endif()
+  if(DEFINED ENV{LCI_DIR} AND NOT "$ENV{LCI_DIR}" STREQUAL "")
+    list(APPEND _lci_named_by "LCI_DIR=$ENV{LCI_DIR} (environment)")
+  endif()
+  if(DEFINED ENV{LCI_ROOT} AND NOT "$ENV{LCI_ROOT}" STREQUAL "")
+    list(APPEND _lci_named_by "LCI_ROOT=$ENV{LCI_ROOT} (environment)")
+  endif()
+  string(REPLACE ";" ", " _lci_named_by_text "${_lci_named_by}")
+
+  set(_lci_source "") # checkout, fetched or installed
+  if(FETCHCONTENT_SOURCE_DIR_LCI)
+    set(_lci_source checkout)
+    if(_lci_named_by)
+      message(STATUS "LCI: FETCHCONTENT_SOURCE_DIR_LCI is set, so "
+                     "${_lci_named_by_text} is not used")
+    endif()
+  elseif(_lci_named_by)
+    # First the standard layout, <prefix>/lib/cmake/LCI, which makes LCI_DIR
+    # that directory (Charm++ finds lcrun from it); then LCIConfig.cmake
+    # directly in <prefix>/lib/cmake or lib64/cmake, where earlier LCI
+    # releases put it.
+    set(_lci_roots ${LCI_ROOT} $ENV{LCI_ROOT} $ENV{LCI_DIR})
+    find_package(LCI CONFIG QUIET NO_DEFAULT_PATH PATHS ${_lci_roots})
+    if(NOT LCI_FOUND)
+      find_package(LCI CONFIG NO_DEFAULT_PATH PATHS ${_lci_roots}
+                   PATH_SUFFIXES lib/cmake lib64/cmake)
+    endif()
+    _reconverse_lci_check()
+    if(_lci_problem)
+      message(FATAL_ERROR
+        "LCI: ${_lci_named_by_text} says where LCI is installed, but "
+        "${_lci_problem} there. Point LCI_ROOT (the install prefix) or LCI_DIR (the "
+        "directory holding LCIConfig.cmake) at an LCI 2 installation, or unset "
+        "both to build the pinned LCI (commit ${RECONVERSE_AUTOFETCH_LCI2_TAG}).")
+    endif()
+    set(_lci_source installed)
+    set(_lci_how "named by ${_lci_named_by_text}")
+  elseif(CMAKE_PREFIX_PATH)
+    find_package(LCI CONFIG QUIET NO_DEFAULT_PATH PATHS ${CMAKE_PREFIX_PATH})
+    _reconverse_lci_check()
+    if(NOT _lci_problem)
+      set(_lci_source installed)
+      set(_lci_how "found under CMAKE_PREFIX_PATH")
+    elseif(LCI_FOUND)
+      message(STATUS "LCI: not using the LCI under CMAKE_PREFIX_PATH: "
+                     "${_lci_problem}")
+    endif()
   endif()
 
-  if(NOT RECONVERSE_ENABLE_COMM_LCI2 AND RECONVERSE_AUTOFETCH_LCI2)
-    if(FETCHCONTENT_SOURCE_DIR_LCI)
-      message(
-        STATUS
-          "LCI will be include through FetchContent from ${FETCHCONTENT_SOURCE_DIR_LCI}"
-      )
+  if(NOT _lci_source)
+    if(RECONVERSE_AUTOFETCH_LCI2)
+      set(_lci_source fetched)
     else()
-      message(
-        STATUS
-          "LCI will be include throught FetchContent from GIT_TAG ${RECONVERSE_AUTOFETCH_LCI2_TAG}"
-      )
+      # The fetch is turned off: look for an installed LCI wherever CMake
+      # looks by default.
+      find_package(LCI CONFIG)
+      _reconverse_lci_check()
+      if(_lci_problem)
+        message(STATUS "LCI: RECONVERSE_AUTOFETCH_LCI2 is OFF and "
+                       "CMake's default search found no usable LCI: "
+                       "${_lci_problem}")
+      else()
+        set(_lci_source installed)
+        set(_lci_how
+            "found by CMake's default search: RECONVERSE_AUTOFETCH_LCI2 is OFF")
+      endif()
     endif()
+  endif()
+
+  if(_lci_source STREQUAL "installed")
+    # LCI's config gives LCI_VERSION (2.0.0); its installed lci_config.hpp
+    # also has LCI_VERSION_FULL, which ends in the short hash of the commit
+    # it was configured from.
+    set(_lci_version "${LCI_VERSION}")
+    set(_lci_hash "")
+    foreach(_dir IN LISTS LCI_INCLUDE_DIRS)
+      if(EXISTS "${_dir}/lci_config.hpp")
+        file(STRINGS "${_dir}/lci_config.hpp" _lci_full_line
+             REGEX "^#define LCI_VERSION_FULL ")
+        if(_lci_full_line MATCHES "\"([^\"]*)\"")
+          set(_lci_version "${CMAKE_MATCH_1}")
+          if(_lci_version MATCHES "-([0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]+)$")
+            set(_lci_hash "${CMAKE_MATCH_1}")
+          endif()
+        endif()
+        break()
+      endif()
+    endforeach()
+    set(_lci_pinned OFF)
+    if(_lci_hash)
+      string(FIND "${RECONVERSE_AUTOFETCH_LCI2_TAG}" "${_lci_hash}" _pos)
+      if(_pos EQUAL 0)
+        set(_lci_pinned ON)
+      endif()
+    endif()
+    if(_lci_pinned)
+      message(STATUS "LCI: ${LCI_DIR}, LCI ${_lci_version}, installed "
+                     "(${_lci_how}), built from the pinned commit "
+                     "${RECONVERSE_AUTOFETCH_LCI2_TAG}")
+    else()
+      message(STATUS "LCI: ${LCI_DIR}, LCI ${_lci_version}, installed "
+                     "(${_lci_how}), not the pinned commit "
+                     "${RECONVERSE_AUTOFETCH_LCI2_TAG}")
+      message(WARNING
+        "LCI: building against an installed LCI (${LCI_DIR}, LCI "
+        "${_lci_version}) that is not the commit this reconverse pins "
+        "(${RECONVERSE_AUTOFETCH_LCI2_TAG}). That combination is untested "
+        "with this reconverse. To use the pinned LCI instead, unset LCI_ROOT "
+        "and LCI_DIR, keep the LCI prefix out of CMAKE_PREFIX_PATH, and leave "
+        "RECONVERSE_AUTOFETCH_LCI2 ON.")
+    endif()
+    set(RECONVERSE_ENABLE_COMM_LCI2 ON)
+  elseif(_lci_source)
     include(FetchContent)
     if(RECONVERSE_ENABLE_CUDA)
       set(LCI_USE_CUDA ON CACHE BOOL "Enable CUDA support in LCI" FORCE)
@@ -78,10 +204,34 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
     endif()
     set(LCI_VERSION ${LCI_VERSION} PARENT_SCOPE)
     set(RECONVERSE_ENABLE_COMM_LCI2 ON)
+    if(_lci_source STREQUAL "fetched")
+      message(STATUS "LCI: ${lci_SOURCE_DIR}, LCI ${LCI_VERSION}, fetched at "
+                     "${RECONVERSE_AUTOFETCH_LCI2_TAG}")
+    else()
+      # LCI's own LCI_VERSION_FULL hashes the top-level source tree, not
+      # LCI's, when LCI is built inside another project; ask git directly.
+      set(_lci_commit "")
+      find_package(Git QUIET)
+      if(GIT_FOUND)
+        execute_process(
+          COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+          WORKING_DIRECTORY "${FETCHCONTENT_SOURCE_DIR_LCI}"
+          OUTPUT_VARIABLE _lci_commit
+          OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      endif()
+      if(NOT _lci_commit)
+        set(_lci_pin_text "commit unknown, pinned commit ${RECONVERSE_AUTOFETCH_LCI2_TAG}")
+      elseif(_lci_commit STREQUAL RECONVERSE_AUTOFETCH_LCI2_TAG)
+        set(_lci_pin_text "at the pinned commit ${_lci_commit}")
+      else()
+        set(_lci_pin_text "at ${_lci_commit}, not the pinned commit ${RECONVERSE_AUTOFETCH_LCI2_TAG}")
+      endif()
+      message(STATUS "LCI: ${FETCHCONTENT_SOURCE_DIR_LCI}, LCI ${LCI_VERSION}, "
+                     "local source tree (FETCHCONTENT_SOURCE_DIR_LCI), ${_lci_pin_text}")
+    endif()
   endif()
 
   if(RECONVERSE_ENABLE_COMM_LCI2)
-    message(STATUS "LCIv2 found. Enabling LCIv2 backend.")
     # LCI is a private dependency of reconverse
     # but we need to link it publicly in case reconverse is built as a static library.
     # LCI::lct too: comm_backend_lci.cpp calls LCT functions (LCT_pmi_abort), and an

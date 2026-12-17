@@ -37,11 +37,15 @@ option(RECONVERSE_ENABLE_CUDA "Enable CUDA support (GPUDirect via LCI, cudaMemcp
 option(RECONVERSE_ENABLE_HIP "Enable HIP/ROCm support (GPUDirect via LCI, hipMemcpy for loopback)" OFF)
 
 option(RECONVERSE_TRY_ENABLE_COMM_LCI2 "whether to enable the LCIv2 backend" ON)
+# The pinned LCI is fetched and built unless an installed one is named with
+# LCI_ROOT, LCI_DIR or -DCMAKE_PREFIX_PATH (src/comm_backend/lci/CMakeLists.txt,
+# README.md "Which LCI is used"). OFF turns the fetch off: an installed LCI is
+# then looked for wherever CMake looks by default.
 option(RECONVERSE_AUTOFETCH_LCI2
-        "whether to autofetch LCIv2 if LCI2 cannot be found" OFF)
+        "fetch the pinned LCIv2 when no installed LCI is named" ON)
 set(RECONVERSE_AUTOFETCH_LCI2_TAG
     "f54e1d863c409a74bf96bfefe0df5aef6ee55143"
-    CACHE STRING "The tag to fetch for LCIv2") 
+    CACHE STRING "The LCIv2 commit that reconverse pins and fetches")
 option(RECONVERSE_TRY_ENABLE_COMM_LCW "whether to enable the LCW backend" ON)
 option(RECONVERSE_AUTOFETCH_LCW
         "whether to autofetch LCW if LCW cannot be found" OFF)

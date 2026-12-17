@@ -119,6 +119,8 @@ jobs:
 
       # RECONVERSE_SHRINK_EXPAND=ON: rescale_noop-refuse-lcw-multinode checks
       # that a rescalable run of two processes on LCW is refused at startup.
+      # LCI is turned off so that the tests run on LCW: the pinned LCI is now
+      # fetched by default, and with it the runs would pick LCI first.
       - name: With the LCW communication backend and RECONVERSE_SHRINK_EXPAND=ON
         shell: bash
         run: |
@@ -126,6 +128,7 @@ jobs:
                 -Bbuild \
                 -GNinja \
                 -DCMAKE_BUILD_TYPE=Debug \
+                -DRECONVERSE_TRY_ENABLE_COMM_LCI2=OFF \
                 -DRECONVERSE_AUTOFETCH_LCW=ON \
                 -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
                 -DCMK_TASKQUEUE=ON \
