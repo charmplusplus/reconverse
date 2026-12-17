@@ -52,7 +52,11 @@ static int reg_and_put_handler_idx;
 static int reg_and_get_handler_idx;
 static int put_signal_msg_handler_idx;
 
-// Invoked when this PE has to deregister the local memory
+// Invoked when this PE has to deregister the local memory. A buffer that is
+// not registered is not deregistered, and the acknowledgement is raised as for
+// one that is: Charm++'s entry-method completion asks for this by the buffer's
+// deregMode alone, and an unregistered buffer reaches it when a zero-length
+// transfer completed at the call (CmiIssueRget), with no registration made.
 static void remoteDeregHandler(ConverseRdmaMsg *deregMsg) {
   NcpyOperationInfo *ncpyOpInfo = reinterpret_cast<NcpyOperationInfo *>(
       reinterpret_cast<char *>(deregMsg) + sizeof(ConverseRdmaMsg));
@@ -67,9 +71,10 @@ static void remoteDeregHandler(ConverseRdmaMsg *deregMsg) {
   // Compare by node, not PE: in SMP the buffer's owning PE need not be the PE
   // that happens to run this handler.
   if (CmiMyNode() == CmiNodeOf(ncpyOpInfo->srcPe)) {
-    CmiDeregisterMem(ncpyOpInfo->srcPtr,
-                     ncpyOpInfo->srcLayerInfo + CmiGetRdmaCommonInfoSize(),
-                     ncpyOpInfo->srcPe, ncpyOpInfo->srcRegMode);
+    if (ncpyOpInfo->isSrcRegistered)
+      CmiDeregisterMem(ncpyOpInfo->srcPtr,
+                       ncpyOpInfo->srcLayerInfo + CmiGetRdmaCommonInfoSize(),
+                       ncpyOpInfo->srcPe, ncpyOpInfo->srcRegMode);
     ncpyOpInfo->isSrcRegistered = 0;
     ncpyOpInfo->ackMode = CMK_SRC_ACK;
     // Downgrade opMode so the upper layer only invokes the source callback.
@@ -78,9 +83,10 @@ static void remoteDeregHandler(ConverseRdmaMsg *deregMsg) {
     // loop forever, and would leak an unmatched QdCreate on every pass.
     ncpyOpInfo->opMode = CMK_EM_API_SRC_ACK_INVOKE;
   } else if (CmiMyNode() == CmiNodeOf(ncpyOpInfo->destPe)) {
-    CmiDeregisterMem(ncpyOpInfo->destPtr,
-                     ncpyOpInfo->destLayerInfo + CmiGetRdmaCommonInfoSize(),
-                     ncpyOpInfo->destPe, ncpyOpInfo->destRegMode);
+    if (ncpyOpInfo->isDestRegistered)
+      CmiDeregisterMem(ncpyOpInfo->destPtr,
+                       ncpyOpInfo->destLayerInfo + CmiGetRdmaCommonInfoSize(),
+                       ncpyOpInfo->destPe, ncpyOpInfo->destRegMode);
     ncpyOpInfo->isDestRegistered = 0;
     ncpyOpInfo->ackMode = CMK_DEST_ACK;
     ncpyOpInfo->opMode = CMK_EM_API_DEST_ACK_INVOKE;
@@ -236,6 +242,8 @@ void CommRgetRemoteHandler(comm_backend::Status status);
 // memcpy when neither pointer is a device allocation or no GPU support is
 // compiled in.
 static void memcpyAnyPtr(void *dst, const void *src, size_t size) {
+  if (size == 0)
+    return;
 #if CMK_CUDA
   {
     cudaPointerAttributes srcAttr{}, dstAttr{};
@@ -335,7 +343,8 @@ void CmiNcpyBuffer::cmaGet(CmiNcpyBuffer &source) {
 // completes, which leaves isRegistered here stale, so every transfer
 // registers.
 static void registerForTransfer(CmiNcpyBuffer &buf) {
-  if (buf.regMode != CMK_BUFFER_UNREG)
+  // An empty buffer is never registered, as in CmiNcpyBuffer::init.
+  if (buf.regMode != CMK_BUFFER_UNREG || buf.cnt == 0)
     return;
   if (buf.isRegistered && buf.deregMode == CMK_BUFFER_NODEREG)
     return;
@@ -456,7 +465,11 @@ zcPupSourceInfo *zcPupAddSource(CmiNcpyBuffer &src,
 void zcPupDone(void *ref) {
   zcPupSourceInfo *srcInfo = (zcPupSourceInfo *)(ref);
 #if CMK_REG_REQUIRED
-  deregisterBuffer(srcInfo->src);
+  // A source of 0 bytes is never registered (CmiNcpyBuffer::init registers
+  // only cnt > 0), and its get completes at the call, so there is nothing to
+  // release.
+  if (srcInfo->src.isRegistered)
+    deregisterBuffer(srcInfo->src);
 #endif
 
   srcInfo->deallocate((void *)srcInfo->src.ptr);
@@ -682,7 +695,10 @@ void CmiIssueRget(NcpyOperationInfo *ncpyOpInfo) {
   // path (putDataHandler) and memcpyGet/memcpyPut already do this, as does
   // classic charm's ofi layer (src/arch/ofi/machine-onesided.C:280,340).
   size_t len = std::min(ncpyOpInfo->srcSize, ncpyOpInfo->destSize);
-  if (target_node == CmiMyNode()) {
+  // A zero-length transfer completes here, as a get within the process does,
+  // with the same ack: LCI refuses a put of 0 bytes, which the owner of an
+  // unregistered source would issue (regAndPutHandler).
+  if (target_node == CmiMyNode() || (len == 0 && !CmiUseCopyBasedRDMA)) {
     // loopback: use GPU-aware copy if either pointer is a device allocation
     memcpyAnyPtr((void *)ncpyOpInfo->destPtr, ncpyOpInfo->srcPtr, len);
     comm_backend::Status status;
@@ -710,7 +726,9 @@ void CmiIssueRput(NcpyOperationInfo *ncpyOpInfo) {
   // See CmiIssueRget: a posted destination may be smaller than the source, so
   // the transfer length is bounded by both sides.
   size_t len = std::min(ncpyOpInfo->srcSize, ncpyOpInfo->destSize);
-  if (target_node == CmiMyNode()) {
+  // A zero-length transfer completes here, as a put within the process does
+  // (see CmiIssueRget).
+  if (target_node == CmiMyNode() || (len == 0 && !CmiUseCopyBasedRDMA)) {
     // loopback: use GPU-aware copy if either pointer is a device allocation
     memcpyAnyPtr((void *)ncpyOpInfo->destPtr, ncpyOpInfo->srcPtr, len);
     comm_backend::Status status;
@@ -862,10 +880,12 @@ void CmiIssueRputSignal(NcpyOperationInfo *ncpyOpInfo, int destPe, int kind,
     memcpyAnyPtr((void *)ncpyOpInfo->destPtr, ncpyOpInfo->srcPtr, len);
     raiseRputSignal(kind, destPe, signal, CmiMyNodeGlobal(), len);
     CommRputLocalHandler(status);
-  } else if (!CmiIsPutSignalCapable()) {
-    // Converse's emulation. A put followed by a message after its local
-    // completion would not do: LCI reports an injected put complete when it
-    // is posted, so the message could overtake the data.
+  } else if (!CmiIsPutSignalCapable() || len == 0) {
+    // Converse's emulation; also for 0 bytes, which the backend refuses to
+    // put, so the message carries only the signal. A put followed by a
+    // message after its local completion would not do: LCI reports an
+    // injected put complete when it is posted, so the message could overtake
+    // the data.
     sendPutSignalMsg(destPe, (void *)ncpyOpInfo->destPtr, ncpyOpInfo->srcPtr,
                      len, kind, signal);
     CommRputLocalHandler(status);
@@ -889,6 +909,8 @@ void CmiRdmaPutRaw(const CmiNcpyBuffer &src, const CmiNcpyBuffer &dest,
   if (destOffset > dest.cnt || src.cnt > dest.cnt - destOffset)
     CmiAbort("CmiRdmaPutRaw: %zu bytes at offset %zu do not fit the %zu-byte "
              "destination\n", src.cnt, destOffset, dest.cnt);
+  if (src.cnt == 0)
+    return;  // nothing to write, and no completion to report
   void *destPtr = (char *)dest.ptr + destOffset;
   int destNode = CmiNodeOf(dest.pe);
   if (destNode == CmiMyNode()) {
