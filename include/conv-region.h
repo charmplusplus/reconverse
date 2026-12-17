@@ -745,7 +745,10 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    copy's completion. No flush: every copy's completion is observed. The
    process's PEs share one pool of pinned buffers, kept for reuse up to
    64 MiB of unused ones. 0-byte staged transfers are those of the
-   network path. In a run of several processes where the network has
+   network path. A staged put or get travels in one message, so it carries
+   at most about 2 GiB (INT_MAX bytes less the message's header), as every
+   put or get to another process that travels as a message does; a larger
+   one aborts ("split the put", "split the get"). In a run of several processes where the network has
    one-sided transfers and put with signal, CmiRegionCreate registers every
    device region with the network (GPUDirect), whichever path its transfers
    take; +nordma, or a network without put with signal (+lci_no_put_signal),

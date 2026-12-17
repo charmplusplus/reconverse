@@ -969,9 +969,14 @@ One that needs more at once (for example three 24 MiB transfers, which take
 three 32 MiB buffers), and every transfer above 64 MiB, allocates and frees
 pinned memory each time, and `cudaFreeHost` synchronizes the device. There is no budget for buffers
 in use: as with a put message, which holds its bytes in host memory too,
-the application's puts in flight bound them. A message holds at most
-`INT_MAX` bytes, so a staged put or get larger than that aborts, as a host
-one through a message does.
+the application's puts in flight bound them. A staged transfer is one
+Converse message (the put message, or the get's reply), so it holds at most
+`INT_MAX` bytes less the message's header, about 2 GiB, as every put or get
+to another process that travels as a message already does
+(`checkPutMessageBytes`, `checkGetMessageBytes`). A larger staged device put
+or get aborts with "split the put" or "split the get"; the application
+splits such a transfer, and the runtime does not split a staged transfer
+into several messages.
 
 **Tables.** The native table's `allocPinned` is portable `cudaHostAlloc`
 or `hipHostMalloc`; `runtimeStream` makes one non-blocking stream per PE and
