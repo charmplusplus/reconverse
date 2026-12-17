@@ -551,8 +551,9 @@ transfer is not staged. The remedy is `+nordma`, which also turns off
 one-sided transfers for host regions, or `+lci_no_put_signal`; with
 either, device puts and gets to another process without the IPC path are
 staged as above. A fallback that stages a transfer whose registration
-fails will follow in a separate pull request, once uiuc-hpc/lci#248 is
-available.
+fails is tracked in
+[reconverse#395](https://github.com/charmplusplus/reconverse/issues/395); it depends on
+uiuc-hpc/lci#248, which lets LCI report a failed registration.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`

@@ -825,8 +825,9 @@ registration fails: at `CmiRegionCreate` for a region (`getRMR`), at
 staged. The remedy is `+nordma`, which also turns off one-sided transfers
 for host regions, or `+lci_no_put_signal`: device transfers to another
 process are then staged (below). A fallback that stages such transfers through
-host memory instead follows in a separate pull request, once
-uiuc-hpc/lci#248 lets LCI report a failed registration instead of
+host memory instead is tracked in
+[reconverse#395](https://github.com/charmplusplus/reconverse/issues/395); it depends on
+uiuc-hpc/lci#248, which lets LCI report a failed registration instead of
 aborting.
 
 **Issue.** `putDeviceNetwork` (`conv-region.cpp`) first takes the source's

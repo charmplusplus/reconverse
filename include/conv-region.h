@@ -760,8 +760,9 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    issued otherwise); it is not staged. The remedy is +nordma, which also
    turns off one-sided transfers for host regions, or +lci_no_put_signal;
    device transfers to another process are then staged. A fallback that
-   stages a transfer whose registration fails follows separately, once
-   uiuc-hpc/lci#248 is available. The network path needs allocationBase and allocationId in
+   stages a transfer whose registration fails is tracked in reconverse#395
+   (https://github.com/charmplusplus/reconverse/issues/395; it depends on
+   uiuc-hpc/lci#248). The network path needs allocationBase and allocationId in
    the origin's table: the source (get: destination), when it is device memory, is registered once per allocation and kept
    (+region_device_reg_cache, default 1024), checked against the
    allocation's id at every later transfer (staging registers nothing). Device memory for which no
