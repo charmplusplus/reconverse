@@ -18,6 +18,8 @@ execute_process(
           -S "${STANDALONE_SOURCE_DIR}"
           -B "${STANDALONE_BINARY_DIR}"
           -DFETCHCONTENT_SOURCE_DIR_RECONVERSE=${RECONVERSE_LOCAL_SOURCE_DIR}  # for FetchContent
+          # No LCI fetch: a serial build of LCI does not fit the test timeout.
+          -DRECONVERSE_AUTOFETCH_LCI2=OFF
   RESULT_VARIABLE result
 )
 if(NOT result EQUAL 0)

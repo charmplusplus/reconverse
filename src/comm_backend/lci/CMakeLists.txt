@@ -61,6 +61,7 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
   string(REPLACE ";" ", " _lci_named_by_text "${_lci_named_by}")
 
   set(_lci_source "") # checkout, fetched or installed
+  set(_lci_no_backend OFF)
   if(FETCHCONTENT_SOURCE_DIR_LCI)
     set(_lci_source checkout)
     if(_lci_named_by)
@@ -103,6 +104,38 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
   if(NOT _lci_source)
     if(RECONVERSE_AUTOFETCH_LCI2)
       set(_lci_source fetched)
+      # LCI's configure stops with an error when it finds neither libibverbs
+      # nor libfabric. Look for them as LCI's FindIBV and FindOFI do (same
+      # cache variables) and leave LCI out without either. A user-set
+      # LCI_NETWORK_BACKENDS is left to LCI.
+      if(NOT DEFINED LCI_NETWORK_BACKENDS)
+        find_package(PkgConfig QUIET)
+        if(PKG_CONFIG_FOUND)
+          pkg_check_modules(_IBV_PC QUIET libibverbs)
+          pkg_check_modules(_OFI_PC QUIET libfabric)
+        endif()
+        find_path(IBV_INCLUDE_DIR NAMES "infiniband/verbs.h"
+                  PATHS ${_IBV_PC_INCLUDE_DIRS}
+                  HINTS $ENV{IBV_ROOT} $ENV{LIBIBVERBS_ROOT}
+                  PATH_SUFFIXES include)
+        find_library(IBV_LIBRARY NAMES ibverbs
+                     PATHS ${_IBV_PC_LIBRARY_DIRS}
+                     HINTS $ENV{IBV_ROOT} $ENV{LIBIBVERBS_ROOT}
+                     PATH_SUFFIXES lib)
+        find_path(OFI_INCLUDE_DIR NAMES "rdma/fabric.h"
+                  PATHS ${_OFI_PC_INCLUDE_DIRS}
+                  HINTS $ENV{OFI_ROOT} $ENV{LIBFABRIC_ROOT}
+                  PATH_SUFFIXES include)
+        find_library(OFI_LIBRARY NAMES fabric
+                     PATHS ${_OFI_PC_LIBRARY_DIRS}
+                     HINTS $ENV{OFI_ROOT} $ENV{LIBFABRIC_ROOT}
+                     PATH_SUFFIXES lib)
+        if(NOT (IBV_INCLUDE_DIR AND IBV_LIBRARY)
+           AND NOT (OFI_INCLUDE_DIR AND OFI_LIBRARY))
+          set(_lci_source "")
+          set(_lci_no_backend ON)
+        endif()
+      endif()
     else()
       # The fetch is turned off: look for an installed LCI wherever CMake
       # looks by default.
@@ -274,6 +307,11 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
       target_compile_definitions(reconverse PRIVATE RECONVERSE_LCI_ALLOCATE_WITH_MR=1)
     endif()
     set(RECONVERSE_ENABLE_COMM_LCI2 ON PARENT_SCOPE)
+  elseif(_lci_no_backend)
+    message(
+      WARNING
+        "LCI needs libibverbs or libfabric, and neither was found. The LCI backend is not enabled."
+    )
   else()
     message(
       WARNING

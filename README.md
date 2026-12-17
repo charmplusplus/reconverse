@@ -98,7 +98,7 @@ Reconverse is tested with one LCI commit, `RECONVERSE_AUTOFETCH_LCI2_TAG` in
 1. `FETCHCONTENT_SOURCE_DIR_LCI` set: that source tree.
 2. An installed LCI named by `LCI_ROOT` (`-DLCI_ROOT=` or the environment), `-DLCI_DIR=`, or `LCI_DIR` in the environment. Only those locations are searched; if no usable LCI 2 is there, configuring stops with an error.
 3. An installed LCI under the CMake variable `CMAKE_PREFIX_PATH` (`-DCMAKE_PREFIX_PATH=` on the cmake line). Only those prefixes are searched; without an LCI there, the next rule applies. The environment variable `CMAKE_PREFIX_PATH` does not count: module systems set it for whatever packages are loaded, so it does not show that you chose this LCI. Set `LCI_ROOT` instead.
-4. Otherwise the pinned commit is fetched from GitHub and built, unless `RECONVERSE_AUTOFETCH_LCI2=OFF`, in which case CMake's default search is used (system prefixes such as `/usr/local`, `/opt/lci*`, and the prefixes of directories on `PATH`).
+4. Otherwise the pinned commit is fetched from GitHub and built, unless `RECONVERSE_AUTOFETCH_LCI2=OFF`, in which case CMake's default search is used (system prefixes such as `/usr/local`, `/opt/lci*`, and the prefixes of directories on `PATH`). LCI needs libibverbs or libfabric: when neither is found (for example on Windows, or on macOS without libfabric), LCI is not fetched and the LCI backend is left out.
 
 An LCI installed in a system prefix is therefore not used by default. Before
 this rule, CMake's default search took any LCI it found there over the pinned
