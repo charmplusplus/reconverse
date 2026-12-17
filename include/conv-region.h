@@ -837,7 +837,10 @@ typedef struct CmiDeviceOps {
      allocation holding p; 0 on success */
   int (*allocationBase)(const void *p, uintptr_t *base, size_t *bytes);
   /* writes the IPC handle (at most 64 bytes) of the allocation at
-     allocBase, which is always an allocation's base; 0 on success */
+     allocBase, which is always an allocation's base; 0 on success. Every
+     call for one allocation writes the same bytes, and bytes it does not
+     set must be zero (the runtime passes a zeroed buffer): a host peer
+     keys its mappings on all 64 bytes */
   int (*ipcGetHandle)(void *handle64, const void *allocBase);
   /* maps the allocation of handle64, exported by another process, on the
      calling PE's current device; its base in this process, or NULL */

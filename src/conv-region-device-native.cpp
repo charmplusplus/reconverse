@@ -229,15 +229,19 @@ int nativeAllocationBase(const void *p, uintptr_t *base, size_t *bytes) {
 
 // The handle of the allocation at allocBase. HIP is given the base, never an
 // interior pointer (doc/internals/persistent-family.md, "Device memory").
+// h is zeroed first: the vendor may leave bytes of the handle unwritten, and
+// the origin keys its mappings on all of the handle's bytes.
 int nativeIpcGetHandle(void *handle64, const void *allocBase) {
 #if CMK_CUDA
   cudaIpcMemHandle_t h;
+  memset(&h, 0, sizeof(h));
   if (cudaIpcGetMemHandle(&h, const_cast<void *>(allocBase)) != cudaSuccess) {
     (void)cudaGetLastError();
     return -1;
   }
 #else
   hipIpcMemHandle_t h;
+  memset(&h, 0, sizeof(h));
   if (hipIpcGetMemHandle(&h, const_cast<void *>(allocBase)) != hipSuccess) {
     (void)hipGetLastError();
     return -1;

@@ -683,7 +683,19 @@ allocation and its device's key in the region (`devHandleState`). The
 target carries them (`devHandle`, `devOffset`, `devKey`, and
 `kTargetHasDevHandle` when the export worked). A region never made into
 such a target exports nothing; a failed export is no error, and its targets
-carry no handle.
+carry no handle. Each region exports its own handle, so the regions of one
+allocation carry equal handles only because `ipcGetHandle` must write the
+same bytes at every call for one allocation and leave zero what it does not
+set (`conv-region.h`); `CmiDeviceOpsNative` zeroes the vendor's handle
+before the call. On Frontier (MI250X, ROCm 6.2.4) two exports of one
+allocation into uninitialized stack handles differed in bytes 52-63, so an
+origin attached to two blocks of one HAPI pool arena opened the allocation
+twice (commperf frontier-g5 RERUN2-RESULTS.md, probe job 6193186). HIP
+leaves bytes 52-63 of the handle unwritten, and two exports of one base into
+zeroed handles are byte-equal (probe job 6194718, IPCPROBE2-RESULTS.md). The
+same probe found that HIP's handle records the offset of an exported interior
+pointer, while the open returns the allocation base; `exportDeviceHandle`
+therefore exports the allocation base and carries the offset in `devOffset`.
 
 **The decision**, at attach (`attachDevice` in `conv-region-shm.cpp`,
 called from `attachSameHost` under the attach table lock), per
@@ -733,7 +745,7 @@ counted by the registrations that use it. The handle is part of the key: an
 allocation freed and allocated again at the same address has another
 handle, and an open mapping of the old one would reach the old memory
 without any error (G0's E5). Two regions in one allocation share one
-mapping. A failed open is not remembered: each registration tries its
+mapping, given equal handles (above). A failed open is not remembered: each registration tries its
 own open once (`ipcTried`), and the launch-shape cause of E3 is caught
 before any open by comparing device keys. Every call runs
 under the attach table lock, which also keeps two PEs from opening one
@@ -1163,7 +1175,11 @@ network's one-sided transfers between processes are registered only in a
 build with LCI (LCW has none). With
 `native`, and with a kernel check in CUDA and HIP builds
 (`check_kernel.cu`), the cases run on GPUs by hand; the Delta runs and the
-Frontier recipe are in the G2 and G3 pull requests.
+Frontier recipe are in the G2 and G3 pull requests. The recipe includes
+`region_device_mixed two_regions native +ipc expect=ipc`, 2 processes on one
+node with GPU binding: on HIP its owner-side comparison of the two targets'
+`devHandle` bytes is the check that failed before `nativeIpcGetHandle`
+zeroed the handle.
 
 ## The region arena
 

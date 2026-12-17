@@ -64,7 +64,8 @@
                device when it counts network puts (none otherwise), and its
                destroy, on the origins' detach callbacks' messages, waits
                for them all
-    two_regions  two regions in one allocation: an origin of the last
+    two_regions  two regions in one allocation: their targets carry equal
+               IPC handles; an origin of the last
                process attaches to both, which share one mapping; it stays
                open after the first detach and is closed by the second
     refcount   rounds= cycles: the owner allocates a region, an origin of
@@ -1259,6 +1260,9 @@ void start() {
   Msg *m = newMsg(OP_START);
   m->t = CmiTargetMake(ra, CMI_PIECE_ALL, nullptr);
   m->t2 = CmiTargetMake(rb, CMI_PIECE_ALL, nullptr);
+  if (memcmp(m->t.devHandle, m->t2.devHandle, sizeof(m->t.devHandle)) != 0)
+    fail("the targets of two regions of one allocation carry different "
+         "IPC handles");
   send(lastPe(), m);
 }
 } // namespace two
