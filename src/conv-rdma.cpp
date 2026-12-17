@@ -465,7 +465,11 @@ zcPupSourceInfo *zcPupAddSource(CmiNcpyBuffer &src,
 void zcPupDone(void *ref) {
   zcPupSourceInfo *srcInfo = (zcPupSourceInfo *)(ref);
 #if CMK_REG_REQUIRED
-  deregisterBuffer(srcInfo->src);
+  // A source of 0 bytes is never registered (CmiNcpyBuffer::init registers
+  // only cnt > 0), and its get completes at the call, so there is nothing to
+  // release.
+  if (srcInfo->src.isRegistered)
+    deregisterBuffer(srcInfo->src);
 #endif
 
   srcInfo->deallocate((void *)srcInfo->src.ptr);
