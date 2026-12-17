@@ -27,8 +27,8 @@ process through the network, GPUDirect (milestone G3a; see "Device memory"
 below). Strided pieces, variable-size pieces, and device puts and gets to
 another process with neither the IPC nor the network path (`+nordma`, a
 network without one-sided transfers, an origin whose device operations
-lack the network members) or from or into device memory the network cannot
-register are refused where they would be given (`CMI_REGION_EUNSUPPORTED`). For a runtime that migrates the owners
+lack the network members) or from or into device memory whose allocation
+cannot be found are refused where they would be given (`CMI_REGION_EUNSUPPORTED`). For a runtime that migrates the owners
 and origins of regions and counters (Charm++, design 10.3) there are
 owner-side contributions, landed counts, the migration of a counter's state
 to another PE, and a count of the transfers in flight through each
@@ -47,7 +47,7 @@ attachment.
 | device put or get, owner's process | an asynchronous copy on the stream, its completion batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
 | device put or get, host peer, `+ipc`, device region | an asynchronous copy on the stream through the registration's IPC mapping, batched as above | the origin's PE at the batch's completion, k at once, through the counter area | push onto the owner PE's fired list |
 | device put or get, any other process, into or from a device region | a put with signal or a one-sided get (GPUDirect), issued from the origin's scheduler at its batch's completion | at the owner, where the network is polled (a get: `local`, at the origin's local completion) | `CmiPushPE` there, after the GPUDirect flush |
-| device put or get to another process with no network path (`+nordma`, no one-sided transfers, no network members in the origin's table), or device memory the network cannot register | none: `CMI_REGION_EUNSUPPORTED` | | |
+| device put or get to another process with no network path (`+nordma`, no one-sided transfers, no network members in the origin's table), or device memory whose allocation cannot be found | none: `CMI_REGION_EUNSUPPORTED` | | |
 
 A host peer uses the shared memory only when every piece it needs is there:
 a put or get through shared memory needs the piece (arena or xpmem) and the
@@ -804,9 +804,20 @@ creation even for runs that use only IPC or copies within the process.
 Only `+nordma` avoids it. Measuring the cost per re-created region (an
 owner's migration) is left to the cluster runs.
 
+**A registration the NIC refuses.** A device region's memory, and a device
+source or get destination through the network, must be registrable with
+the NIC (GPUDirect RDMA: the peermem kernel module, or DMA-BUF). LCI aborts
+inside `register_memory` when a registration fails: at `CmiRegionCreate`
+for a region (`getRMR`), at `issueDeviceNetwork` for a source or
+destination. The remedy is `+nordma`, which also turns off one-sided
+transfers for host regions. A fallback that stages such transfers through
+host memory instead follows in a separate pull request, once
+uiuc-hpc/lci#248 lets LCI report a failed registration instead of
+aborting.
+
 **Issue.** `putDeviceNetwork` (`conv-region.cpp`) first takes the source's
-registration from the cache (`sourceAcquire`; device memory it cannot
-register returns `CMI_REGION_EUNSUPPORTED` before anything is counted),
+registration from the cache (`sourceAcquire`; device memory whose
+allocation it cannot find returns `CMI_REGION_EUNSUPPORTED` before anything is counted),
 then makes the checks and counts of `CmiPut`'s host path to another process (`beginRemote`, the
 contribution for the notice, created for QD), adds created(1) for its batch
 entry, raises the attachment's in-flight count, and calls `deviceIssue` with a 0-byte copy and

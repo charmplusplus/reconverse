@@ -523,8 +523,20 @@ is registered with the network when it is created, whichever path its
 transfers take; only `+nordma` avoids it. Where the network has no
 one-sided transfers (`+nordma`), for a host region with a stream, where the
 device operations lack `allocationBase` or `allocationId`, and for device
-memory the network cannot register (one notice), a device put or get to
-another process without the IPC path returns `CMI_REGION_EUNSUPPORTED`.
+memory whose allocation they cannot find (one notice), a device put or get
+to another process without the IPC path returns `CMI_REGION_EUNSUPPORTED`.
+
+**Device memory must be registrable with the NIC.** In a run of several
+processes with one-sided transfers, the memory of every device region, the
+device source of a put and the device destination of a get to another
+process are registered with the NIC, which needs GPUDirect RDMA (the
+peermem kernel module, or DMA-BUF). If a registration fails, LCI aborts
+inside it: at `CmiRegionCreate` for a region, when the transfer is issued
+for a source or destination. The remedy is `+nordma`, which also turns off
+one-sided transfers for host regions; device puts and gets to another
+process without the IPC path then return `CMI_REGION_EUNSUPPORTED`. A
+fallback that stages such transfers through host memory instead will
+follow in a separate pull request, once uiuc-hpc/lci#248 is available.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`

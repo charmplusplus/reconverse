@@ -163,8 +163,8 @@ typedef struct CmiLayout CmiLayout;
 #define CMI_REGION_EUNSUPPORTED (-4) /* a layout; a device put or get to
                                         another process with neither the
                                         IPC nor the network path, or from
-                                        or into device memory the network
-                                        cannot register */
+                                        or into device memory whose
+                                        allocation cannot be found */
 
 /* A counter's action, run on the owner PE from the scheduler each time a
    round completes: a function, a Converse handler, or nothing (the owner
@@ -592,7 +592,7 @@ void CmiDetachTargets(CmiAttachment *a, int n, CmiDoneFn done, void *arg);
    CMI_REGION_EUNSUPPORTED where the network has no put with signal or no
    one-sided transfers (+nordma), for a host region with a stream, where
    this process's device operations lack the network members, and for
-   device memory as src that the network cannot register (see "Device
+   device memory as src whose allocation cannot be found (see "Device
    memory" below).
    When src may be reused: local, if not NULL, is a counter of this process
    decremented once src may be overwritten; a completion that comes before
@@ -627,7 +627,7 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
    returns CMI_REGION_EUNSUPPORTED, from another process without the IPC
    path, where the network has no one-sided transfers, for a host region
    with a stream, where this process's device operations lack the network
-   members, and for device memory as dst that the network cannot register.
+   members, and for device memory as dst whose allocation cannot be found.
    A device get's dst stays allocated as CmiPut states for a device put's
    src. Error-checking builds abort on device memory as dst of a get that
    is not a device get. */
@@ -720,7 +720,13 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    counter when its message lands). In a run of several processes with
    one-sided transfers, CmiRegionCreate registers every device region with
    the network (GPUDirect), whichever path its transfers take; only +nordma
-   avoids that. The network path needs allocationBase and allocationId in
+   avoids that. The NIC must be able to register device memory (GPUDirect
+   RDMA: the peermem kernel module, or DMA-BUF): a region's memory, and a
+   device source or get destination through the network. If a registration
+   fails, LCI aborts inside it (at CmiRegionCreate for a region, when the
+   transfer is issued otherwise); the remedy is +nordma, which also turns
+   off one-sided transfers for host regions. A fallback that stages instead
+   follows separately, once uiuc-hpc/lci#248 is available. The network path needs allocationBase and allocationId in
    the origin's table: the source (get: destination), when it is device
    memory, is registered once per allocation and kept
    (+region_device_reg_cache, default 1024), checked against the
