@@ -821,7 +821,7 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     sizeArgError = "Number of PEs must be a multiple of number of nodes";
   if (sizeArgError != nullptr) {
     if (Cmi_mynode == 0)
-      fprintf(stderr, "Error: %s\n", sizeArgError);
+      CmiError("Error: %s\n", sizeArgError);
     // This is the thread that called ConverseInit; no PE thread exists yet.
     CmiStartupExit();
   }
@@ -906,12 +906,12 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   // "The resume path".
   if (_Cmi_rescalable && Cmi_mynodesize != 1) {
     if (Cmi_mynode == 0)
-      fprintf(stderr,
-              "Error: a rescalable run (ConverseInitRescalable, shrink/expand) "
-              "needs one PE per process, and this one has %d PEs per process. "
-              "Start it with +ppn 1, or +pe equal to the number of processes. "
-              "Several PEs per process is a later phase of shrink/expand.\n",
-              Cmi_mynodesize);
+      CmiError(
+          "Error: a rescalable run (ConverseInitRescalable, shrink/expand) "
+          "needs one PE per process, and this one has %d PEs per process. "
+          "Start it with +ppn 1, or +pe equal to the number of processes. "
+          "Several PEs per process is a later phase of shrink/expand.\n",
+          Cmi_mynodesize);
     CmiStartupExit();
   }
 #endif
@@ -2039,16 +2039,44 @@ void CmiHandleMessage(void *msg) {
 
   CmiCallHandler(handler, msg);
 }
-// TODO: implement CmiPrintf
+
+/* Formats into stack (n bytes) or, for a longer message, a malloc'd buffer;
+   *out is the one used. Returns the message's length, truncated to n - 1 if
+   the heap buffer cannot be allocated, or vsnprintf's negative result. */
+static int formatMessage(char *stack, size_t n, char **out, const char *format,
+                         va_list args) {
+  va_list args2;
+  va_copy(args2, args);
+  int len = vsnprintf(stack, n, format, args);
+  *out = stack;
+  if (len < 0) {
+    stack[0] = '\0';
+  } else if (len >= (int)n) {
+    char *heap = (char *)malloc((size_t)len + 1);
+    if (heap != NULL) {
+      vsnprintf(heap, (size_t)len + 1, format, args2);
+      *out = heap;
+    } else {
+      len = (int)n - 1;
+    }
+  }
+  va_end(args2);
+  return len;
+}
+
+// Formats, then one fwrite and a flush: one write for a message that fits in
+// stdout's buffer (a longer one is split at the buffer size).
 int CmiPrintf(const char *format, ...) {
   if (quietMode) return 0;
+  char stackmsg[1024];
+  char *msg;
   va_list args;
   va_start(args, format);
-
-  // Call the actual printf function
-  vprintf(format, args);
-
+  int len = formatMessage(stackmsg, sizeof(stackmsg), &msg, format, args);
   va_end(args);
+  if (len > 0) fwrite(msg, 1, (size_t)len, stdout);
+  fflush(stdout);
+  if (msg != stackmsg) free(msg);
   return 0;
 }
 
@@ -2203,21 +2231,11 @@ static void runAbortHook(int code, const char *msg) {
 
 void CmiAbort(const char *format, ...) {
   char stackmsg[1024];
-  char *newmsg = stackmsg;
-  va_list args, args2;
+  char *newmsg; // not freed: abort() below ends the process
+  va_list args;
   va_start(args, format);
-  va_copy(args2, args);
-  int len = vsnprintf(NULL, 0, format, args);
+  formatMessage(stackmsg, sizeof(stackmsg), &newmsg, format, args);
   va_end(args);
-  if (len >= (int)sizeof(stackmsg)) {
-    // Not freed: abort() below ends the process.
-    char *heapmsg = (char *)malloc((size_t)len + 1);
-    if (heapmsg != NULL)
-      newmsg = heapmsg;
-  }
-  vsnprintf(newmsg, newmsg == stackmsg ? sizeof(stackmsg) : (size_t)len + 1,
-            format, args2);
-  va_end(args2);
   CmiAbortHelper("Called CmiAbort", newmsg, NULL, 1, 0);
   CmiPrintStackTrace(1); // skip CmiAbort's own frame
 
@@ -2245,18 +2263,19 @@ int CmiScanf(const char *format, ...) {
   return ret;
 }
 
+/* One write per message, so that a launcher relaying merged output cannot
+   split it. stderr is always flushed. */
 int CmiError(const char *format, ...) {
-  int ret;
-  {
-    va_list args;
-    va_start(args, format);
-    {
-      ret = vfprintf(stderr, format, args);
-      fflush(stderr); /* stderr is always flushed */
-    }
-    va_end(args);
-  }
-  return ret;
+  char stackmsg[1024];
+  char *msg;
+  va_list args;
+  va_start(args, format);
+  int len = formatMessage(stackmsg, sizeof(stackmsg), &msg, format, args);
+  va_end(args);
+  if (len > 0) fwrite(msg, 1, (size_t)len, stderr);
+  fflush(stderr);
+  if (msg != stackmsg) free(msg);
+  return len;
 }
 
 void __CmiEnforceHelper(const char* expr, const char* fileName, const char* lineNum)

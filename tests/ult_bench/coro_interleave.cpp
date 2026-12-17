@@ -33,6 +33,7 @@
 #include "converse.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string>
 
 #if !(defined(__cpp_impl_coroutine) || __cplusplus >= 202002L)
 #error "coro_interleave requires C++20 coroutines"
@@ -108,10 +109,11 @@ static void verify(void) {
   const int total = s->flows * s->steps;
 
   if (total <= MAX_PRINTED_TRACE) {
-    CmiPrintf("[PE %d] trace:", CmiMyPe());
+    std::string line;
     for (int i = 0; i < s->traced; i++)
-      CmiPrintf(" %d.%d", s->trace[i].id, s->trace[i].step);
-    CmiPrintf("\n");
+      line += " " + std::to_string(s->trace[i].id) + "." +
+              std::to_string(s->trace[i].step);
+    CmiPrintf("[PE %d] trace:%s\n", CmiMyPe(), line.c_str());
   }
 
   check(s->traced == total, "every coroutine ran every step");
