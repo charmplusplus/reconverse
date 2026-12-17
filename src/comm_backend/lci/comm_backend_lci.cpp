@@ -54,6 +54,23 @@ static void rdvInflightSub(int rank) {
   g_rdv_inflight.fetch_sub(1, std::memory_order_relaxed);
   g_rdv_of_rank[rank].fetch_sub(1, std::memory_order_relaxed);
 }
+
+// Where exit() is, and the local completions that ran while it waited for
+// the devices to drain and after (in barrier() or free_device);
+// +lci_send_stats prints both counts. On its own cache line.
+struct alignas(CMI_CACHE_LINE_SIZE) ExitDrain {
+  enum Phase { running, draining, drained };
+  std::atomic<int> phase{running};
+  std::atomic<long> during{0}, after{0};
+};
+ExitDrain g_exit_drain;
+static void countExitCompletion() {
+  int phase = g_exit_drain.phase.load(std::memory_order_relaxed);
+  if (phase == ExitDrain::draining)
+    g_exit_drain.during.fetch_add(1, std::memory_order_relaxed);
+  else if (phase == ExitDrain::drained)
+    g_exit_drain.after.fetch_add(1, std::memory_order_relaxed);
+}
 } // namespace detail
 
 std::vector<CompHandler> g_handlers;
@@ -79,6 +96,7 @@ void localCallback(lci::status_t status) {
   auto handler = args->handler;
   auto user_context = args->user_context;
   if (args->rdv) detail::rdvInflightSub(args->rank);
+  detail::countExitCompletion();
   delete args;
   handler({status.get_buffer(), status.get_size(), user_context});
 }
@@ -137,6 +155,7 @@ struct EmulatedSignalArgs {
 
 void emulatedSignalPutDone(lci::status_t status) {
   auto args = static_cast<EmulatedSignalArgs *>(status.get_user_context());
+  detail::countExitCompletion();
   g_lci_backend->sendEmulatedSignal(args->rank, args->dev, args->rcomp,
                                     args->signal);
   CompHandler handler = args->localComp;
@@ -518,6 +537,8 @@ void CommBackendLCI::abortAll(int exit_code, const char *msg) {
 }
 
 void CommBackendLCI::exit() {
+  detail::g_exit_drain.phase.store(detail::ExitDrain::draining,
+                                   std::memory_order_relaxed);
   if (m_sendStats && m_poll_yields_to_mr) {
     unsigned long long skipped = 0, overLimit = 0;
     std::string perDevice;
@@ -577,24 +598,45 @@ void CommBackendLCI::exit() {
     m_signalInstalled = false;
   }
 #endif
-  // A rendezvous AM's data is written using the registrations of pool blocks
-  // on both ends (the send buffer's, and the receive buffer's through
-  // AllocatorLCI::allocate_with_mr), which deregisterAllMemory releases. So
-  // finish this process's rendezvous sends first, then wait until every
-  // process has: a write completes only once its target has taken it, so
-  // past the barrier none is outstanding anywhere. Without this, a process
-  // that got here first released the pool while a slower one still wrote
-  // into it, and the writer failed ("Network completion failed",
-  // tests/exit_inflight on the OFI tcp provider). This thread has run
-  // exitThread, so progress() and barrier() poll every device.
-  // The barrier makes exit() collective, but adds no new condition: its only
-  // caller is CmiNodeTeardown on rank 0, reached from ConverseExit or
-  // ConverseInteropFinalize, and both come after ConverseExit's barrier,
-  // which every process must already reach. A process that dies between
-  // that barrier and this one leaves the others waiting here, unless the
-  // launcher ends them when one process dies.
-  while (detail::g_rdv_inflight.load(std::memory_order_acquire) > 0)
+  // No process may release its registrations (deregisterAllMemory) while a
+  // peer's operation may still use them, so each process polls until LCI
+  // reports every device drained (nothing it posted pending or in a backlog)
+  // and its queue empty, then meets the others at the barrier. Limit: README,
+  // Exit. This thread has run exitThread, so progress() polls every device.
+  // The barrier makes exit() collective, but adds no new condition: its
+  // callers are CmiNodeTeardown on rank 0, reached from ConverseExit or
+  // ConverseInteropFinalize after ConverseExit's barrier, which every process
+  // must already reach, and CmiStartupExit, which every process reaches at
+  // the same point of startup when the run is refused. A process that dies
+  // between that barrier and this one leaves the others waiting here, unless
+  // the launcher ends them when one process dies.
+  auto drained = [&] {
+    for (auto &d : m_devices)
+      if (lci::test_drained_x().device(d)().is_retry()) return false;
+    return true;
+  };
+  const int me = lci::get_rank_me();
+  // Reports what is still pending every kDrainReportSeconds, as flushSends
+  // does; the report decides nothing.
+  const double kDrainReportSeconds = 60.0;
+  double lastReport = CmiWallTimer();
+  for (unsigned long iter = 1;
+       !drained() || m_nPending.load(std::memory_order_acquire) > 0; iter++) {
     progress();
+    if (iter % 1024 == 0 && CmiWallTimer() - lastReport > kDrainReportSeconds) {
+      std::string perDevice;
+      for (auto &d : m_devices)
+        perDevice +=
+            lci::test_drained_x().device(d)().is_retry() ? " no" : " yes";
+      CmiError("Reconverse> LCI exit, process %d: still waiting for the "
+               "network to drain [drained per device:%s]; %zu operations "
+               "queued\n",
+               me, perDevice.c_str(), m_nPending.load(std::memory_order_relaxed));
+      lastReport = CmiWallTimer();
+    }
+  }
+  detail::g_exit_drain.phase.store(detail::ExitDrain::drained,
+                                   std::memory_order_relaxed);
   barrier();
   // Drop any still-registered memory regions before tearing the devices down;
   // an open region makes fi_close(domain) fail with FI_EBUSY. This supersedes
@@ -607,6 +649,11 @@ void CommBackendLCI::exit() {
     lci::free_device(&device);  // drains and completes what is still posted
   }
   m_devices.clear();
+  if (m_sendStats)
+    CmiError("Reconverse> LCI exit, process %d: %ld completions during the "
+             "drain, %ld completions after the drain\n",
+             me, detail::g_exit_drain.during.load(std::memory_order_relaxed),
+             detail::g_exit_drain.after.load(std::memory_order_relaxed));
   lci::free_comp(&m_local_comp);
   lci::free_comp(&m_remote_comp);
   lci::free_comp(&m_emulated_signal_comp);
