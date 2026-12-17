@@ -57,6 +57,8 @@ enum Path {
   kPathGetXpmem,
   kPathPutDeviceIpc, // a host peer's device copy through an IPC mapping
   kPathGetDeviceIpc,
+  kPathPutDeviceSignal, // a device put with signal through the network
+  kPathGetDeviceRdma,   // a device get through the network
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
@@ -241,7 +243,7 @@ RegionSlot *allocSlot(PeState *ps, uint32_t slot) {
     for (uint32_t i = 0; i < g_slotsPerChunk; i++) {
       chunk[i].landed.store(0, std::memory_order_relaxed);
       chunk[i].generation.store(0, std::memory_order_relaxed);
-      chunk[i].pad = 0;
+      chunk[i].flush.store(0, std::memory_order_relaxed);
     }
     entry.store(chunk, std::memory_order_release);
   }
@@ -376,6 +378,25 @@ void runAction(CmiCounterRec *c, const CmiCounterAction &a, uint32_t round) {
   }
 }
 
+// The GPUDirect flush, on the owner PE: once per device whose network
+// writes into this counter's device regions arrived since the last flush.
+// The round's decrements ordered the bits before this exchange; a host
+// counter's firing costs one relaxed load.
+void flushPending(CounterLine *L) {
+  if (L->devPending.load(std::memory_order_relaxed) == 0) return;
+  uint32_t p = L->devPending.exchange(0, std::memory_order_acquire);
+  if (p == 0) return;
+  const CmiDeviceOps *ops = deviceOps();
+  if (ops == nullptr || ops->flushRemoteWrites == nullptr) return;
+  if (p & devBit(-1)) {
+    int n = ops->numDevices != nullptr ? ops->numDevices() : 32;
+    for (int d = 0; d < n; d++) ops->flushRemoteWrites(d);
+    return;
+  }
+  for (int d = 0; d < 31; d++)
+    if (p & (1u << d)) ops->flushRemoteWrites(d);
+}
+
 // The counter's message: runs its action on the owner PE (design 5.3). A
 // message whose counter was destroyed while it waited gives its index back;
 // one whose counter's destroy was called but has not completed consumes the
@@ -397,6 +418,7 @@ void fireHandler(void *vmsg) {
   c->sumStarted += (uint64_t)c->curN;
   qdCount(0, c->curN);
   if (c->state != ObjState::Live) return;
+  flushPending(c->line);
   uint32_t round = c->roundsStarted;
   CmiCounterAction a = c->action;
   // may queue m again, so m is not touched after this
@@ -490,6 +512,13 @@ void tryCompleteCounter(CmiCounterRec *c) {
 
 void completeRegion(CmiRegionRec *r) {
   PeState *ps = peState();
+  // network writes into a device region are visible to device work issued
+  // after its done callback (puts without a counter, rounds never fired)
+  if (r->kind == CMI_MEM_DEVICE && r->mr != comm_backend::MR_NULL) {
+    const CmiDeviceOps *ops = deviceOps();
+    if (ops != nullptr && ops->flushRemoteWrites != nullptr)
+      ops->flushRemoteWrites(r->devId);
+  }
   ps->regionGen[r->slot]++;
   // before the memory goes: an in-process put through a target of this
   // region now aborts
@@ -776,18 +805,27 @@ void contributeArrived(CounterLine *L, const char *call) {
   if (!hasAction) qdCount(0, 1);
 }
 
-// Put with signal, kind kSignalCounter: the data is in place.
+// Put with signal, kind kSignalCounter: the data is in place. A counter
+// named with device regions records their devices for the flush first.
 void counterSignalHandler(void *, int destRank, uint16_t signal, int, size_t) {
-  contributeArrived(arrivedLine(destRank, signal, nullptr, "CmiPut"), "CmiPut");
+  CounterLine *L = arrivedLine(destRank, signal, nullptr, "CmiPut");
+  uint32_t m = L->devMask.load(std::memory_order_relaxed);
+  if (m != 0) L->devPending.fetch_or(m, std::memory_order_release);
+  contributeArrived(L, "CmiPut");
 }
 
-// Put with signal, kind kSignalRegion: a put without a counter landed.
+// Put with signal, kind kSignalRegion: a put without a counter landed. Into a
+// device region, the flag for the owner's flush is set before the count is
+// raised, so that a reader of the count sees the flag
+// (CmiRegionLandedUncounted).
 void regionSignalHandler(void *, int destRank, uint16_t signal, int, size_t) {
   RegionSlot *rs = regionSlotOf(destRank, signal);
   if (rs == nullptr)
     CmiAbort("CmiPut: a put from another process reached region slot %u of "
              "PE %d, which never existed\n", signal,
              CmiNodeFirst(CmiMyNode()) + destRank);
+  if (rs->flush.load(std::memory_order_relaxed) & kSlotDevice)
+    rs->flush.fetch_or(kSlotFlushPending, std::memory_order_release);
   rs->landed.fetch_add(1, std::memory_order_release);
   qdCount(0, 1);
 }
@@ -879,6 +917,13 @@ struct GetCtx {
   CmiCounter local;
   void *dst;
   CmiAttachmentRec *handle; // its in-flight count
+  // a device get through the network (issueDeviceNetwork): its
+  // destination's registration, or null; and what the batch issues
+  SourceReg *reg;
+  comm_backend::mr_t mr;
+  uint64_t src;
+  size_t bytes;
+  uint32_t flushBits; // devBit of a device dst, for local's flush; or 0
 };
 struct GetRequestMsg {
   char core[CmiMsgHeaderSizeBytes];
@@ -914,6 +959,11 @@ void getRequestHandler(void *vmsg) {
 // handle's count goes down after the local counter's decrement, so a PE
 // that reads it 0 sees that decrement too. The handle is never freed.
 void getDone(GetCtx *ctx) {
+  sourceRelease(ctx->reg);
+  // the network wrote dst: local's firing flushes its device
+  if (ctx->flushBits != 0 && ctx->local != nullptr)
+    ctx->local->line->devPending.fetch_or(ctx->flushBits,
+                                          std::memory_order_release);
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiGet");
   qdCount(0, 1);
   ctx->handle->inFlight.fetch_sub(1, std::memory_order_release);
@@ -937,10 +987,17 @@ struct PutCtx {
   CmiAttachRec *rec;
   CmiCounter local;
   CmiAttachmentRec *handle; // its in-flight count
+  // a device put through the network (issueDeviceNetwork): its source's
+  // registration, or null; and what the batch's completion issues
+  SourceReg *reg;
+  comm_backend::mr_t mr;
+  const void *src;
+  size_t bytes, offset;
 };
 
 void putLocalDone(comm_backend::Status status) {
   auto *ctx = static_cast<PutCtx *>(status.user_context);
+  sourceRelease(ctx->reg);
   if (ctx->local != nullptr) contributeLocal(ctx->local, "CmiPut");
   ctx->handle->inFlight.fetch_sub(1, std::memory_order_release); // as getDone
   operationDone(ctx->rec);
@@ -1047,6 +1104,7 @@ void CmiRegionNodeInit(char **argv) {
                    "empty, so that the owner can act while an index is on "
                    "it");
 #endif
+  deviceNodeInit(argv);
   shmNodeInit(argv, g_counterLimit, g_verbose);
 }
 
@@ -1165,6 +1223,8 @@ CmiCounterRec *newCounter(CmiCounterAction action, int flags, int32_t word,
     fire->generation = c->generation;
   }
   L->word.store(word, std::memory_order_relaxed);
+  L->devMask.store(0, std::memory_order_relaxed);
+  L->devPending.store(0, std::memory_order_relaxed);
   L->armedRounds.store(roundsArmed, std::memory_order_relaxed);
   L->fireMsg.store(fire, std::memory_order_relaxed);
   uint32_t lineFlags = kLineLive;
@@ -1219,6 +1279,8 @@ void CmiCounterMove(CmiCounter c, CmiCounterState *out) {
              "the round fired and its action has not started; call "
              "CmiCounterMove once it has (CmiCounterActionPending)\n", c->index,
              c->generation, c->ownerPe, c->roundsArmed);
+  // the partial round's network writes, before the caller reads the data
+  flushPending(c->line);
   out->word = c->line->word.load(std::memory_order_acquire);
   out->curN = c->curN;
   out->roundsArmed = c->roundsArmed;
@@ -1310,8 +1372,13 @@ void CmiCounterRearm(CmiCounter c, int32_t n) {
   rearmInternal(c, n);
 }
 
+// A counter with no action fed by network writes into device memory is
+// flushed when its owner PE reads the round complete.
 int32_t CmiCounterValue(CmiCounter c) {
-  return c->line->word.load(std::memory_order_acquire);
+  checkOwner(c->ownerPe, "CmiCounterValue", "counter");
+  int32_t v = c->line->word.load(std::memory_order_acquire);
+  if (v <= 0 && c->action.kind == CMI_ACTION_NONE) flushPending(c->line);
+  return v;
 }
 
 // A contribution the owner PE makes itself (Charm++: a put it staged in a
@@ -1338,9 +1405,16 @@ void CmiCounterContribute(CmiCounter c, int32_t k) {
   contribute(c->line, k, "CmiCounterContribute", c->inTarget);
 }
 
+// The network writes into device regions that the counted contributions made
+// are flushed before the count is returned: each arrival records its
+// devices in devPending before its decrement (counterSignalHandler), and
+// landedOf's acquire load of the word synchronizes with the decrement of
+// every contribution it counts.
 int64_t CmiCounterLanded(CmiCounter c) {
   checkOwner(c->ownerPe, "CmiCounterLanded", "counter");
-  return landedOf(c);
+  int64_t n = landedOf(c);
+  flushPending(c->line);
+  return n;
 }
 
 void CmiCounterDestroy(CmiCounter c, int flags, CmiDoneFn done, void *arg) {
@@ -1391,6 +1465,12 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   // puts had landed; the generation is already this region's
   RegionSlot *rs = allocSlot(ps, slot);
   rs->landed.store(0, std::memory_order_relaxed);
+  // as CmiTargetMake's devMask: no flag work where the table has no flush
+  rs->flush.store(kind == CMI_MEM_DEVICE && deviceOps() != nullptr &&
+                          deviceOps()->flushRemoteWrites != nullptr
+                      ? kSlotDevice
+                      : 0,
+                  std::memory_order_relaxed);
   rs->generation.store(ps->regionGen[slot], std::memory_order_release);
   auto *r = new CmiRegionRec();
   r->base = base;
@@ -1404,9 +1484,9 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   r->generation = ps->regionGen[slot];
   r->mr = comm_backend::MR_NULL;
   memset(r->rkey, 0, sizeof(r->rkey));
-  if (g_useRma && CmiNumNodes() > 1 && kind == CMI_MEM_HOST) {
-    // registered once, on this PE's network device (design 6); device
-    // regions are reached within their process only
+  if (g_useRma && CmiNumNodes() > 1) {
+    // registered once, on this PE's network device (design 6); the backend
+    // registers device memory by the pointer's kind (GPUDirect)
     r->mr = comm_backend::registerMemory(base, bytes);
     comm_backend::getRMR(r->mr, r->rkey, sizeof(r->rkey));
   }
@@ -1479,10 +1559,25 @@ int CmiRegionAddPiece(CmiRegion r, size_t offset, size_t bytes,
 // processes (design 10.2): the network's (regionSignalHandler,
 // putDataHandler) and a host peer's through the area (putSameHost), each
 // incremented with release after the data is in place.
+// Into a device region, the network's puts are flushed before the count is
+// returned. regionSignalHandler sets kSlotFlushPending before it raises the
+// count, so the load of the flag after the acquire load of the count sees
+// the flag of every network put the count includes, unless an earlier call
+// on this PE cleared it, and that call's flush came after the put's arrival.
+// The flag is cleared before the flush, so that an arrival after the clear
+// sets it again for the next call.
 uint64_t CmiRegionLandedUncounted(CmiRegion r) {
   checkOwner(r->ownerPe, "CmiRegionLandedUncounted", "region");
-  return regionSlotOf(peState()->rank, r->slot)
-      ->landed.load(std::memory_order_acquire);
+  RegionSlot *rs = regionSlotOf(peState()->rank, r->slot);
+  uint64_t n = rs->landed.load(std::memory_order_acquire);
+  if ((rs->flush.load(std::memory_order_relaxed) & kSlotFlushPending) &&
+      (rs->flush.fetch_and(~kSlotFlushPending, std::memory_order_acq_rel) &
+       kSlotFlushPending)) {
+    const CmiDeviceOps *ops = deviceOps();
+    if (ops != nullptr && ops->flushRemoteWrites != nullptr)
+      ops->flushRemoteWrites(r->devId);
+  }
+  return n;
 }
 
 size_t CmiRegionPieceLength(CmiRegion r, int piece) {
@@ -1579,6 +1674,10 @@ CmiTarget CmiTargetMake(CmiRegion r, int piece, CmiCounter c) {
   }
   if (c != nullptr) {
     c->inTarget = true;
+    // network writes into this device region flush at the counter's firing
+    if (r != nullptr && r->kind == CMI_MEM_DEVICE &&
+        deviceOps()->flushRemoteWrites != nullptr)
+      c->line->devMask.fetch_or(devBit(r->devId), std::memory_order_relaxed);
     t.flags |= kTargetHasCounter;
     if (c->action.kind != CMI_ACTION_NONE) t.flags |= kTargetQdCounted;
     t.counterIndex = c->index;
@@ -1800,6 +1899,16 @@ void showPath(Path path, size_t bytes, const CmiTarget &t) {
     CmiPrintf("Reconverse> regions: a %zu-byte device CmiGet from process %d "
               "copies through a CUDA or HIP IPC mapping\n", bytes, t.ownerNode);
     break;
+  case kPathPutDeviceSignal:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiPut to process %d "
+              "travels as a put with signal into device memory, issued once "
+              "the stream's work has completed\n", bytes, t.ownerNode);
+    break;
+  case kPathGetDeviceRdma:
+    CmiPrintf("Reconverse> regions: a %zu-byte device CmiGet from process %d "
+              "reads device memory through the network, issued once the "
+              "stream's work has completed\n", bytes, t.ownerNode);
+    break;
   default:
     break;
   }
@@ -1817,7 +1926,7 @@ void putRemote(CmiAttachmentRec *a, CmiAttachRec *rec, size_t offset,
         CmiNodeToGlobal(t.ownerNode), src, bytes, comm_backend::MR_NULL,
         (uintptr_t)(t.pieceDisp + offset), const_cast<uint8_t *>(t.rkey),
         CmiRankOf(t.ownerPe), g_putKinds[t.sigKind], t.sigValue, putLocalDone,
-        new PutCtx{rec, local, a});
+        new PutCtx{rec, local, a, nullptr, comm_backend::MR_NULL, nullptr, 0, 0});
     return;
   }
   if (bytes > (size_t)INT_MAX - sizeof(PutDataMsg))
@@ -1901,6 +2010,88 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
   deviceIssue(dst, src, bytes, stream, DeviceCopy{L, local, a, rec, put, peer});
 }
 
+// A device put to another process through the network (design 8.2 (c)):
+// counted, checked and created for QD as a put with signal is (CmiPut's
+// host path), then deferred as a batch entry on stream, so that the write
+// starts after the work queued there; the batch's completion issues it
+// (issueDeviceNetwork), and its local completion ends it (putLocalDone). A
+// 0-byte put has nothing to wait for: it is the put message at the call.
+// CMI_REGION_EUNSUPPORTED, with nothing done, for device memory as src
+// that cannot be registered (sourceAcquire).
+int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
+                     size_t bytes, CmiCounter local, void *stream) {
+  const CmiTarget &t = a->target;
+  comm_backend::mr_t mr = comm_backend::MR_NULL;
+  SourceReg *reg = nullptr;
+  if (bytes > 0) {
+    checkLocalState(a, "CmiPut");
+    if (!sourceAcquire(src, bytes, "CmiPut", &reg, &mr))
+      return CMI_REGION_EUNSUPPORTED;
+  }
+  CmiAttachRec *rec = beginRemote(a, "CmiPut");
+  counted(a);
+  qdIssued(t, true, local);
+  if (bytes == 0) {
+    putRemote(a, rec, offset, src, 0, local);
+    return CMI_REGION_OK;
+  }
+  showPath(kPathPutDeviceSignal, bytes, t);
+  qdCount(1, 0); // the batch entry, processed at the batch's completion
+  a->inFlight.fetch_add(1, std::memory_order_relaxed);
+  DeviceCopy c{};
+  c.local = local;
+  c.handle = a;
+  c.rec = rec;
+  c.put = true;
+  c.kind = kNetPut;
+  c.net = new PutCtx{rec, local, a, reg, mr, src, bytes, offset};
+  deviceIssue(nullptr, nullptr, 0, stream, c);
+  return CMI_REGION_OK;
+}
+
+// A device get from another process through the network: counted as
+// CmiGet's RMA get is (created at the call, processed at its completion),
+// plus the batch entry, and deferred on stream as putDeviceNetwork defers a
+// put, so that the read starts after the work queued there. A 0-byte get
+// completes at the call, as a host one does. CMI_REGION_EUNSUPPORTED, with
+// nothing done, for device memory as dst that cannot be registered.
+int getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
+                     size_t offset, CmiCounter local, void *stream) {
+  const CmiTarget &t = a->target;
+  checkLocalState(a, "CmiGet");
+  if (bytes == 0) {
+    qdIssued(t, false, local);
+    if (local != nullptr) contributeLocal(local, "CmiGet");
+    return CMI_REGION_OK;
+  }
+  comm_backend::mr_t mr;
+  SourceReg *reg;
+  if (!sourceAcquire(dst, bytes, "CmiGet", &reg, &mr))
+    return CMI_REGION_EUNSUPPORTED;
+  CmiAttachRec *rec = beginRemote(a, "CmiGet");
+  showPath(kPathGetDeviceRdma, bytes, t);
+  qdCount(1, 0); // the get
+  qdIssued(t, false, local);
+  qdCount(1, 0); // the batch entry
+  a->inFlight.fetch_add(1, std::memory_order_relaxed);
+  DeviceCopy c{};
+  c.local = local;
+  c.handle = a;
+  c.rec = rec;
+  c.put = false;
+  c.kind = kNetGet;
+  const CmiDeviceOps *ops = deviceOps();
+  uint32_t flushBits = 0;
+  if (local != nullptr && ops->flushRemoteWrites != nullptr) {
+    int d = ops->pointerDevice(dst);
+    if (d >= 0) flushBits = devBit(d);
+  }
+  c.net = new GetCtx{rec, local, dst, a, reg, mr, t.pieceAddr + offset, bytes,
+                     flushBits};
+  deviceIssue(nullptr, nullptr, 0, stream, c);
+  return CMI_REGION_OK;
+}
+
 #if CMI_REGION_CHECKS
 // The host paths' memory (design 8, Q65): device memory there needs a
 // device put or get.
@@ -1950,10 +2141,13 @@ CMI_WARN_UNUSED_RESULT int CmiPut(CmiAttachment a, size_t offset,
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
-  if (srcLayout != nullptr || (peer && !sameHostDevice(a)))
+  // another process without the IPC path: the network, for a device region
+  bool net = peer && !sameHostDevice(a);
+  if (srcLayout != nullptr || (net && !deviceNetworkPath(tg, true)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
+  if (net) return putDeviceNetwork(a, offset, src, bytes, local, stream);
   if (device) {
     char *dst = peer ? a->peerPiece : (char *)(uintptr_t)tg.pieceAddr;
     deviceTransfer(a, dst + offset, src, bytes, true, local, stream, "CmiPut",
@@ -1994,10 +2188,12 @@ CMI_WARN_UNUSED_RESULT int CmiGet(void *dst, size_t bytes,
   if (!(tg.flags & kTargetHasRegion)) return CMI_REGION_ENOREGION;
   bool device = tg.memKind == CMI_MEM_DEVICE || stream != nullptr;
   bool peer = device && !isLocal(tg);
-  if (dstLayout != nullptr || (peer && !sameHostDevice(a)))
+  bool net = peer && !sameHostDevice(a); // as in CmiPut
+  if (dstLayout != nullptr || (net && !deviceNetworkPath(tg, false)))
     return CMI_REGION_EUNSUPPORTED;
   if (offset > tg.pieceBytes || bytes > tg.pieceBytes - offset)
     return CMI_REGION_ECAPACITY;
+  if (net) return getDeviceNetwork(dst, bytes, a, offset, local, stream);
   if (device) {
     const char *src = peer ? a->peerPiece : (const char *)(uintptr_t)tg.pieceAddr;
     deviceTransfer(a, dst, src + offset, bytes, false, local, stream, "CmiGet",
@@ -2165,4 +2361,41 @@ int CmiRegionTakeFired(void) {
     }
   }
   return n;
+}
+
+// A network entry of a device batch: its stream's work has completed.
+void cmi_region::issueDeviceNetwork(const DeviceCopy &c) {
+  const CmiTarget &t = c.handle->target;
+  if (c.kind == kNetPut) {
+    auto *ctx = static_cast<PutCtx *>(c.net);
+    comm_backend::issueRputSignal(
+        CmiNodeToGlobal(t.ownerNode), ctx->src, ctx->bytes, ctx->mr,
+        (uintptr_t)(t.pieceDisp + ctx->offset), const_cast<uint8_t *>(t.rkey),
+        CmiRankOf(t.ownerPe), g_putKinds[t.sigKind], t.sigValue, putLocalDone,
+        ctx);
+    return;
+  }
+  if (c.kind == kNetGet) {
+    auto *ctx = static_cast<GetCtx *>(c.net);
+    comm_backend::issueRget(CmiNodeToGlobal(t.ownerNode), ctx->dst,
+                            ctx->bytes, ctx->mr, (void *)(uintptr_t)ctx->src,
+                            const_cast<uint8_t *>(t.rkey), getLocalDone, ctx);
+    return;
+  }
+  CmiAbort("regions: a device batch entry of unknown kind %d\n", (int)c.kind);
+}
+
+const char *cmi_region::deviceNetworkRefusal(const CmiTarget &t, bool put) {
+  if (t.memKind != CMI_MEM_DEVICE) return "the region is host memory";
+  if (!g_useRma) return "the network has no one-sided transfers";
+  if (put && !g_usePutSignal) return "the network has no put with signal";
+  if (!(t.flags & kTargetHasRkey))
+    return "the region is not registered with the network";
+  const CmiDeviceOps *ops = deviceOps();
+  if (ops == nullptr)
+    return "this process has no device operations (CmiRegionSetDeviceOps)";
+  if (ops->allocationBase == nullptr || ops->allocationId == nullptr)
+    return "this process's device operations have no allocationBase or "
+           "allocationId, which register device memory with the network";
+  return nullptr;
 }

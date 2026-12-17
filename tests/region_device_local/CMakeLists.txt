@@ -26,15 +26,19 @@ foreach(_case local qd stream_change detach_inflight detach_inflight_create
 endforeach()
 
 # Two processes: device targets and streams from the other process, through
-# the network and from a host peer (+ipc).
+# the network, from a host peer (+ipc), and with no network path (+nordma).
 add_test(NAME region_device_local_remote_2proc
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
           $<TARGET_FILE:region_device_local> remote +pe 4)
 add_test(NAME region_device_local_remote_ipc_2proc
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
           $<TARGET_FILE:region_device_local> remote +pe 4 +ipc)
+add_test(NAME region_device_local_remote_nordma_2proc
+  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+          $<TARGET_FILE:region_device_local> remote +pe 4 +nordma)
 set_tests_properties(region_device_local_remote_2proc
-  region_device_local_remote_ipc_2proc PROPERTIES
+  region_device_local_remote_ipc_2proc region_device_local_remote_nordma_2proc
+  PROPERTIES
   PASS_REGULAR_EXPRESSION "remote PASS" TIMEOUT 120)
 
 # The CUDA or HIP operations, on a node with two devices (77: skipped).

@@ -8,6 +8,11 @@
 #include <memory>
 #include <string>
 #include <vector>
+#if CMK_CUDA
+#include <cuda_runtime.h>
+#elif CMK_HIP
+#include <hip/hip_runtime.h>
+#endif
 
 CpvDeclare(mempool_type*, mempool);
 
@@ -997,17 +1002,16 @@ int CommBackendLCI::registerPutSignalKind(PutSignalHandler handler, void *ctx,
 // Its local completion means only that the source may be reused: LCI's write
 // with immediate data asks for FI_DELIVERY_COMPLETE up to f54e1d8 and not
 // since LCI #247, and nothing here relies on more than source reuse.
-// Where the provider has none (cxi without FI_CXI_ENABLE_WRITEDATA or with a
-// libfabric older than 2.7), LCI posts a plain write and, once it completes,
-// a zero-length message with the same immediate data. That write asks for
-// FI_DELIVERY_COMPLETE, which cxi honours (its completion follows a flushing
-// read at the target, so the data is visible), and that is what orders the
-// message behind the data. But a write small enough to inject (64 bytes,
-// LCI's default inject limit) has no completion to wait for, and LCI sends
-// its message right away (post_putImms_fallback); cxi does not order a send
-// after a write (FI_ORDER_SAW is not among its orderings), so the signal
-// could arrive first. Asking for network completion keeps LCI from injecting
-// there.
+// Where the provider has none (cxi without FI_CXI_ENABLE_WRITEDATA), LCI
+// posts a plain write and, once it completes, a zero-length message with the
+// same immediate data. That write asks for FI_DELIVERY_COMPLETE, which cxi
+// honours (its completion follows a flushing read at the target, so the data
+// is visible), and that is what orders the message behind the data. But a
+// write small enough to inject (64 bytes, LCI's default inject limit) has no
+// completion to wait for, and LCI sends its message right away
+// (post_putImms_fallback); cxi does not order a send after a write
+// (FI_ORDER_SAW is not among its orderings), so the signal could arrive
+// first. Asking for network completion keeps LCI from injecting there.
 void CommBackendLCI::issueRputSignal(int rank, const void *local_buf,
                                      size_t size, mr_t local_mr,
                                      uintptr_t remote_disp, void *rmr,
@@ -1292,6 +1296,74 @@ lci::device_t CommBackendLCI::getThreadLocalDevice() {
   }
 }
 
+#if CMK_CUDA || CMK_HIP
+namespace {
+// Device memory is registered with the network while the buffer's GPU is the
+// calling thread's current GPU. libfabric's cxi provider registers CUDA
+// memory in the current context: a buffer on another GPU of the process
+// fails with EIO (fi_mr_regattr "Input/output error", LCI's
+// register_memory_impl), although LCI names the buffer's device in
+// mr_attr.device.cuda. Seen on Delta's A40 nodes, job 25414881, for a get
+// into the other GPU. Host memory, managed memory and memory on the current
+// GPU leave the current device alone. The previous device is made current
+// again at the end of the scope.
+class BufferDeviceScope {
+  int prev_ = -1;
+
+public:
+  explicit BufferDeviceScope(const void *p) {
+    int cur = -1;
+#if CMK_CUDA
+    cudaPointerAttributes a;
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    if (a.type != cudaMemoryTypeDevice) return;
+    if (cudaGetDevice(&cur) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    if (cur == a.device) return;
+    if (cudaSetDevice(a.device) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+#else
+    // ROCm 6 names the fields type and device (ROCm 5's memoryType is gone);
+    // conv-region-device-native.cpp reads the same two.
+    hipPointerAttribute_t a;
+    if (hipPointerGetAttributes(&a, p) != hipSuccess) {
+      (void)hipGetLastError();
+      return;
+    }
+    if (a.type != hipMemoryTypeDevice) return;
+    if (hipGetDevice(&cur) != hipSuccess) {
+      (void)hipGetLastError();
+      return;
+    }
+    if (cur == a.device) return;
+    if (hipSetDevice(a.device) != hipSuccess) {
+      (void)hipGetLastError();
+      return;
+    }
+#endif
+    prev_ = cur;
+  }
+  ~BufferDeviceScope() {
+    if (prev_ < 0) return;
+#if CMK_CUDA
+    (void)cudaSetDevice(prev_);
+#else
+    (void)hipSetDevice(prev_);
+#endif
+  }
+  BufferDeviceScope(const BufferDeviceScope &) = delete;
+  BufferDeviceScope &operator=(const BufferDeviceScope &) = delete;
+};
+} // namespace
+#endif
+
 // Registers the region on the device the first time it is asked for. Two
 // threads can ask at once, e.g. the initiators of two gets from one buffer:
 // both register, the first to publish wins, and the other releases its own.
@@ -1304,6 +1376,11 @@ lci::mr_t CommBackendLCI::getDeviceMR(mr_t mr, int device_idx) {
   lci::mr_impl_t *impl = slot.load(std::memory_order_acquire);
   if (impl == nullptr) {
     MRCallScope scope(mrCallsFor(device_idx));
+#if CMK_CUDA || CMK_HIP
+    // the buffer's GPU is current while it is registered (see
+    // BufferDeviceScope)
+    BufferDeviceScope onBufferDevice(region->addr);
+#endif
     lci::mr_impl_t *mine = lci::register_memory_x(region->addr, region->size)
                                .device(m_devices[device_idx])()
                                .get_impl();

@@ -21,11 +21,14 @@ directly where it can map them: regions from `CmiRegionAlloc`, which come
 from the owner's region arena, and, in `+ipcmode xpmem`, user memory through
 xpmem attachments. Everything else between processes goes through the
 network. Device memory and streams work within the owner's process
-(phase 6, milestone G1) and from a host peer through a CUDA or HIP IPC
-mapping of the owner's allocation, with `+ipc` (milestone G2; see "Device
-memory" below). Strided pieces, variable-size pieces, and every other
-device put or get to another process are refused where they would be given
-(`CMI_REGION_EUNSUPPORTED`). For a runtime that migrates the owners
+(phase 6, milestone G1), from a host peer through a CUDA or HIP IPC mapping
+of the owner's allocation, with `+ipc` (milestone G2), and from any other
+process through the network, GPUDirect (milestone G3a; see "Device memory"
+below). Strided pieces, variable-size pieces, and device puts and gets to
+another process with neither the IPC nor the network path (`+nordma`, a
+network without one-sided transfers, an origin whose device operations
+lack the network members) or from or into device memory whose allocation
+cannot be found are refused where they would be given (`CMI_REGION_EUNSUPPORTED`). For a runtime that migrates the owners
 and origins of regions and counters (Charm++, design 10.3) there are
 owner-side contributions, landed counts, the migration of a counter's state
 to another PE, and a count of the transfers in flight through each
@@ -43,7 +46,8 @@ attachment.
 | `CmiSignal` from a host peer, `+ipc` | none | the origin's thread, through the counter area | push onto the fired list |
 | device put or get, owner's process | an asynchronous copy on the stream, its completion batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
 | device put or get, host peer, `+ipc`, device region | an asynchronous copy on the stream through the registration's IPC mapping, batched as above | the origin's PE at the batch's completion, k at once, through the counter area | push onto the owner PE's fired list |
-| any other device put or get to another process | none: `CMI_REGION_EUNSUPPORTED` | | |
+| device put or get, any other process, into or from a device region | a put with signal or a one-sided get (GPUDirect), issued from the origin's scheduler at its batch's completion | at the owner, where the network is polled (a get: `local`, at the origin's local completion) | `CmiPushPE` there, after the GPUDirect flush |
+| device put or get to another process with no network path (`+nordma`, no one-sided transfers, no network members in the origin's table), or device memory whose allocation cannot be found | none: `CMI_REGION_EUNSUPPORTED` | | |
 
 A host peer uses the shared memory only when every piece it needs is there:
 a put or get through shared memory needs the piece (arena or xpmem) and the
@@ -70,7 +74,8 @@ to another process").
 
 Only atomics are written by more than one thread, or read by other
 threads while their owner writes them: the fields of a counter line, a
-region slot's landed count and generation, the heads of the fired lists, an
+region slot's landed count, generation and flush word, the heads of the
+fired lists, an
 attachment's contribution count and in-flight count, and a registration's
 state and in-flight count. Everything else has one writer,
 which is why the owner's calls (`CmiRegionCreate`, `CmiRegionAddPiece`,
@@ -459,10 +464,10 @@ and decrements `local`; it does not touch the target's counter.
 
 A region of kind `CMI_MEM_DEVICE` holds device memory, and a put or get is a
 device put or get when its target's region is device memory or its stream
-is not NULL. Within the owner's process, and from a host peer through an IPC
-mapping (see "Host peers: IPC mappings" below); to any other process both
-return `CMI_REGION_EUNSUPPORTED` (the network paths are a later milestone),
-and device regions are not registered with the network.
+is not NULL. Within the owner's process, from a host peer through an IPC
+mapping (see "Host peers: IPC mappings" below), and from any other process
+through the network (see "The network path" below). Device regions are
+registered with the network as host regions are.
 
 **Device operations.** Reconverse does not call CUDA or HIP for regions. It
 calls a table of function pointers, `CmiDeviceOps`, installed once per
@@ -475,7 +480,11 @@ members G1 uses (`pointerDevice`, `copyAsync`, `onComplete`, `allocDevice`,
 (`allocationBase`, `ipcGetHandle`, `ipcOpen`, `ipcClose`, `deviceKey`,
 `numDevices`), appended so that a zero-initialized table of G1's members
 keeps working; a table without the IPC members has no same-host device
-path. The remote-write members come with the milestone that uses them.
+path. G3 appends the network members: `flushRemoteWrites(dev)` (the
+GPUDirect flush, NULL where none is needed) and `allocationId(p, &id)` (a
+number naming the allocation that holds `p`, never reused in the process),
+which the registration cache needs with `allocationBase`; without them every
+network transfer registers its own source or destination.
 Charm++ will install a table built on HAPI (G5: `hapiAllocationBase`,
 `hapiIpcGetMemHandle`, `hapiIpcOpenMemHandle`, `hapiIpcCloseMemHandle` and
 a per-device variant of `hapiMyDeviceKey`). Two tables come with
@@ -517,6 +526,17 @@ reconverse:
   legacy handle (G0's E3); HAPI's vmm pool aborts with more than one
   process, and its default pool is `cudaMalloc` arenas, so legacy handles
   suffice until the vmm pool runs with several processes.
+  `flushRemoteWrites` (CUDA 11.3 and later) asks
+  `cudaDevAttrGPUDirectRDMAWritesOrdering` once per device and, below
+  `cudaGPUDirectRDMAWritesOrderingOwner`, calls
+  `cudaDeviceFlushGPUDirectRDMAWrites(TargetCurrentDevice, ToOwner)` with the
+  device made current and the previous one restored (G0's E2: the attribute
+  is 0 on every A100 and A40; 1.0-1.1 us median, safe while another thread
+  uses a stream). HIP has no such call and the HIP table sets none: the
+  switch is the one assignment in `makeNativeOps`, to be made only if G0's
+  E1/E2 kernel checks on MI250X find stale data (decision Q102). `allocationId`
+  is the driver's buffer id (`CU_POINTER_ATTRIBUTE_BUFFER_ID`,
+  `HIP_POINTER_ATTRIBUTE_BUFFER_ID`), one driver call.
 - `CmiDeviceOpsMock` (`conv-region-device.cpp`), for tests without a GPU:
   device memory is host memory from `malloc`, recorded with its device (two
   devices) so that `pointerDevice` answers for any address inside an
@@ -541,7 +561,12 @@ reconverse:
   mock is the same `memcpy` at the issuing PE's next poll, into shared
   pages, so the control flow, reference counts, notices, QD and the
   fallback all run in the CPU suite; only the CUDA and HIP calls, and the
-  visibility of device writes to the owner, need a GPU.
+  visibility of device writes to the owner, need a GPU. Its
+  `flushRemoteWrites` does nothing (tests count calls through a forwarding
+  table) and its `allocationId` is the allocation's serial number. Its
+  device memory is host memory, so the network path runs over LCI (ofi
+  tcp) in the CPU suite too; only the GPUDirect registration, the flush's
+  effect and the device's view of the data need a GPU.
 
 **Checks.** `CmiRegionCreate` asks `pointerDevice` about the first and the
 last byte: managed memory is refused for both kinds (`CMI_DEVICE_MANAGED`;
@@ -673,15 +698,25 @@ the allocation: on Delta, in an allocation of `--ntasks=2 --gpus-per-node=2`,
 unique across hosts, so the key needs no host part, unlike
 `hapiMyDeviceKey`.
 
-**The fallback** (design decision Q1 (a) of the G2 plan, 2026-12-14). A
-handle that does not take the IPC path keeps `kDataNetwork`, and its device
-puts and gets return `CMI_REGION_EUNSUPPORTED`, with nothing issued,
-counted or in flight. The first such handle in a process prints one notice
-(every build; every time under `+region_verbose`) naming the first reason:
-no `+ipc` here, the owner on another host or without `+ipc`, the slot or
-line not in the area, no handle, no operations or no IPC members, the
-device not visible, or the failed open. The staging path and
-the network's write with signal come with G3.
+**When the IPC path is not taken.** A handle that does not take the IPC
+path keeps `kDataNetwork`, and its device puts and gets go through the
+network (next section) where the target has a network path
+(`deviceNetworkRefusal` returns null: a device region with an `rkey`, a put
+with signal for puts, one-sided gets for gets, and device operations here
+with `allocationBase` and `allocationId`). The first such handle in a process
+prints one notice (every build; every time under `+region_verbose`)
+naming the first reason: no `+ipc` here, the owner without `+ipc`,
+`+region_device_ipc off`, the slot or line not in the area, no handle, no
+operations or no IPC members, the device not visible, or the failed open;
+"go through the network: <reason>". The owner on another host is the
+normal network path and prints nothing (`ownerOnThisHost`, from the CPU
+topology; where that is not known, the notice is printed). Where the
+target has no network path (`+nordma`: device regions are not registered),
+the device puts and gets return `CMI_REGION_EUNSUPPORTED`, with nothing
+issued, counted or in flight, and the notice says so instead, with the
+network's reason; where only gets have a path (no put with signal), it
+says that gets go through the network and puts are refused. The staging
+path for networks without one-sided transfers comes with G3b.
 
 **The mapping table** (`conv-region-device.cpp`): one `IpcMapping` per
 (owner process, pid, owner's allocation base, handle bytes), reference
@@ -750,11 +785,242 @@ messages. A rescalable run refuses `+ipc`, so the IPC path never occurs in
 one; `doc/internals/rescale.md` lists it among the sends the counts do not
 cover.
 
+### The network path
+
+A device put or get to another process that has no IPC path goes through
+the network, on another host and on the same host alike (then through the
+NIC's loopback; G0's E1 ran that shape with no mismatch). The owner side is
+the host put with signal's and the host RMA get's, unchanged; G3a adds no
+active message.
+
+**Registration of device regions.** `CmiRegionCreate` registers every
+region with the network in a run of several processes with one-sided
+transfers (`g_useRma`), device regions included and whatever path their
+transfers will take: an origin's path is known only at its attach. LCI's
+`getRMR` registers the device memory at once (`getDeviceMR`, a
+`register_memory_x`), so a run with many device regions per PE holds as many
+NIC registrations, and a site that cannot register device memory fails at
+creation even for runs that use only IPC or copies within the process.
+Only `+nordma` avoids it. Measuring the cost per re-created region (an
+owner's migration) is left to the cluster runs.
+
+**A registration the NIC refuses.** A device region's memory, and a device
+source or get destination through the network, must be registrable with
+the NIC (GPUDirect RDMA: the peermem kernel module, or DMA-BUF). LCI aborts
+inside `register_memory` when a registration fails: at `CmiRegionCreate`
+for a region (`getRMR`), at `issueDeviceNetwork` for a source or
+destination. The remedy is `+nordma`, which also turns off one-sided
+transfers for host regions. A fallback that stages such transfers through
+host memory instead follows in a separate pull request, once
+uiuc-hpc/lci#248 lets LCI report a failed registration instead of
+aborting.
+
+**Issue.** `putDeviceNetwork` (`conv-region.cpp`) first takes the source's
+registration from the cache (`sourceAcquire`; device memory whose
+allocation it cannot find returns `CMI_REGION_EUNSUPPORTED` before anything is counted),
+then makes the checks and counts of `CmiPut`'s host path to another process (`beginRemote`, the
+contribution for the notice, created for QD), adds created(1) for its batch
+entry, raises the attachment's in-flight count, and calls `deviceIssue` with a 0-byte copy and
+an entry of kind `kNetPut` whose `net` is the `PutCtx` (source, size,
+offset, registration). `copyAsync` with 0 bytes copies nothing and returns
+the stream's device, so the entry joins the PE's open batch on that stream
+and device: one `onComplete` covers copies within the process, IPC copies
+and network transfers on one stream. `getDeviceNetwork` does the same for a
+get (`kNetGet`, a `GetCtx`), counted as `CmiGet`'s RMA get (created at the
+call, processed in `getDone`) plus the entry. A 0-byte put is the put
+message at the call and a 0-byte get completes at the call: nothing waits on
+the stream, so `local` is decremented at the call, unlike a 0-byte device
+copy within the process or through IPC, which completes with its batch.
+The header names this exception.
+
+**Completion.** `batchDone` issues each network entry first
+(`issueDeviceNetwork`: `issueRputSignal` with the cached registration, to
+the target's displacement, `rkey`, signal kind and value; or `issueRget` into
+the destination), then processes the batch's QD count, so QD never sees the
+transfer uncounted in between. Network entries skip the batch's
+decrements, in-flight counts and `operationDone`: `putLocalDone` and
+`getDone` do those at the network's local completion, and release the
+registration. The registration's `outstanding` count therefore covers the
+wait for the stream and the transfer, and a detach notice, or a destroy
+with `CMI_DESTROY_DETACH_ALL`, waits for both. Because the batch's
+completion is recorded at the end of the handler, the write also waits for
+work the handler queued on the stream after the put (as a copy's decrement
+does), and it is issued from the origin PE's scheduler: a long entry method
+delays it. So work queued on the stream after the call runs before the
+transfer: a later overwrite of a put's source is sent (the header's rule,
+src is read until local's decrement, covers it on every path), and a later
+reader of a get's destination sees the old bytes (the header says work
+queued after `CmiGet` may not see the data until local's decrement).
+Closing the batch at each network entry would not change that: the
+transfer is still issued from the scheduler, so a later kernel would race
+with the NIC instead of always preceding it. `stream_after` asserts each
+path's order on the mock.
+
+**Ordering.** The write carries the signal (LCI: a write with immediate
+data, or, where the provider has none, as on cxi, a plain write with
+delivery completion followed by a zero-length message); the owner's
+`counterSignalHandler` decrements at poll time as for host memory. The data
+is in device memory when the signal arrives; whether device work then sees
+it is the flush's business (below). A put's local completion means only
+that its source may be reused: LCI's write with immediate data asked for
+delivery completion up to the pin f54e1d8 and does not since LCI #247, and
+no region protocol relies on more (`putLocalDone` lowers the attachment's
+in-flight count, which a detach waits for; the owner learns of the data
+only from the signal). So `local` and `CmiAttachmentInFlight` can come
+before the data has landed and before the owner has handled the signal: a
+program, or a test, that wants the contribution counted waits for the
+counter.
+
+### The registration cache
+
+The network registration of a device source (a get's destination) is kept
+per process, keyed by the allocation (`SourceReg` in
+`conv-region-device.cpp`, under its own mutex): {base, size, allocation id,
+`mr`, in flight, last use}. `sourceAcquire`, at the `CmiPut` or `CmiGet`
+call, asks `allocationId` for the pointer (one driver call), finds the entry
+whose range holds it, and uses it if the id matches and the transfer lies
+within the entry's range; an entry whose id differs (the allocation was
+freed and another made at that address) leaves the table. A miss asks
+`allocationBase` for the allocation, drops the entries over its range
+(freed allocations), registers the whole allocation (`registerMemory`; LCI
+registers lazily, per LCI device, on the device the transfer uses, at the
+issue), and inserts it. Beyond `+region_device_reg_cache` entries (default
+1024) the least recently used one with nothing in flight leaves the table.
+An entry leaves the table only with nothing in flight, and the lookup that
+removes it deregisters it after releasing the mutex: on a PE, never inside
+a network completion. An entry of a freed allocation with transfers in
+flight aborts: the header requires a device put's source and a device
+get's destination to stay allocated until local's decrement, or, without
+local, until `CmiAttachmentInFlight(a)` is 0; `sourceRelease` runs before
+that decrement and before the attachment's in-flight count drops, in both
+completions, so in flight means the rule was broken (detected only when
+the address has been reused meanwhile). A transfer whose id matches but
+whose range runs past the allocation keeps the entry. Where no registration can be obtained (`allocationId` or
+`allocationBase` fails, or the range runs past the allocation),
+`sourceAcquire` asks `pointerDevice`: host memory gets `MR_NULL` and the
+backend registers it for the transfer, as for host puts; device memory is
+refused, and `CmiPut` or `CmiGet` returns `CMI_REGION_EUNSUPPORTED` before
+anything is counted, with one notice per process. Passed on as `MR_NULL`,
+device memory would reach LCI as host memory, and a transfer up to its
+buffer-copy size would be copied by the CPU from the device pointer. A
+table without `allocationBase` or `allocationId` has no network path at
+all (`deviceNetworkRefusal`), so its probes and the attach notice say so.
+Pinned host memory goes through the same lookup, and whether it is cached
+depends on the table's `allocationBase`. Under CUDA, `CmiDeviceOpsNative`'s
+returns -1 for anything but `cudaMemoryTypeDevice`, so pinned host memory
+misses, `pointerDevice` reports host memory, and it goes as `MR_NULL`,
+registered by the backend for the transfer as a host put's source is; under
+HIP the answer is `hipMemGetAddressRange`'s. A table whose `allocationBase`
+answers for pinned host memory gets it cached like device memory.
+Without the id check a freed and reused allocation would be written
+through a stale registration; its cost per put is measured in the cluster
+run (risk R2). A source put to many targets registers once (decision
+Q100).
+
+### The GPUDirect flush
+
+A NIC write into GPU memory is not ordered with later device work unless
+the GPU reports `cudaGPUDirectRDMAWritesOrderingOwner` or more, which G0's
+E2 found on no A100 or A40 (design 8.4). The flush runs on the owner PE,
+at the calls through which the owner learns that network writes into a
+device region have landed. Device work issued on the owner PE sees the data
+of such a write after any one of these, and not otherwise:
+
+- the firing of the counter the write named, before its action;
+- for a counter with no action, a `CmiCounterValue` that returns 0 or less;
+- a `CmiCounterLanded` of the counter the write named, or, for a put
+  without a counter, a `CmiRegionLandedUncounted` of the region, whose
+  count includes the write;
+- `CmiCounterMove` of the counter the write named;
+- the destroy of the region, before its done callback.
+
+Each of these flushes only what the network wrote through the counter or
+region it names. A `CmiSignal` from another process arrives as a message or
+an active message, writes no device memory, and sets no bit: the firing of
+a counter that only signals fed flushes nothing, so device work does not see
+a put without a counter after the firing of a counter that the origin
+signalled after that put. The mechanism:
+
+- `CounterLine::devMask` holds a bit per device (`devBit`; bit 31 means
+  every device) of the device regions in targets naming the counter, set by
+  the owner PE in `CmiTargetMake` before the target leaves, where the table
+  has `flushRemoteWrites`.
+  `devPending` holds the bits of writes that arrived and were not flushed.
+  `newCounter` resets both.
+- At a network arrival, `counterSignalHandler` ORs `devMask` into
+  `devPending` (a release `fetch_or`; one relaxed load on the host path)
+  before the decrement. A device get with a local counter sets the
+  destination's bit on `local`'s line in `getDone`, before its decrement.
+  The decrement (acq_rel) and the firing's queue order the bits before the
+  firing.
+- `fireHandler`, once the counter is live and before `runAction`, loads
+  `devPending` (relaxed; a host counter's firing stops there) and, when it
+  is not 0, exchanges it with 0 (acquire) and calls `flushRemoteWrites`
+  once per set bit (`flushPending`). A counter with no action is flushed
+  in `CmiCounterValue` when it returns at most 0 with bits set: such a
+  counter is read on its owner PE before device work uses the data (the
+  header says so, and the call aborts on another PE). `CmiCounterLanded`
+  calls `flushPending` after its acquire load of the word, whatever the
+  counter's action: the word it read is at or after the decrement of every
+  contribution it counts, each arrival set its bits before that decrement,
+  so the bits of every counted network write are in `devPending` or were
+  taken by an earlier flush on this PE that came after their arrival.
+- Contributions through IPC copies and copies within the process set
+  nothing: their completion is an observed copy (G2's ordering argument).
+  A get without `local` is never flushed (`getDone` sets a bit only on
+  `local`'s line), so a caller that learns of its completion from
+  `CmiAttachmentInFlight` or a detach callback may read stale device data;
+  the header says so. Flushing when the in-flight count drops to 0 is left
+  for the origin's migration (G5).
+  A put without a counter sets no counter's bit. Its region slot's `flush`
+  word holds `kSlotDevice` for a device region where the table has
+  `flushRemoteWrites` (set by the owner PE at `CmiRegionCreate`, as
+  `CmiTargetMake` sets `devMask`) and `kSlotFlushPending`, which `regionSignalHandler`
+  sets (a release `fetch_or`) before it raises the slot's landed count.
+  `CmiRegionLandedUncounted` loads the count (acquire), then, if the flag
+  is set, clears it (`fetch_and`) and calls `flushRemoteWrites` for the
+  region's device. A count that includes a network put was raised after
+  that put set the flag, so the load of the flag sees it, unless an earlier
+  call on this PE cleared it, and that call's flush came after the put's
+  arrival. The flag is cleared before the flush, so a put that arrives
+  during the flush sets it again for the next call. A host region's slot
+  has no `kSlotDevice`, and its arrivals add only a relaxed load.
+- Where no firing follows: `CmiCounterMove` runs `flushPending` before it
+  copies the state (a round handed over partly filled: the migrated
+  object's data is read before the new counter fires), and `completeRegion`
+  runs `flushRemoteWrites` for a device region with a network registration
+  before its done callback (puts without a counter, and writes that landed
+  after a move). A move alone does not cover writes that land after it:
+  Move requires only that the paired regions are not live, so it can run
+  before the region's destroy has completed.
+- The flush runs on LCI's emulated put with signal too, although its
+  delivery-complete write may already make the data visible (decision Q101).
+  A table with no `flushRemoteWrites` sets no bits; a measurement of the
+  flush's cost installs a table that forwards to the native one without it
+  (the test's `no_flush`).
+
 **Tests.** `tests/region_device_mixed` runs every case under the mock in
-CTest (one process, two processes with `+ipc`, and the fallback by each
-cause through a forwarding table that can fail the open or the export or
-hide the owner's device), and, with `native`, on a node with GPUs by hand.
-The runs on Delta and the recipe for Frontier are in the G2 pull request.
+CTest: one process; two processes with `+ipc`; two without it (`_net_2proc`:
+the network path), with `+lci_put_signal_emulate`, `+randomized_msgq` and
+`no_flush` (a table with no `flushRemoteWrites`); three processes with `+ipc` where one process's
+opens fail (IPC and network contributions into one counter); the notices
+by each cause; and `+nordma`, where device transfers to another process
+are refused. Its forwarding table counts `flushRemoteWrites` and
+`allocationBase` (the cache's misses). `sequence` writes the origin's
+source on the put's own stream (a kernel, or the mock's queued copy), so a
+network put that did not wait for the stream would carry old data.
+`noreg` makes the forwarding table's `allocationId` fail and its
+`allocationBase` end the allocation early, and checks that the network
+refuses those device sources and destinations while the other paths take
+them; `no_reg_ops` (a table without the network members) checks the
+fallback and its notice. `freed_in_flight` frees a device source while its
+put through the network is in flight, allocates over its address and puts
+again: the CTest entry matches the cache's abort. The entries that use the
+network's one-sided transfers between processes are registered only in a
+build with LCI (LCW has none). With
+`native`, and with a kernel check in CUDA and HIP builds
+(`check_kernel.cu`), the cases run on GPUs by hand; the Delta runs and the
+Frontier recipe are in the G2 and G3 pull requests.
 
 ## The region arena
 
@@ -1263,3 +1529,9 @@ as within a process.
 The hook is called from the scheduler and from completion callbacks at poll
 time, on any PE of the process; it must be installed before the first
 contribution, or created and processed never balance.
+For a device region, quiescence flushes nothing: after it, and before
+device work uses the data, the owner calls `CmiRegionLandedUncounted` for
+puts without a counter, or `CmiCounterLanded` for a counter (see "The
+GPUDirect flush"); a `CmiCounterValue` that returns 0 or less on a counter
+with no action also flushes, and a counter with an action is flushed at its
+firing.
