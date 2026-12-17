@@ -129,7 +129,8 @@ int CmiIsPutSignalCapable(void);
  * to the start of its registration, as CmiIssueRput's does). The initiator's
  * acknowledgement is CmiIssueRput's: the Direct API ack handler on local
  * completion. Within a process the data is copied and the handler is called
- * from inside this call. */
+ * from inside this call. A put of 0 bytes between processes is Converse's
+ * message with the signal, whatever CmiIsPutSignalCapable() says. */
 void CmiIssueRputSignal(NcpyOperationInfo *ncpyOpInfo, int destPe, int kind,
                         uint16_t signal);
 
@@ -139,7 +140,8 @@ void CmiIssueRputSignal(NcpyOperationInfo *ncpyOpInfo, int destPe, int kind,
  * registered one of this process. Nothing reports completion, so the source
  * must stay unchanged until something the caller arranged shows the data
  * has landed. Within a process it is a memcpy; with copy-based RDMA (+nordma,
- * a backend without RMA), a message whose handler copies the bytes. */
+ * a backend without RMA), a message whose handler copies the bytes. With
+ * src.cnt == 0 it does nothing. */
 void CmiRdmaPutRaw(const CmiNcpyBuffer &src, const CmiNcpyBuffer &dest,
                    size_t destOffset);
 

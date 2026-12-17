@@ -21,7 +21,7 @@
 # 2. runs tests/put_signal (every payload checked when its signal arrives) on
 #    one node (2 processes) and on two nodes, each with one LCI device and with
 #    +lci_ndevices 2; on LCI's own emulation of the signal (the default on cxi
-#    unless libfabric >= 2.5 and FI_CXI_ENABLE_WRITEDATA=1), on reconverse's
+#    unless libfabric >= 2.7 and FI_CXI_ENABLE_WRITEDATA=1), on reconverse's
 #    (+lci_put_signal_emulate), on Converse's one-message path
 #    (+lci_no_put_signal) and, where libfabric allows, on cxi's native
 #    fi_writedata;
@@ -44,11 +44,11 @@ fi_info --version
 LFV=$(fi_info --version | awk '/^libfabric:/ {print $2}')
 LFMAJ=${LFV%%.*}
 LFMIN=$(echo "$LFV" | cut -d. -f2)
-if [ "$LFMAJ" -gt 2 ] || { [ "$LFMAJ" -eq 2 ] && [ "$LFMIN" -ge 5 ]; }; then
+if [ "$LFMAJ" -gt 2 ] || { [ "$LFMAJ" -eq 2 ] && [ "$LFMIN" -ge 7 ]; }; then
   WRITEDATA=1
 else
   WRITEDATA=0
-  echo "libfabric $LFV is older than 2.5: LCI does not use cxi's" \
+  echo "libfabric $LFV is older than 2.7: LCI does not use cxi's" \
        "fi_writedata, so the native path is not run"
 fi
 fi_info -p cxi -v | grep -E "msg_order|inject_size" | sort | uniq -c
