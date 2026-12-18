@@ -28,6 +28,11 @@
 #ifdef RECONVERSE_ENABLE_CPU_AFFINITY
 #include "hwloc.h"
 
+#ifdef _WIN32
+// MSVC's strtok_s has the POSIX strtok_r signature.
+#define strtok_r strtok_s
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -175,8 +180,6 @@ static int check_logical_indices(char **mapptr) {
 
 /*print_thread_affinity from old converse*/
 int CmiPrintCPUAffinity(void) {
-  pthread_t thread = pthread_self();
-
   hwloc_cpuset_t cpuset = hwloc_bitmap_alloc();
   // And try to bind ourself there. */
   if (hwloc_get_cpubind(topology, cpuset, HWLOC_CPUBIND_THREAD) == -1) {
@@ -322,11 +325,11 @@ unsigned int CmiStartBindingFingerprint(void)
   return h != 0 ? h : 1;
 }
 
+// Both binders act on the calling process or thread through hwloc_set_cpubind,
+// which needs no pid_t or pthread_t and so also builds on Windows.
 static int set_process_affinity(hwloc_cpuset_t cpuset)
 {
-  pid_t process = getpid();
-  #define PRINTF_PROCESS "%d"
-  if (hwloc_set_proc_cpubind(topology, process, cpuset, HWLOC_CPUBIND_PROCESS|HWLOC_CPUBIND_STRICT))
+  if (hwloc_set_cpubind(topology, cpuset, HWLOC_CPUBIND_PROCESS|HWLOC_CPUBIND_STRICT))
   {
     char *str;
     int error = errno;
@@ -336,14 +339,12 @@ static int set_process_affinity(hwloc_cpuset_t cpuset)
     return -1;
   }
   return 0;
-  #undef PRINTF_PROCESS
 }
 
 
 static int set_thread_affinity(hwloc_cpuset_t cpuset)
 {
-  pthread_t thread = pthread_self();
-  if (hwloc_set_thread_cpubind(topology, thread, cpuset, HWLOC_CPUBIND_THREAD|HWLOC_CPUBIND_STRICT))
+  if (hwloc_set_cpubind(topology, cpuset, HWLOC_CPUBIND_THREAD|HWLOC_CPUBIND_STRICT))
   {
     char *str;
     int error = errno;
