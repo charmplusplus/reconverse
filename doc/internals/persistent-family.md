@@ -25,7 +25,8 @@ network. Device memory and streams work within the owner's process
 of the owner's allocation, with `+ipc` (milestone G2), and from any other
 process through the network, GPUDirect (milestone G3a; see "Device memory"
 below), or, where the network has no one-sided transfers or no put with
-signal, staged through host memory in the put and get messages (G3b).
+signal, or refuses to register the device memory, staged through host
+memory in the put and get messages (G3b).
 Strided pieces, variable-size pieces, and device puts and gets to another
 process with none of these paths (an origin whose device operations lack
 the members of the path the transfer would take) or from or into device
@@ -49,7 +50,7 @@ attachment.
 | device put or get, owner's process | an asynchronous copy on the stream, its completion batched per PE | the origin's PE, at the batch's completion, k at once | `CmiPushPE` of the counter's message |
 | device put or get, host peer, `+ipc`, device region | an asynchronous copy on the stream through the registration's IPC mapping, batched as above | the origin's PE at the batch's completion, k at once, through the counter area | push onto the owner PE's fired list |
 | device put or get, any other process, into or from a device region | a put with signal or a one-sided get (GPUDirect), issued from the origin's scheduler at its batch's completion | at the owner, where the network is polled (a get: `local`, at the origin's local completion) | `CmiPushPE` there, after the GPUDirect flush |
-| device put or get, any other process, where the network has no one-sided transfers (`+nordma`, LCW) or no put with signal | staged through host memory: the origin's copy on its stream into a pinned buffer, the put message (a get: the request, the owner's copy out on its runtime stream, the reply, and a copy into device `dst` on the reader's runtime stream) | at the owner, at its copy's completion on the runtime stream of the region's device (a get: `local`, at the reader's copy's completion) | `CmiPushPE` there, no flush |
+| device put or get, any other process, where the network has no one-sided transfers (`+nordma`, LCW) or no put with signal, or refused to register the region's memory or the origin's source (get: destination) | staged through host memory: the origin's copy on its stream into a pinned buffer, the put message (a get: the request, the owner's copy out on its runtime stream, the reply, and a copy into device `dst` on the reader's runtime stream) | at the owner, at its copy's completion on the runtime stream of the region's device (a get: `local`, at the reader's copy's completion) | `CmiPushPE` there, no flush |
 | device put or get to another process with no path (the origin's table lacks the network members where the network has the transfer), or device memory whose allocation cannot be found | none: `CMI_REGION_EUNSUPPORTED` | | |
 
 A host peer uses the shared memory only when every piece it needs is there:
@@ -412,8 +413,10 @@ A region record holds the base, size and kind, its pieces (offset and size,
 in the order added), its slot (its index in the owner PE's region table) and
 the slot's generation. In a job of several processes with one-sided support
 (not `+nordma`), `CmiRegionCreate` registers the memory with the network on
-the owner PE's device (`comm_backend::registerMemory`, `getRMR`); the destroy
-deregisters it. `CmiTargetMake(r, piece, c)` copies into a target everything
+the owner PE's device (`comm_backend::registerMemory`, `tryGetRMR`); the
+destroy deregisters it. A region whose registration the network refuses has
+no remote key, and its puts and gets from other processes travel as messages
+(device memory: staged; "A registration the NIC refuses"). `CmiTargetMake(r, piece, c)` copies into a target everything
 an origin needs without asking the owner: the owner process and PE, the
 region's slot and generation, the piece's address in the owner's process,
 its displacement from the region's base and its size, the region's remote
@@ -818,29 +821,72 @@ active message.
 region with the network in a run of several processes with one-sided
 transfers (`g_useRma`). It registers a device region only where the
 network also has put with signal (`g_usePutSignal`), whatever path its
-transfers will take: an origin's path is known only at its attach. LCI's
-`getRMR` registers the device memory at once (`getDeviceMR`, a
-`register_memory_x`), so a run with many device regions per PE holds as many
-NIC registrations, and a site that cannot register device memory fails at
-creation even for runs that use only IPC or copies within the process.
-`+nordma`, or a network without put with signal (`+lci_no_put_signal`),
-avoids it: device transfers to another process are then staged, and no
-transfer uses the registration. Measuring the cost per re-created region (an
-owner's migration) is left to the cluster runs.
+transfers will take: an origin's path is known only at its attach. It
+registers the memory at once, on the LCI device its rkey names (the owner
+PE's; `comm_backend::tryGetRMR`), so a run with many device regions per PE
+holds as many NIC registrations, and a refusal is known before any target
+is made (below). `+nordma`, or a network without put
+with signal (`+lci_no_put_signal`), avoids the registration: device
+transfers to another process are then staged, and no transfer uses it.
+Measuring the cost per re-created region (an owner's migration) is left to
+the cluster runs.
 
 **A registration the NIC refuses.** Where the network has put with signal,
 a device region's memory, and a device source or get destination through
 the network, must be registrable with the NIC (GPUDirect RDMA: the peermem
-kernel module, or DMA-BUF). LCI aborts inside `register_memory` when a
-registration fails: at `CmiRegionCreate` for a region (`getRMR`), at
-`issueDeviceNetwork` for a source or destination. Such a transfer is not
-staged. The remedy is `+nordma`, which also turns off one-sided transfers
-for host regions, or `+lci_no_put_signal`: device transfers to another
-process are then staged (below). A fallback that stages such transfers through
-host memory instead is tracked in
-[reconverse#395](https://github.com/charmplusplus/reconverse/issues/395); it depends on
-uiuc-hpc/lci#248, which lets LCI report a failed registration instead of
-aborting.
+kernel module, or DMA-BUF). Some are refused: Vista's GH200 with ibv
+refuses one kind of device buffer with EFAULT (charm#4347), Delta's A40
+with cxi with EIO. Such transfers are staged through host memory instead
+(below):
+
+- LCI throws `std::runtime_error` from `register_memory` when it refuses
+  (uiuc-hpc/lci#251 makes that safe with LCI's registration cache).
+  `getDeviceMR` (`comm_backend_lci.cpp`), the one place the LCI backend
+  registers, catches it and returns the empty `lci::mr_t`, with LCI's
+  message if asked; that device's slot of the `LazyMR` stays empty, so the
+  next request tries again.
+- The region layer asks where the path is chosen, on the requesting PE, for
+  the one device the transfer uses:
+  - `CmiRegionCreate` exports through `comm_backend::tryGetRMR`, which
+    returns false instead of aborting. A region refused there, host or
+    device memory, is deregistered and publishes no rkey (no
+    `kTargetHasRkey`). Other processes then send its host puts and gets as
+    messages (`putRemote`, `CmiGet`) and stage its device ones (`deviceVia`:
+    "the network refused to register the owner's device memory").
+  - `sourceAcquire` asks `comm_backend::ensureRegisteredFor(mr, rkey)` at
+    every acquire, for the device the target's rkey names (the device
+    `issueRputSignal` and `issueRget` post on); once registered that is one
+    atomic load. Refused, it marks the cache entry `refused` (for the whole
+    allocation, while the entry is cached), and this transfer and later ones
+    from or into the allocation stage without asking again. A refused entry
+    is evicted like any other and counts toward `+region_device_reg_cache`,
+    and a later miss asks again: on a machine that refuses, with more live
+    allocations per process than the cache holds, an evicted refused
+    allocation costs one failed registration at its next use.
+  - Each of the two sites prints one notice per process, with the region or
+    allocation, LCI's message and a running count; `+region_verbose` prints
+    every refusal.
+- A transfer with no path through host memory aborts at the issue instead,
+  on the requesting PE (`transferMR`): an export by `getRMR`
+  (`CmiSetRdmaBufferInfo`, the Charm++ zero-copy API and `CkDeviceChannel`;
+  a persistent channel) and a get, put or put with signal whose buffer's
+  registration was refused. The message names the buffer, the LCI device,
+  LCI's message, the combination (zero-copy x refused registration, P44)
+  and the remedy, `+nordma`, which carries zero-copy transfers in messages.
+  An active message whose buffer (the runtime's host memory) cannot be
+  registered aborts naming message memory, with no remedy, and a message
+  pool block that cannot be registered aborts at its allocation.
+- Reconverse catches LCI's exceptions where it registers (`getDeviceMR`)
+  and where it posts (`postOp`, `issueRputSignal`: LCI's own registration
+  of a buffer passed without one), and turns the latter into an abort. An
+  exception thrown inside `lci::progress` (for example when LCI registers a
+  receive buffer itself) is not caught there; the `std::terminate` handler
+  that `CmiInitCrashHandlers` installs (`backtrace.cpp`; on each PE thread
+  under MSVC, which keeps one per thread; the previous handler comes back
+  at `ConverseInteropFinalize`) turns it into a `CmiAbort` with its text
+  (tests/backtrace, `backtrace-throw*`).
+- With `LCT_ABORT_ON_ASSERT=1` LCI aborts at the refusal instead of
+  throwing, and none of this can run.
 
 **Issue.** `putDeviceNetwork` (`conv-region.cpp`) first takes the source's
 registration from the cache (`sourceAcquire`; device memory whose
@@ -918,8 +964,8 @@ immediate data holds 16 bits), so the split would serve only
 `+lci_no_put_signal`; this reverses G3a's per-direction notice (commit
 b7aabea). Host gets stay on RMA there; only device paths change. Where
 the network path exists, device memory whose allocation cannot be found
-stays refused (decisions Q106, Q108), and a registration the NIC refuses
-aborts (above): neither is staged around. Staging does not depend on the size: a small device put
+stays refused (decisions Q106, Q108), and is not staged around; a
+registration the NIC refuses is (above). Staging does not depend on the size: a small device put
 across hosts takes the network's write where it exists (decision P4: G0's
 E1 measured 9.7-13.6 us one way up to 64 KiB for the device write, against
 7-11 us for a host message plus two GPU copies).
@@ -1008,7 +1054,8 @@ of HAPI's per device as `runtimeStream`.
 **Notices.** A process that reaches another process's device region
 without the IPC path, and does not take the network, says once how they travel: "are staged through host memory (the
 network has no one-sided transfers)" or "(the network has no put with
-signal)", or the refusal. `+region_verbose` prints one line per
+signal)", "(the network refused to register the owner's device memory)",
+or the refusal. `+region_verbose` prints one line per
 direction the first time each staged path is used.
 
 ### The registration cache
@@ -1022,9 +1069,11 @@ whose range holds it, and uses it if the id matches and the transfer lies
 within the entry's range; an entry whose id differs (the allocation was
 freed and another made at that address) leaves the table. A miss asks
 `allocationBase` for the allocation, drops the entries over its range
-(freed allocations), registers the whole allocation (`registerMemory`; LCI
-registers lazily, per LCI device, on the device the transfer uses, at the
-issue), and inserts it. Beyond `+region_device_reg_cache` entries (default
+(freed allocations), registers the whole allocation (`registerMemory`;
+LCI registers lazily, per LCI device), and inserts it. After the mutex,
+`ensureRegisteredFor` registers it on the device the transfer uses; an
+allocation the network refuses is marked `refused` and its transfers stage
+(see "A registration the NIC refuses"). Beyond `+region_device_reg_cache` entries (default
 1024) the least recently used one with nothing in flight leaves the table.
 An entry leaves the table only with nothing in flight, and the lookup that
 removes it deregisters it after releasing the mutex: on a PE, never inside
@@ -1148,7 +1197,30 @@ by each cause; and `+nordma` (every case, `expect=staged`; `mixed` also
 with `+randomized_msgq`) and
 `+lci_no_put_signal` (both staged, the device regions not registered with
 the network), where device transfers to another process are staged through
-host memory. Its forwarding
+host memory. `+region_test_refuse_device_reg N` (error-checking builds)
+makes the LCI backend refuse device memory in process N, or every process
+for -1, through the path a real refusal takes (`getDeviceMR` catches a
+`std::runtime_error`): the `_refuse_origins_` entries refuse the origins'
+sources and get destinations (staged; `regcache` counts one notice for its
+five allocations, and `regcache_refuse_evict` one with a cache of 2, whose
+evicted refused entry is asked again), the `_refuse_owner_` and
+`_refuse_all_` ones the owner's regions (no remote key; staged; one notice
+for `mixed`'s two regions), `mixed_refuse_one_3proc` process 2 of 3 (staged
+there, the network from process 1), and `refused_rdma` the abort of a
+`CmiSetRdmaBufferInfo` of refused device memory. `regcache_refuse_verbose`
+counts five refusals under `+region_verbose`, one per allocation;
+`mixed_refuse_shared` has both PEs of the refused process put from one
+allocation at once, and expects one count. With `+lci_ndevices 2` and
+`+region_test_refuse_lci_device D`, `mixed_refuse_dev1` refuses only the
+device the origin's thread uses (network) and `mixed_refuse_dev0` only the
+owner's export device, which the origin posts on (staged).
+`+region_test_refuse_region_reg N` refuses only `CmiRegionCreate`'s
+registration in process N, host memory included:
+`region_counter_mixed_mixed_refuse_region_2proc` and `_get_refuse_region_`
+check that host puts and gets then travel as messages. `refused_real` gives
+`CmiSetRdmaBufferInfo` a page mapped with no access, without the hook: a
+provider that pins memory (ibv) refuses it and the abort carries LCI's own
+message; tcp registers it, and the entry is skipped. Its forwarding
 table counts `flushRemoteWrites`, `allocationBase` (the cache's misses),
 and the copies into and out of the pinned buffers it allocated: since the
 mock's device memory is host memory, a put message copied straight into

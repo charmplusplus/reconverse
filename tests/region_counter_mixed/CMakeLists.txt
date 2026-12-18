@@ -526,3 +526,28 @@ if(NOT WIN32)
   set_tests_properties(region_put_bench_signal PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "signal 8 B: .*region_put_bench PASS")
 endif()
+
+# The network refuses to register the regions' host memory (error-checking
+# builds, +region_test_refuse_region_reg, which refuses only CmiRegionCreate's
+# registration): the regions publish no remote key, so puts from the other
+# process travel as messages (up to 64 KiB, which would otherwise be puts
+# with signal: none is), and gets as requests and replies; one notice per
+# process.
+if(RECONVERSE_REGION_CHECKS AND RECONVERSE_ENABLE_COMM_LCI2)
+  set(_host_refused "CmiRegionCreate on PE [0-9]+: the network refused to register host memory at [0-9a-fx]+ \\([0-9]+ bytes\\): refused for a test \\(setTestRegistrationRefuser\\). puts and gets from other processes to this region travel as messages")
+  add_test(NAME region_counter_mixed_mixed_refuse_region_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+            mixed +pe 4 +region_verbose +region_test_refuse_region_reg 0)
+  region_any_order(_pass "${_host_refused}"
+    "a [0-9]+-byte CmiPut to process 0 travels in one message with its signal"
+    "mixed PASS")
+  set_tests_properties(region_counter_mixed_mixed_refuse_region_2proc
+    PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}"
+    FAIL_REGULAR_EXPRESSION "travels as a put with signal")
+  add_test(NAME region_counter_mixed_get_refuse_region_2proc
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+            get +pe 4 +region_test_refuse_region_reg -1)
+  region_any_order(_pass "${_host_refused}" "get PASS")
+  set_tests_properties(region_counter_mixed_get_refuse_region_2proc
+    PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
+endif()

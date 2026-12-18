@@ -137,8 +137,23 @@
     freed_in_flight  two processes through the network, ends in CmiAbort:
                one origin frees a device source while its put is in flight
                and puts from an allocation over the same address
+    refused_rdma  ends in CmiAbort: PE 0 gives device memory whose
+               registration the network refuses to CmiSetRdmaBufferInfo (a
+               zero-copy buffer, which has no path through host memory)
+    refused_real  as refused_rdma, without the test hook: a page mapped
+               with no access, which ibv refuses; prints "refused_real
+               skipped" where the network registers it (tcp)
+  +region_test_refuse_device_reg N (error-checking builds): the network
+  refuses to register device memory in process N, or in every process for
+  -1. Refused in process 0, the owner's device regions publish no remote
+  key and the other processes stage; refused only in the others, their
+  device sources and get destinations stage (expect=staged in both, or, for
+  one process N > 0 of several, staged for N and the expectation for the
+  rest); the region of a refused owner is not flushed at its destroy.
   device=N: every PE uses device N (native, for the cluster runs).
   no_flush: the forwarding table has no flushRemoteWrites (no flush).
+  shared_src (mixed): the PEs of a process put from one device allocation,
+  each from its own piece.
   region_dev=other (mixed): the regions are on the device that is not
   current on the owner's PE (with two devices).
   show_dev: prints the current device at IPC opens and closes, at pinned
@@ -158,7 +173,12 @@
 #include <mutex>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
 #include "converse.h"
+#include "conv-rdma.h"
 #include "conv-region.h"
 #include "converse_config.h" // CMK_CUDA, CMK_HIP; converse.h does not include it
 
@@ -191,6 +211,19 @@ static bool g_openFail = false, g_noExport = false, g_hideDevice = false;
 static bool g_noIpcOps = false, g_pastAlloc = false, g_noRegOps = false;
 static int g_openFailNode = -1; // open_fail=N: only process N's opens fail
 static bool g_nordma = false, g_ipcOff = false, g_noFlush = false;
+static bool g_sharedSrc = false; // shared_src
+// +region_test_refuse_device_reg: -2 none, -1 every process, else one
+static int g_refuseNode = -2;
+// the owner's (process 0's) device registrations are refused
+static bool ownerRefused() { return g_refuseNode == -1 || g_refuseNode == 0; }
+// only process node's device registrations are refused, not the owner's:
+// its origins stage while the others take the network
+// (+region_test_refuse_lci_device D: only on LCI device D; the regions'
+// owner, PE 0, exports device 0, which origins post on)
+static int g_refuseLciDevice = -1;
+static bool originRefused(int node) {
+  return g_refuseNode > 0 && g_refuseNode == node && g_refuseLciDevice <= 0;
+}
 static int g_regCacheMax = 1024;
 static int g_forceDevice = -1;
 static size_t g_seqBytes = 1 << 20;
@@ -458,6 +491,7 @@ static int lastPe() { return npes() - 1; }
 // The path origins of process node are expected to take to PE 0; -1: any.
 static int expectedPath(int node) {
   if (node == 0) return PATH_LOCAL;
+  if (originRefused(node)) return PATH_STAGED;
   switch (g_expect) {
   case EXPECT_IPC: return PATH_IPC;
   case EXPECT_NETWORK: return PATH_NET;
@@ -479,7 +513,8 @@ static int myPath(bool able) {
   if (!able) return PATH_NONE;
   if (CmiMyNode() == 0) return PATH_LOCAL;
   if (CmiRegionDeviceIpcMappings() > 0) return PATH_IPC;
-  return g_expect == EXPECT_STAGED ? PATH_STAGED : PATH_NET;
+  return g_expect == EXPECT_STAGED || originRefused(CmiMyNode()) ? PATH_STAGED
+                                                                 : PATH_NET;
 }
 static void checkPath(bool able) {
   int want = expectedPath(CmiMyNode()), got = myPath(able);
@@ -494,8 +529,9 @@ static bool flushExpected() { return g_ops.flushRemoteWrites != nullptr; }
 // +lci_no_put_signal, whose entries expect staging): its destroy flushes
 // its device
 static int regionFlushes() {
-  bool putSignal = !g_nordma && g_expect != EXPECT_STAGED;
-  return CmiNumNodes() > 1 && putSignal && flushExpected() ? 1 : 0;
+  bool putSignal = !g_nordma && (g_expect != EXPECT_STAGED || g_refuseNode > 0);
+  return CmiNumNodes() > 1 && putSignal && !ownerRefused() && flushExpected()
+             ? 1 : 0;
 }
 // this process's flushes so far, and the device of the last one
 static void checkFlushes(int want, int dev, const char *when) {
@@ -608,6 +644,16 @@ static void *devAlloc(size_t n) {
   return p;
 }
 
+// shared_src (mixed): the PEs of a process put from one allocation, each
+// from its own piece of it, made by the first of them to ask
+static std::mutex g_sharedLock;
+static void *g_sharedBase = nullptr;
+static void *sharedSrc() {
+  std::lock_guard<std::mutex> g(g_sharedLock);
+  if (g_sharedBase == nullptr) g_sharedBase = devAlloc(CmiMyNodeSize() * kPiece);
+  return (char *)g_sharedBase + CmiMyRank() * kPiece;
+}
+
 static void fillDev(void *p, int round, int origin, size_t n) {
   std::vector<unsigned char> h(n);
   for (size_t i = 0; i < n; i++) h[i] = pat(round, origin, i);
@@ -673,7 +719,7 @@ static long long stagedCopies() {
 // owner; staged gets into device memory, the reverse (into host memory: no
 // copy at the reader). The cases with no put: get.
 static void checkStaging() {
-  if (g_expect != EXPECT_STAGED) {
+  if (g_expect != EXPECT_STAGED && !originRefused(g_refuseNode)) {
     if (stagedCopies() != 0)
       fail("%lld copies through pinned buffers where nothing is staged",
            stagedCopies());
@@ -687,10 +733,12 @@ static void checkStaging() {
          "the readers", g_ownerIn, g_othersOut);
   bool puts = strcmp(g_mode, "get") != 0;
   // get: each origin's four gets into device memory are copied in at the
-  // reader, its fifth (into host memory) is not
-  if (!puts && g_othersOut * 5 != g_ownerIn * 4)
+  // reader, its fifth (into host memory) is not; with only the origins'
+  // device registrations refused, the fifth goes through the network
+  int perOrigin = g_refuseNode > 0 ? 4 : 5;
+  if (!puts && g_othersOut * perOrigin != g_ownerIn * 4)
     fail("%lld staged gets, %lld copied into device memory; expected 4 of "
-         "every 5", g_ownerIn, g_othersOut);
+         "every %d", g_ownerIn, g_othersOut, perOrigin);
   if ((puts && g_othersIn == 0) || g_ownerIn + g_ownerOut == 0)
     fail("staging was expected and %lld copies went through pinned buffers",
          stagedCopies());
@@ -910,6 +958,7 @@ void on(Msg *m) {
   case OP_START: { // origin
     t_o.probe = CmiAttachTarget(&m->t);
     t_o.att2 = CmiAttachTarget(&m->t2);
+    if (t_o.src == nullptr && g_sharedSrc) t_o.src = sharedSrc();
     if (t_o.src == nullptr) t_o.src = devAlloc(kPiece);
     if (t_o.dst == nullptr) t_o.dst = devAlloc(kPiece);
     t_o.able = accepted(CmiGet(t_o.dst, 0, nullptr, t_o.probe, 0, nullptr,
@@ -1942,9 +1991,10 @@ void put(void *src, int round) {
   waiting = true;
   goWhenFired(round + 1);
 }
-// misses so far (registrations made); none off the network path
+// misses so far (registrations made, or refused); none off the network
+// path, except where only the origins' registrations are refused
 void expectRegs(int misses, const char *when) {
-  bool net = t_o.path == PATH_NET;
+  bool net = t_o.path == PATH_NET || originRefused(CmiMyNode());
   if (g_allocBases.load() != (net ? misses : 0))
     fail("%s: %d registration misses, expected %d", when, g_allocBases.load(),
          net ? misses : 0);
@@ -2744,6 +2794,40 @@ static CmiStartFn mymain(int argc, char **argv) {
   return 0;
 }
 
+// --------------------------------------------------------- refused_rdma
+namespace rrdma {
+void start() {
+  void *p = devAlloc(4096);
+  char info[CMK_NOCOPY_DIRECT_BYTES + 64];
+  CmiSetRdmaBufferInfo(info, p, 4096, CMK_BUFFER_REG);
+  fail("CmiSetRdmaBufferInfo returned for device memory whose registration "
+       "the network refused");
+}
+void on(Msg *) {}
+} // namespace rrdma
+
+// ---------------------------------------------------------- refused_real
+// A page with no access, which ibv refuses to register (EFAULT), without the
+// test hook: CmiSetRdmaBufferInfo aborts with LCI's own message. A provider
+// that registers it (tcp) gets "refused_real skipped".
+namespace rreal {
+void start() {
+#ifdef _WIN32
+  CmiPrintf("region_device_mixed refused_real skipped: no PROT_NONE mapping "
+            "on Windows\n");
+#else
+  void *p = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (p == MAP_FAILED) fail("mmap of a PROT_NONE page");
+  char info[CMK_NOCOPY_DIRECT_BYTES + 64];
+  CmiSetRdmaBufferInfo(info, p, 4096, CMK_BUFFER_REG);
+  CmiPrintf("region_device_mixed refused_real skipped: the network "
+            "registered a page with no access\n");
+#endif
+  finish("refused_real skipped");
+}
+void on(Msg *) {}
+} // namespace rreal
+
 struct Case {
   const char *name;
   void (*start)();
@@ -2768,6 +2852,8 @@ static const Case kCases[] = {
     {"owner_hold", ohold::start, ohold::on},
     {"move_early", mearly::start, mearly::on},
     {"freed_in_flight", fif::start, fif::on},
+    {"refused_rdma", rrdma::start, rrdma::on},
+    {"refused_real", rreal::start, rreal::on},
 };
 
 int main(int argc, char **argv) {
@@ -2784,10 +2870,17 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "expect=mixed_paths") == 0)
       g_expect = EXPECT_MIXED_PATHS;
     if (strcmp(argv[i], "+nordma") == 0) g_nordma = true;
+    if (i + 1 < argc &&
+        strcmp(argv[i], "+region_test_refuse_device_reg") == 0)
+      g_refuseNode = atoi(argv[i + 1]);
+    if (i + 1 < argc &&
+        strcmp(argv[i], "+region_test_refuse_lci_device") == 0)
+      g_refuseLciDevice = atoi(argv[i + 1]);
     if (i + 1 < argc && strcmp(argv[i], "+region_device_ipc") == 0 &&
         strcmp(argv[i + 1], "off") == 0)
       g_ipcOff = true;
     if (strcmp(argv[i], "no_flush") == 0) g_noFlush = true;
+    if (strcmp(argv[i], "shared_src") == 0) g_sharedSrc = true;
     if (strcmp(argv[i], "show_dev") == 0) g_showDev = true;
     if (strcmp(argv[i], "region_dev=other") == 0) g_regionOtherDev = true;
     if (i + 1 < argc && strcmp(argv[i], "+region_device_reg_cache") == 0)

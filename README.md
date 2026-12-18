@@ -582,15 +582,22 @@ processes where the network has one-sided transfers and put with signal,
 the memory of every device region, the device source of a put and the
 device destination of a get to another process are registered with the
 NIC, which needs GPUDirect RDMA (the peermem kernel module, or DMA-BUF).
-If a registration fails, LCI aborts inside it: at `CmiRegionCreate` for a
-region, when the transfer is issued for a source or destination. Such a
-transfer is not staged. The remedy is `+nordma`, which also turns off
-one-sided transfers for host regions, or `+lci_no_put_signal`; with
-either, device puts and gets to another process without the IPC path are
-staged as above. A fallback that stages a transfer whose registration
-fails is tracked in
-[reconverse#395](https://github.com/charmplusplus/reconverse/issues/395); it depends on
-uiuc-hpc/lci#248, which lets LCI report a failed registration.
+Where the NIC refuses a registration (Vista's GH200 with ibv refuses some
+device buffers with EFAULT, Delta's A40 with cxi with EIO), the transfers
+are staged as above instead: a region refused at `CmiRegionCreate` is
+reached by every other process through messages (host memory) or staging
+(device memory), and a device source or get destination refused at a
+transfer stages that transfer and later ones from or into its allocation.
+Each prints one notice per process (every refusal under `+region_verbose`).
+A transfer that has no path through host memory aborts instead, naming the
+buffer and the remedy, `+nordma`: a zero-copy buffer
+(`CmiSetRdmaBufferInfo`, used by Charm++'s zero-copy API and
+`CkDeviceChannel`) whose registration is refused. `+nordma`, which also
+turns off one-sided transfers for host regions, or `+lci_no_put_signal`
+avoids registering device memory: device puts and gets to another process
+without the IPC path are then staged from the start. The fallback needs
+LCI to throw on a refused registration, as it does by default: with
+`LCT_ABORT_ON_ASSERT=1` in the environment LCI aborts at the refusal.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`
@@ -817,7 +824,9 @@ Charm++ does this in coverage builds.
 Fatal signals
 (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT) print the PE, the signal and a
 stack trace, then re-raise with the default disposition, so exit status and
-core dumps are unchanged. `+truecrash` leaves those handlers uninstalled for
+core dumps are unchanged. A C++ exception that nothing catches ends the run
+through `CmiAbort` ("uncaught C++ exception: <its text>"), so the launcher
+ends every process. `+truecrash` leaves those handlers uninstalled for
 a debugger or a core dump that should see the fault first-hand. On Linux the
 executable's own functions appear in the traces only when it is linked with
 `-rdynamic` (reconverse's CMake interface adds it to its consumers; Charm++'s

@@ -32,6 +32,12 @@ typedef struct GroupDef_s {
 void CmiStartThreads(char **argv);
 // Installs the fatal-signal stack-trace handlers unless +truecrash is given.
 void CmiInitCrashHandlers(char **argv);
+// The std::terminate handler CmiInitCrashHandlers installs, on the calling
+// thread too (MSVC keeps one per thread); nothing under +truecrash.
+void CmiInstallThreadTerminateHandler();
+// Gives back the std::terminate handler that was there before Converse's
+// (an interop program's, at ConverseInteropFinalize).
+void CmiRestoreTerminateHandler();
 // Stores up to max return addresses of the calling thread's stack, skipping
 // nSkip innermost frames besides its own; returns how many it stored.
 int CmiCaptureStack(void **frames, int max, int nSkip);

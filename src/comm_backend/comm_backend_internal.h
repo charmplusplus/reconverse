@@ -1,6 +1,7 @@
 #ifndef COMM_BACKEND_INTERNAL_H
 #define COMM_BACKEND_INTERNAL_H
 
+#include <atomic>
 #include <cstdio>
 #include <vector>
 #include <cstring>
@@ -68,6 +69,15 @@ public:
              "allreduce, which a rescale needs; use the LCI backend");
   }
   virtual mr_t registerMemory(void *addr, size_t size) { return MR_NULL; }
+  virtual bool ensureRegisteredFor(mr_t mr, const void *rkey, char *why,
+                                   size_t whyBytes) {
+    return true;
+  }
+  virtual bool tryGetRMR(mr_t mr, void *addr, size_t size, char *why,
+                         size_t whyBytes) {
+    getRMR(mr, addr, size);
+    return true;
+  }
   virtual size_t getRMR(mr_t mr, void *addr, size_t size) { return 0; }
   virtual void deregisterMemory(mr_t mr) {}
   // As comm_backend::malloc; nullptr for the fallback allocator
@@ -79,6 +89,8 @@ public:
 // Whether a run with these arguments sends through LCW's MPI backend. It
 // reads +backend and +lcw_backend as init() and CommBackendLCW::init() do.
 bool usesMpiTransport(char **argv);
+// setTestRegistrationRefuser's function, or null
+extern std::atomic<RegistrationRefuser> g_testRefuser;
 // The communicator given to CmiInteropSetMpiComm, as a Fortran handle
 extern bool gInteropMpiCommSet;
 extern int gInteropMpiComm;
