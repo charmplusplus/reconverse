@@ -44,7 +44,7 @@ option(RECONVERSE_TRY_ENABLE_COMM_LCI2 "whether to enable the LCIv2 backend" ON)
 option(RECONVERSE_AUTOFETCH_LCI2
         "fetch the pinned LCIv2 when no installed LCI is named" ON)
 set(RECONVERSE_AUTOFETCH_LCI2_TAG
-    "60e829841181701ef37f34f4f1def0661b9345fe"
+    "dd0d9e801937e1e2f0ed1e50bbaa592c1486fad7"
     CACHE STRING "The LCIv2 commit that reconverse pins and fetches")
 option(RECONVERSE_TRY_ENABLE_COMM_LCW "whether to enable the LCW backend" ON)
 option(RECONVERSE_AUTOFETCH_LCW
