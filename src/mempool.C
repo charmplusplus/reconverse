@@ -65,7 +65,7 @@ INLINE_KEYWORD void fillblock(mempool_type* mptr, block_header* block_head, size
   }
 
   void* pool = block_head;
-  size_t taken = expansion ? sizeof(block_header) : sizeof(mempool_type);
+  size_t taken = expansion ? MEMPOOL_BLOCK_SLOTS_OFFSET : MEMPOOL_POOL_SLOTS_OFFSET;
   size_t left = pool_size - taken;
   size_t loc = (char*)pool + taken - (char*)mptr;
   int power = which_pow2(left);
@@ -408,7 +408,7 @@ void* mempool_malloc(mempool_type* mptr, size_t size, int expand)
     }
 
     block_header* tail = (block_header*)((char*)mptr + mptr->block_tail);
-    size_t expand_size = bestfit_size + sizeof(block_header);
+    size_t expand_size = bestfit_size + MEMPOOL_BLOCK_SLOTS_OFFSET;
     mem_handle_t mem_hndl;
     void* pool = mptr->newblockfn(&expand_size, &mem_hndl, expand);
     if (pool == NULL)

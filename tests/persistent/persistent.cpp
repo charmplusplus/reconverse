@@ -29,14 +29,19 @@
  * its own phase 4 starts.
  *
  * Every message carries a checkable byte pattern, and every phase checks that
- * it received exactly the messages it expected, exactly once each.
+ * it received exactly the messages it expected, exactly once each. A phase 1
+ * message delivered in its receive buffer (reference count above
+ * CMK_PERSISTENT_REFBASE) must be CMI_ALLOC_ALIGN-aligned, like CmiAlloc data;
+ * with +expect_inplace, a PE with a source in another process must have had
+ * at least one such delivery. -maxbytes sets the channels' buffer size.
  */
 
 #include <converse.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
-#define MAX_BYTES 8192
+#define MAX_BYTES (CpvAccess(maxBytes))
 #define MIN_PAYLOAD 8
 
 enum {
@@ -80,6 +85,8 @@ CpvStaticDeclare(int, mcastHIdx);
 CpvStaticDeclare(int, plainHIdx);
 
 /* configuration */
+CpvStaticDeclare(int, maxBytes);
+CpvStaticDeclare(int, expectInplace);
 CpvStaticDeclare(int, nIters);
 CpvStaticDeclare(int, nHops);
 CpvStaticDeclare(int, nMcastIters);
@@ -95,6 +102,7 @@ CpvStaticDeclare(int, recvCountA);
 CpvStaticDeclare(int, recvCountB);
 CpvStaticDeclare(int, recvCountMC);
 CpvStaticDeclare(int, plainCount);
+CpvStaticDeclare(int, inplaceCount); // phase 1 deliveries in a receive buffer
 CpvStaticDeclare(char *, seenA);
 CpvStaticDeclare(char *, seenB);
 CpvStaticDeclare(int, reportsSeen); // PE 0 only
@@ -257,14 +265,32 @@ static void dataHandler(void *env) {
              msg->channel, msg->iter);
   seen[msg->iter] = 1;
 
+  if (CmiGetReference(msg) > CMK_PERSISTENT_REFBASE) {
+    int off = (int)((uintptr_t)msg % CMI_ALLOC_ALIGN);
+    if (off != 0)
+      CmiAbort("[%d] channel %d: message %d delivered in its receive buffer at "
+               "%p, %d bytes past a %d-byte boundary\n",
+               CmiMyPe(), msg->channel, msg->iter, (void *)msg, off,
+               CMI_ALLOC_ALIGN);
+    CpvAccess(inplaceCount)++;
+  }
+
   int channel = msg->channel;
   CmiFree(msg); // releases the persistent buffer back to the sender
 
   int done = (channel == CHANNEL_A) ? ++CpvAccess(recvCountA)
                                     : ++CpvAccess(recvCountB);
   if (done == CpvAccess(nIters) && CpvAccess(recvCountA) == CpvAccess(nIters) &&
-      CpvAccess(recvCountB) == CpvAccess(nIters))
+      CpvAccess(recvCountB) == CpvAccess(nIters)) {
+    const bool remoteSource = CmiNodeOf(prevPeA()) != CmiMyNode() ||
+                              CmiNodeOf(prevPeB()) != CmiMyNode();
+    if (CpvAccess(expectInplace) && remoteSource &&
+        CpvAccess(inplaceCount) == 0)
+      CmiAbort("[%d] +expect_inplace: no phase 1 message from another process "
+               "was delivered in its receive buffer\n",
+               CmiMyPe());
     reportPhaseDone();
+  }
 }
 
 /* --------------------------- phase 2: token ring ------------------------- */
@@ -446,8 +472,9 @@ static void runPhase(int phase) {
     free(CpvAccess(allPes));
 
     if (CmiMyPe() == 0)
-      CmiPrintf("All persistent communication tests passed on %d PEs\n",
-                CmiNumPes());
+      CmiPrintf("All persistent communication tests passed on %d PEs in %d "
+                "processes\n",
+                CmiNumPes(), CmiNumNodes());
     CsdExitScheduler();
     break;
 
@@ -473,6 +500,11 @@ CmiStartFn mymain(int argc, char *argv[]) {
   CpvAccess(mcastHIdx) = CmiRegisterHandler((CmiHandler)mcastHandler);
   CpvAccess(plainHIdx) = CmiRegisterHandler((CmiHandler)plainHandler);
 
+  CpvInitialize(int, maxBytes);
+  CpvInitialize(int, expectInplace);
+  CpvAccess(maxBytes) = 8192;
+  CmiGetArgInt(argv, "-maxbytes", &CpvAccess(maxBytes));
+  CpvAccess(expectInplace) = CmiGetArgFlag(argv, "+expect_inplace");
   CpvInitialize(int, nIters);
   CpvInitialize(int, nHops);
   CpvInitialize(int, nMcastIters);
@@ -496,6 +528,7 @@ CmiStartFn mymain(int argc, char *argv[]) {
   CpvInitialize(int, recvCountB);
   CpvInitialize(int, recvCountMC);
   CpvInitialize(int, plainCount);
+  CpvInitialize(int, inplaceCount);
   CpvInitialize(int, reportsSeen);
   CpvInitialize(int, phase);
   CpvInitialize(char *, seenA);
@@ -504,6 +537,7 @@ CmiStartFn mymain(int argc, char *argv[]) {
   CpvAccess(recvCountB) = 0;
   CpvAccess(recvCountMC) = 0;
   CpvAccess(plainCount) = 0;
+  CpvAccess(inplaceCount) = 0;
   CpvAccess(reportsSeen) = 0;
   CpvAccess(phase) = 0;
   CpvAccess(seenA) = (char *)calloc(CpvAccess(nIters), 1);

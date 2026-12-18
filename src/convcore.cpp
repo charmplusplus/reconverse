@@ -1415,11 +1415,7 @@ void *CmiAlloc(int size) {
     return nullptr;
   }
   //CmiPrintf("CmiAlloc: Allocating size = %d\n", size);
-  // comm_backend::malloc returns a pointer to where CmiChunkHeader should be placed
-  // Layout after malloc: [mempool_header][CmiChunkHeader][user space]
-  //                                       ^ptr returned
-  void* res = comm_backend::malloc(size, sizeof(CmiChunkHeader));
-  char* ptr = (char*)res + sizeof(CmiChunkHeader);
+  char* ptr = (char*)comm_backend::malloc(size);
 
   if (size >= CmiMsgHeaderSizeBytes) {
     // Set zcMsgType in the converse message header to CMK_REG_NO_ZC_MSG
@@ -1432,8 +1428,6 @@ void *CmiAlloc(int size) {
 
   REFFIELDSET(ptr, 1);
   SIZEFIELD(ptr) = size;
-  //CmiPrintf("Allocated CmiChunkHeader at %p, user ptr = %p\n", res, res + sizeof(CmiChunkHeader));
-  // Return pointer to user data (after CmiChunkHeader)
   return ptr;
 }
 

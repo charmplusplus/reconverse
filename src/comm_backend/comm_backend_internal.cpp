@@ -1,4 +1,7 @@
 #include "comm_backend/comm_backend_internal.h"
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 
 namespace comm_backend {
 
@@ -196,19 +199,38 @@ void issueRputSignal(int rank, const void *local_buf, size_t size,
                                 user_context);
 }
 
-void *malloc(int nbytes, int header)
+// Without a backend allocator: std::malloc with room to align the data to
+// CMI_ALLOC_ALIGN, and the malloc'd address stored just before the
+// CmiChunkHeader (doc/internals/comm-backend.md, "Message memory layout").
+// malloc returns kMallocAlign-aligned memory, so the data is at most
+// kFallbackPad bytes past it: kFallbackFront rounded up to kMallocAlign
+// leaves at most CMI_ALLOC_ALIGN - kMallocAlign to the next boundary.
+static constexpr size_t kFallbackFront = sizeof(void *) + sizeof(CmiChunkHeader);
+static constexpr size_t kMallocAlign = alignof(std::max_align_t);
+static_assert(CMI_ALLOC_ALIGN % kMallocAlign == 0,
+              "malloc's alignment must divide CMI_ALLOC_ALIGN");
+static constexpr size_t kFallbackPad =
+    CMIALIGN(kFallbackFront, kMallocAlign) + CMI_ALLOC_ALIGN - kMallocAlign;
+
+static void **fallbackBaseSlot(void *msg) {
+  return reinterpret_cast<void **>(static_cast<char *>(msg) - kFallbackFront);
+}
+
+void *malloc(int nbytes)
 {
   if (gCommBackend) {
-    if (void *p = gCommBackend->malloc(nbytes, header)) {
+    if (void *p = gCommBackend->malloc(nbytes)) {
       return p;
     }
   }
-  void *p = std::malloc(nbytes + header);
-  if (p != nullptr) {
-    // Mark fallback allocations so comm_backend::free can dispatch correctly.
-    static_cast<CmiChunkHeader *>(p)->mr = MR_NULL;
-  }
-  return p;
+  void *base = std::malloc(kFallbackPad + (size_t)nbytes);
+  if (base == nullptr)
+    CmiAbort("CmiAlloc: out of memory allocating %d bytes\n", nbytes);
+  void *msg = (void *)CMIALIGN((uintptr_t)base + kFallbackFront, CMI_ALLOC_ALIGN);
+  *fallbackBaseSlot(msg) = base;
+  // Mark fallback allocations so comm_backend::free can dispatch correctly.
+  MRFIELD(msg) = MR_NULL;
+  return msg;
 }
 
 void free(void *msg)
@@ -217,7 +239,10 @@ void free(void *msg)
     return;
   }
   if (gCommBackend == nullptr || MRFIELD(msg) == MR_NULL) {
-    std::free(static_cast<char *>(msg) - sizeof(CmiChunkHeader));
+    void *base = *fallbackBaseSlot(msg);
+    CmiAssert((size_t)((char *)msg - (char *)base) >= kFallbackFront &&
+              (size_t)((char *)msg - (char *)base) < kFallbackFront + CMI_ALLOC_ALIGN);
+    std::free(base);
     return;
   }
   gCommBackend->free(msg);

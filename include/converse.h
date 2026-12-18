@@ -200,6 +200,9 @@ extern int _Cmi_rescalePass;
 #define ALIGN16(x) CMIALIGN(x, 16)
 #define ALIGN_BYTES 16U // should this be 18U or 8U?
 #define ALIGN_DEFAULT(x) CMIALIGN(x, ALIGN_BYTES)
+// The data of every CmiAlloc block is aligned to this many bytes
+// (reconverse doc/internals/comm-backend.md, "Message memory layout").
+#define CMI_ALLOC_ALIGN 64
 #define CMIPADDING(x, n) (CMIALIGN((x), (n)) - (size_t)(x))
 
 // Size of the unit of cache coherence. Data that one PE writes often must not

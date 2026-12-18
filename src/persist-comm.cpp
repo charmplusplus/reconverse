@@ -65,10 +65,10 @@ struct PersistentSendsTable {
   std::deque<PendingMsg> pending;
 };
 
-/* Sits immediately in front of the CmiChunkHeader of every receive buffer, so
-   a buffer can be traced back to its channel given only the message pointer.
-   Layout of a receive buffer:
-     [PersistentBufHeader][CmiChunkHeader][message area of sizeMax bytes] */
+/* At the start of every receive buffer, kMsgOffset bytes before the message
+   area, so a buffer can be traced back to its channel given only the message
+   pointer. Layout of a receive buffer:
+     [PersistentBufHeader][unused][CmiChunkHeader][message area of sizeMax bytes] */
 struct alignas(ALIGN_BYTES) PersistentBufHeader {
   CmiUInt8 magic;
   void *slot; // PersistentReceivesTable *
@@ -84,8 +84,10 @@ struct PersistentReceivesTable {
   comm_backend::mr_t mr[PERSIST_BUFFERS_NUM];
 };
 
-constexpr size_t kBufHeaderBytes = ALIGN_DEFAULT(sizeof(PersistentBufHeader));
-constexpr size_t kMsgOffset = kBufHeaderBytes + sizeof(CmiChunkHeader);
+// The message area is a put's destination, aligned like CmiAlloc data
+// (doc/internals/comm-backend.md, "Message memory layout")
+constexpr size_t kMsgOffset =
+    CMIALIGN(sizeof(PersistentBufHeader) + sizeof(CmiChunkHeader), CMI_ALLOC_ALIGN);
 
 /* ------------------------------- messages ------------------------------- */
 
@@ -196,16 +198,8 @@ PersistentReceivesTable *newRecvSlot(int maxBytes) {
   const bool useRdma = rdmaAvailable();
 
   for (int i = 0; i < PERSIST_BUFFERS_NUM; i++) {
-    void *base = nullptr;
-#ifdef _WIN32
-    base = _aligned_malloc(total, ALIGN_BYTES);
-    if (base == nullptr)
-#else
-    if (posix_memalign(&base, ALIGN_BYTES, total) != 0 || base == nullptr)
-#endif
-      CmiAbort("Persistent communication: could not allocate a %zu byte "
-               "receive buffer\n",
-               total);
+    void *base = alignedAlloc(CMI_ALLOC_ALIGN, total,
+                              "Persistent communication: receive buffer");
     memset(base, 0, kMsgOffset);
 
     char *msgPtr = (char *)base + kMsgOffset;
@@ -260,11 +254,7 @@ void freeRecvSlot(PersistentReceivesTable *slot) {
   for (int i = 0; i < PERSIST_BUFFERS_NUM; i++) {
     if (slot->mr[i] != comm_backend::MR_NULL)
       comm_backend::deregisterMemory(slot->mr[i]);
-#ifdef _WIN32
-    _aligned_free(slot->base[i]);
-#else
-    free(slot->base[i]);
-#endif
+    alignedFree(slot->base[i]);
   }
   delete slot;
 }
