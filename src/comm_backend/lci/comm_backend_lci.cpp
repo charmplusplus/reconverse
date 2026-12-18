@@ -258,93 +258,74 @@ void CommBackendLCI::init_mempool()
     mempool_options.mempool_max_size);
 }
 
-void* CommBackendLCI::malloc(int n_bytes, int header)
+// A message's data is ALIGNBUF bytes into its allocation, a pool slot or an
+// out-of-pool buffer, so it is CMI_ALLOC_ALIGN-aligned
+// (doc/internals/comm-backend.md, "Message memory layout").
+void* CommBackendLCI::malloc(int n_bytes)
 {
-  char *ptr = NULL;
-  size_t size = n_bytes + header;
+  char *msg = NULL;
+  size_t size = n_bytes + sizeof(CmiChunkHeader);
   if (size <= mempool_options.mempool_lb_size)
   {
     CmiAbort("OFI pool lower boundary violation");
   }
   else
   {
-    // Ensure mempool_header + CmiChunkHeader fit within ALIGNBUF
-    CmiAssert(header+sizeof(mempool_header) <= ALIGNBUF);
     n_bytes=ALIGN64(n_bytes);
     if( n_bytes < BIG_MSG)
       {
-        // Allocate ALIGNBUF for headers + n_bytes for user data
-        char *res = (char *)mempool_malloc(CpvAccess(mempool), ALIGNBUF+n_bytes, 1);
-
-        // res points to the mempool_header. We need to return a pointer
-        // that points to where the CmiChunkHeader is located.
-        // Layout: [mempool_header][CmiChunkHeader][user data]
-        // So CmiChunkHeader starts at: res + sizeof(mempool_header)
+        // Layout: [mempool_header][unused][CmiChunkHeader][data]. res is the
+        // slot + sizeof(mempool_header).
+        char *res = (char *)mempool_malloc(CpvAccess(mempool),
+                                           ALIGNBUF - sizeof(mempool_header) + n_bytes, 1);
         if (res)
         {
-          ptr = res + sizeof(mempool_header);
+          msg = res - sizeof(mempool_header) + ALIGNBUF;
           // Record the pool block's registration handle in the chunk header so
           // inter-node sends pass a valid MR to LCI. Otherwise MRFIELD(msg) reads
           // uninitialized bytes from a reused slot and getDeviceMR()
           // dereferences a garbage pointer.
-          ((CmiChunkHeader *)ptr)->mr = GetMemHndl(res);
+          MRFIELD(msg) = GetMemHndl(res);
         }
       }
     else
       {
-        // For out-of-pool, we need space for out_of_pool_header which contains
-        // block_header and mempool_header, then CmiChunkHeader, then user data
-        n_bytes = size + sizeof(out_of_pool_header);
-        n_bytes = ALIGN64(n_bytes);
+        // Layout: [unused][CmiChunkHeader][data], registered on its own
+        size_t alloc_bytes = ALIGNBUF + n_bytes;
         char *res;
-
-        posix_memalign((void **)&res, ALIGNBUF, n_bytes);
-        out_of_pool_header *mptr= (out_of_pool_header*) res;
-        // construct the minimal version of the
-        // mempool_header+block_header like a memory pool message
-        // so that all messages can be handled the same way with
-        // the same macros and functions.  We need the mptr,
-        // block_ptr, and mem_hndl fields and can test the size to
-        // know to not put it back in the normal pool on free
-        mr_t mr = registerMemory(res, n_bytes);
-        mptr->block_head.mem_hndl=mr;
-        mptr->block_head.mptr=(struct mempool_type*) res;
-        mptr->block.block_ptr=(struct block_header *)res;
-        // Return pointer to where CmiChunkHeader should be placed
-        // Layout: [out_of_pool_header = block_header + mempool_header][CmiChunkHeader][user data]
-        ptr=(char *) res + sizeof(out_of_pool_header);
-        // Same as the pooled path: record the MR for inter-node sends.
-        ((CmiChunkHeader *)ptr)->mr = mr;
+        if (posix_memalign((void **)&res, ALIGNBUF, alloc_bytes) != 0)
+          res = NULL;
+        if (res)
+        {
+          msg = res + ALIGNBUF;
+          MRFIELD(msg) = registerMemory(res, alloc_bytes);
+        }
       }
     }
 
-  if (!ptr) CmiAbort("LrtsAlloc");
-  return ptr;
+  if (!msg) CmiAbort("LrtsAlloc");
+  return msg;
 }
 
 void CommBackendLCI::free(void *msg)
 {
-  int headersize = sizeof(CmiChunkHeader);
-  // msg points to user data, we need to go back to find mempool_header
-  // Layout: [mempool_header][CmiChunkHeader][user data (msg)]
-  char *aligned_addr = (char *)msg - headersize - sizeof(mempool_header);
   size_t size = static_cast<size_t>(SIZEFIELD((char *)msg));
   if (size <= mempool_options.mempool_lb_size)
     CmiAbort("LCI: mempool lower boundary violation");
   else
     size = ALIGN64(size);
+  char *base = (char *)msg - ALIGNBUF;
   if(size>=BIG_MSG)
   {
-    // For out-of-pool messages, go back to out_of_pool_header
-    // Layout: [out_of_pool_header][CmiChunkHeader][user data (msg)]
     deregisterMemory((mr_t)MRFIELD(msg));
-    ::free((char *)msg - headersize - sizeof(out_of_pool_header));
+    ::free(base);
   }
   else
   {
-    // For in-pool messages, free from mempool_header position. A block of
-    // another PE's pool (a receive buffer this PE did not drain, a message
-    // another PE allocated) goes back without taking that pool's lock
+    // What mempool_malloc returned. A block of another PE's pool (a receive
+    // buffer this PE did not drain, a message another PE allocated) goes back
+    // without taking that pool's lock
+    char *aligned_addr = base + sizeof(mempool_header);
     if (m_remote_free) {
       mempool_type* owner = mempool_owner(aligned_addr);
       if (owner != CpvAccess(mempool)) {

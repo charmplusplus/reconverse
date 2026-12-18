@@ -10,9 +10,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
-#ifdef _WIN32
-#include <malloc.h>
-#endif
 
 #include "conv-rdma.h"
 #include "conv-region-internal.h"
@@ -70,26 +67,6 @@ int g_registrationDelayMs = 0; // +region_test_registration_delay
 bool g_noticeFirst = false;    // +region_test_notice_first
 int g_takeDelayMs = 0;         // +region_test_take_delay
 #endif
-
-void *alignedAlloc(size_t align, size_t bytes, const char *what) {
-  void *p = nullptr;
-#ifdef _WIN32
-  p = _aligned_malloc(bytes, align);
-#else
-  if (posix_memalign(&p, align, bytes) != 0) p = nullptr;
-#endif
-  if (p == nullptr)
-    CmiAbort("%s: could not allocate %zu bytes\n", what, bytes);
-  return p;
-}
-
-void alignedFree(void *p) {
-#ifdef _WIN32
-  _aligned_free(p);
-#else
-  free(p);
-#endif
-}
 
 // Flag bits and device numbers not defined yet are refused, so that they
 // can be given a meaning later without changing what a program does.

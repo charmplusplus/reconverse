@@ -78,12 +78,6 @@ typedef struct block_header
 #undef freelists_extra
 } block_header;
 
-typedef struct out_of_pool_header
-{
-  block_header block_head;
-  mempool_header block;
-} out_of_pool_header;
-
 typedef struct large_block_header
 {
   mem_handle_t mem_hndl;
@@ -135,11 +129,10 @@ void mempool_free_remote(mempool_type* mptr, void* ptr_free);
 }
 #endif
 
-// ALIGNBUF must accommodate both mempool_header and CmiChunkHeader
-// mempool_header (used_header) is 64 bytes, CmiChunkHeader is 16 bytes minimum
-// Total with alignment should be at least 80 bytes, rounded up to next 16-byte boundary = 80
-// However, we use 128 to match cache line size and provide extra safety margin
-#define ALIGNBUF 128 
+// Where the LCI backend puts a message's data in its allocation (a pool slot,
+// or an out-of-pool buffer), which is ALIGNBUF-aligned; the CmiChunkHeader is
+// just before the data (doc/internals/comm-backend.md, "Message memory layout").
+#define ALIGNBUF 128
 #define   GetMempoolBlockPtr(x)   MEMPOOL_GetBlockPtr(MEMPOOL_GetMempoolHeader(x,sizeof(mempool_header)))
 #define   GetMempoolPtr(x)        MEMPOOL_GetMempoolPtr(MEMPOOL_GetMempoolHeader(x,sizeof(mempool_header)))
 
@@ -152,6 +145,19 @@ void mempool_free_remote(mempool_type* mptr, void* ptr_free);
 #define   GetMemOffsetFromBase(x) ((char*)(x) - (char *) GetBaseAllocPtr(x))
 
 #define ALIGN64(x)       (size_t)((~63)&((x)+63))
+// Where the first slot of an added block, and of a pool's first block,
+// starts: a multiple of CMI_ALLOC_ALIGN, and every slot size is a multiple of
+// 64, so each slot of an aligned block is CMI_ALLOC_ALIGN-aligned.
+#define MEMPOOL_BLOCK_SLOTS_OFFSET CMIALIGN(sizeof(block_header), CMI_ALLOC_ALIGN)
+#define MEMPOOL_POOL_SLOTS_OFFSET  CMIALIGN(sizeof(mempool_type), CMI_ALLOC_ALIGN)
+#ifdef __cplusplus
+static_assert(CMI_ALLOC_ALIGN <= 64, "pool slot sizes are multiples of 64 bytes");
+static_assert(ALIGNBUF % CMI_ALLOC_ALIGN == 0, "pool data must start aligned");
+// In front of the data: the slot's mempool_header, the remote-free link word
+// (mempool_free_remote), and the CmiChunkHeader
+static_assert(sizeof(mempool_header) + sizeof(void*) + sizeof(CmiChunkHeader) <= ALIGNBUF,
+              "the slot's headers must fit in front of the data");
+#endif
 #define ONE_MB (1024ll*1024)
 static int64_t BIG_MSG  =  16 * ONE_MB;
 

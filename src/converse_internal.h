@@ -4,8 +4,12 @@
 #define CONVCORE_H
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include "converse.h"
 #include "converse_config.h"
 #include "queue.h"
@@ -54,6 +58,28 @@ void CmiPrintStack(void *const *frames, int n);
 #else
 #define CMI_CHECK_NOT_FREED(msg, what) ((void)0)
 #endif
+// bytes bytes aligned to align, a power of two; aborts naming what if the
+// allocation fails. Free with alignedFree.
+inline void *alignedAlloc(size_t align, size_t bytes, const char *what) {
+  void *p = nullptr;
+#ifdef _WIN32
+  p = _aligned_malloc(bytes, align);
+#else
+  if (posix_memalign(&p, align, bytes) != 0) p = nullptr;
+#endif
+  if (p == nullptr)
+    CmiAbort("%s: could not allocate %zu bytes\n", what, bytes);
+  return p;
+}
+
+inline void alignedFree(void *p) {
+#ifdef _WIN32
+  _aligned_free(p);
+#else
+  free(p);
+#endif
+}
+
 // Registers the Cfuture store handler; runs on every PE (futures.cpp).
 void CfutureModuleInit(void);
 void converseRunPe(int rank, int everReturn);

@@ -189,8 +189,11 @@ size_t getRMR(mr_t mr, void *addr, size_t size);
  */
 void deregisterMemory(mr_t mr);
 
-void *malloc(int nbytes, int header);
+// A message block of nbytes: returns its data, CMI_ALLOC_ALIGN-aligned, with
+// a CmiChunkHeader in front whose mr field is set; aborts if out of memory.
+void *malloc(int nbytes);
 
+// Frees a block from malloc, given its data.
 void free(void* msg);
 
 } // namespace comm_backend

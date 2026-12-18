@@ -122,7 +122,7 @@ public:
   size_t getRMR(mr_t mr, void *addr, size_t size) override;
   void deregisterMemory(mr_t mr) override;
 
-  void *malloc(int n_bytes, int header) override;
+  void *malloc(int n_bytes) override;
   void free(void* msg) override;
 private:
   struct threadContext {
