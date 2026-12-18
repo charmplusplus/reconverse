@@ -282,7 +282,9 @@ static void memcpyAnyPtr(void *dst, const void *src, size_t size) {
   bool dstIsDevice = anyPtrIsDevice(dst, &dstAttr);
   if (srcIsDevice && dstIsDevice) {
     if (AP_(Memcpy)(dst, src, size, AP_(MemcpyDefault)) == AP_(Success)) {
-      // a device-to-device copy may return before it completes
+      // a device-to-device copy may return before it completes; this waits
+      // for the whole current device, not only its default stream (the copy
+      // may involve a second device), at the cost of unrelated kernels
       anyPtrCheck(AP_(DeviceSynchronize)(), AP_Name "DeviceSynchronize", size);
       return;
     }
