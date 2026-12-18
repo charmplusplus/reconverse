@@ -28,6 +28,33 @@
 #ifdef RECONVERSE_ENABLE_CPU_AFFINITY
 #include "hwloc.h"
 
+#ifdef _WIN32
+// MSVC's strtok_s has the POSIX strtok_r signature.
+#define strtok_r strtok_s
+
+// Windows has no cpu_set_t. The binding itself goes through hwloc; the
+// affinity check below only needs a mask it can OR, count and carry in a
+// message, so give it one: 1024 PUs (glibc's CPU_SETSIZE), filled from hwloc
+// in get_thread_affinity. Defining CPU_OR enables the same code as on Linux.
+#define CMI_WIN_CPU_SETSIZE 1024
+typedef struct {
+  unsigned long long bits[CMI_WIN_CPU_SETSIZE / 64];
+} cpu_set_t;
+#define CPU_ZERO(s) memset((s), 0, sizeof(cpu_set_t))
+#define CPU_SET(c, s) ((s)->bits[(c) / 64] |= 1ull << ((c) % 64))
+#define CPU_OR(d, a, b)                                                      \
+  do {                                                                       \
+    for (int i_ = 0; i_ < CMI_WIN_CPU_SETSIZE / 64; ++i_)                    \
+      (d)->bits[i_] = (a)->bits[i_] | (b)->bits[i_];                         \
+  } while (0)
+static int CPU_COUNT(const cpu_set_t *s) {
+  int n = 0;
+  for (int i = 0; i < CMI_WIN_CPU_SETSIZE / 64; ++i)
+    for (unsigned long long w = s->bits[i]; w; w &= w - 1) ++n;
+  return n;
+}
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -175,8 +202,6 @@ static int check_logical_indices(char **mapptr) {
 
 /*print_thread_affinity from old converse*/
 int CmiPrintCPUAffinity(void) {
-  pthread_t thread = pthread_self();
-
   hwloc_cpuset_t cpuset = hwloc_bitmap_alloc();
   // And try to bind ourself there. */
   if (hwloc_get_cpubind(topology, cpuset, HWLOC_CPUBIND_THREAD) == -1) {
@@ -219,7 +244,22 @@ static void cpuPhyNodeAffinityRecvHandler(void *msg)
     cpuPhyAffCheckDone = true;
 }
 
-#if defined(CPU_OR)
+#if defined(_WIN32)
+int get_thread_affinity(cpu_set_t *cpuset) {
+  CPU_ZERO(cpuset);
+  hwloc_bitmap_t set = hwloc_bitmap_alloc();
+  if (hwloc_get_cpubind(topology, set, HWLOC_CPUBIND_THREAD) == -1) {
+    hwloc_bitmap_free(set);
+    return -1;
+  }
+  unsigned pu;
+  hwloc_bitmap_foreach_begin(pu, set)
+    if (pu < CMI_WIN_CPU_SETSIZE) CPU_SET(pu, cpuset);
+  hwloc_bitmap_foreach_end();
+  hwloc_bitmap_free(set);
+  return 0;
+}
+#elif defined(CPU_OR)
 int get_thread_affinity(cpu_set_t *cpuset) {
   CPU_ZERO(cpuset);
   if ((errno = pthread_getaffinity_np(pthread_self(), sizeof(cpu_set_t), cpuset))) {
@@ -322,11 +362,11 @@ unsigned int CmiStartBindingFingerprint(void)
   return h != 0 ? h : 1;
 }
 
+// Both binders act on the calling process or thread through hwloc_set_cpubind,
+// which needs no pid_t or pthread_t and so also builds on Windows.
 static int set_process_affinity(hwloc_cpuset_t cpuset)
 {
-  pid_t process = getpid();
-  #define PRINTF_PROCESS "%d"
-  if (hwloc_set_proc_cpubind(topology, process, cpuset, HWLOC_CPUBIND_PROCESS|HWLOC_CPUBIND_STRICT))
+  if (hwloc_set_cpubind(topology, cpuset, HWLOC_CPUBIND_PROCESS|HWLOC_CPUBIND_STRICT))
   {
     char *str;
     int error = errno;
@@ -336,14 +376,12 @@ static int set_process_affinity(hwloc_cpuset_t cpuset)
     return -1;
   }
   return 0;
-  #undef PRINTF_PROCESS
 }
 
 
 static int set_thread_affinity(hwloc_cpuset_t cpuset)
 {
-  pthread_t thread = pthread_self();
-  if (hwloc_set_thread_cpubind(topology, thread, cpuset, HWLOC_CPUBIND_THREAD|HWLOC_CPUBIND_STRICT))
+  if (hwloc_set_cpubind(topology, cpuset, HWLOC_CPUBIND_THREAD|HWLOC_CPUBIND_STRICT))
   {
     char *str;
     int error = errno;

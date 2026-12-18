@@ -15,11 +15,18 @@
 #=============================================================================
 
 # This module produces the "HWLOC" link target which carries with it all the
-# necessary interface properties.  If the HWLOC_ROOT_DIR CMake or HWLOC wnvironment
-# variable are present then they are used to guide the search
+# necessary interface properties.  If the HWLOC_ROOT_DIR CMake or HWLOC environment
+# variable are present then they are used to guide the search; otherwise
+# HWLOC_ROOT (CMake or environment variable) adds a prefix to the default search.
+# HWLOC_INCLUDE_DIR and HWLOC_LIBRARY may also be given directly.
+#
+# The library is found under its Unix names (libhwloc.so, .dylib, .a) and its
+# Windows names (hwloc.lib, libhwloc.lib, as installed by vcpkg and by the
+# hwloc Windows release). Cygwin's CMake looks only for the Unix-style names
+# by default, so a Windows hwloc was never found there.
 #
 if(NOT HWLOC_FOUND AND NOT TARGET HWLOC)
-  if(NOT HWLOC_ROOT_DIR AND ENV{HWLOC})
+  if(NOT HWLOC_ROOT_DIR AND DEFINED ENV{HWLOC})
     set(HWLOC_ROOT_DIR $ENV{HWLOC})
   endif()
   if(HWLOC_ROOT_DIR)
@@ -38,8 +45,24 @@ if(NOT HWLOC_FOUND AND NOT TARGET HWLOC)
     )
   endif()
 
-  find_path(HWLOC_INCLUDE_DIR hwloc.h ${_HWLOC_FIND_OPTS})
-  find_library(HWLOC_LIBRARY hwloc ${_HWLOC_FIND_OPTS})
+  find_path(HWLOC_INCLUDE_DIR hwloc.h
+    PATH_SUFFIXES include
+    ${_HWLOC_FIND_OPTS})
+  # Also accept the Windows names (hwloc.lib, libhwloc.lib) on every
+  # platform: Cygwin's CMake drives MSVC but searches only for lib*.a and
+  # lib*.dll.a.
+  set(_HWLOC_SAVED_PREFIXES ${CMAKE_FIND_LIBRARY_PREFIXES})
+  set(_HWLOC_SAVED_SUFFIXES ${CMAKE_FIND_LIBRARY_SUFFIXES})
+  list(APPEND CMAKE_FIND_LIBRARY_PREFIXES "" lib)
+  list(APPEND CMAKE_FIND_LIBRARY_SUFFIXES .lib)
+  list(REMOVE_DUPLICATES CMAKE_FIND_LIBRARY_PREFIXES)
+  list(REMOVE_DUPLICATES CMAKE_FIND_LIBRARY_SUFFIXES)
+  find_library(HWLOC_LIBRARY
+    NAMES hwloc
+    PATH_SUFFIXES lib
+    ${_HWLOC_FIND_OPTS})
+  set(CMAKE_FIND_LIBRARY_PREFIXES ${_HWLOC_SAVED_PREFIXES})
+  set(CMAKE_FIND_LIBRARY_SUFFIXES ${_HWLOC_SAVED_SUFFIXES})
 
   if(HWLOC_ROOT_DIR)
     # Restore the existing prefix options
