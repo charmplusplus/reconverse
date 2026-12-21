@@ -6,6 +6,7 @@
 #include "taskqueue.h"
 #include "scheduler.h"
 
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <conv-rdma.h>
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdio.h>
+#include <string>
 #include <sys/stat.h>
 #ifdef RECONVERSE_USE_JEMALLOC
 #include <dlfcn.h>
@@ -735,6 +737,77 @@ static void CmiJoinPeThreads() {
   CmiPeThreads.clear();
 }
 
+// Counts the conversions in a +stdout format, all of which receive the
+// partition number. Returns -1 if one of them could not take an int (a
+// length modifier, %s, %f, ...), since passing it an int would be undefined.
+static int stdoutFormatConversions(const char *fmt) {
+  int n = 0;
+  for (const char *p = fmt; *p; p++) {
+    if (*p != '%')
+      continue;
+    if (*++p == '%')
+      continue;
+    while (*p && strchr("-+ #0", *p))
+      p++;
+    while (*p >= '0' && *p <= '9')
+      p++;
+    if (*p == '.')
+      for (p++; *p >= '0' && *p <= '9'; p++)
+        ;
+    if (*p == '\0' || !strchr("diouxX", *p))
+      return -1;
+    n++;
+  }
+  return n;
+}
+
+// +stdout <format>: each process writes its stdout to a file of its own
+// partition, as classic Converse does (machine-common-core.C). Every %d (up to
+// three) in <format> becomes the partition number; a format without one gets
+// ".<partition>" appended, so +stdout log gives log.0, log.1, ... The file is
+// opened for appending; stderr is left alone. Must run after the partitions
+// are set up and before any PE starts, so that everything the application
+// prints lands in the file.
+static void CmiRedirectStdout(char **argv) {
+  char *base;
+  if (!CmiGetArgStringDesc(argv, "+stdout", &base,
+                           "base filename to redirect partition stdout to"))
+    return;
+
+  const int part = CmiMyPartition();
+  const int nconv = stdoutFormatConversions(base);
+  if (nconv < 0 || nconv > 3) {
+    // Every process reaches the same verdict, so all of them exit and only
+    // the first one reports.
+    if (_Cmi_mynode_global == 0)
+      fprintf(stderr,
+              "Error: +stdout %s: the file name may contain up to three "
+              "integer conversions (%%d) for the partition number, and no "
+              "other %% conversion (write %%%% for a literal %%)\n",
+              base);
+    exit(1);
+  }
+
+  // The format was checked above: every conversion takes an int.
+  std::vector<char> name(snprintf(nullptr, 0, base, part, part, part) + 1);
+  snprintf(name.data(), name.size(), base, part, part, part);
+  std::string path(name.data());
+  if (nconv == 0)
+    path += "." + std::to_string(part);
+
+  if (part == 0 && Cmi_mynode == 0 && !quietMode)
+    printf("Redirecting stdout to files %s through %d\n", path.c_str(),
+           CmiNumPartitions() - 1);
+  // Whatever is still buffered was printed before the redirection and belongs
+  // on the original stdout.
+  fflush(stdout);
+  if (!freopen(path.c_str(), "a", stdout)) {
+    fprintf(stderr, "Rank %d failed redirecting stdout to file %s: %s\n",
+            _Cmi_mynode_global, path.c_str(), strerror(errno));
+    CmiAbort("Error redirecting stdout to file.");
+  }
+}
+
 // argument form: ./prog +pe <N>
 // TODO: this function need error checking
 // TODO: the input parsing, cmi_arg parsing is not done/robust
@@ -992,6 +1065,9 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   _Cmi_numpes_global = Cmi_npes;
   Cmi_nodestartGlobal = _Cmi_mynode_global * Cmi_mynodesize;
   #endif
+
+  // needs this process's partition, and has to precede the PE threads
+  CmiRedirectStdout(argv);
 #if CMK_SHRINK_EXPAND
   // again, now that _partitionInfo.numPartitions is set
   if (_Cmi_rescalable)
