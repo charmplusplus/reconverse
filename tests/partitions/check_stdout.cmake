@@ -6,8 +6,21 @@
 #   2. one partition, +stdout <dir>/single (no %d): the file is single.0.
 #   3. a format with a non-integer conversion is rejected before any file is
 #      opened.
-# Expects -DLAUNCHER (the test launcher and its arguments, joined with |), -DEXE, -DOUTDIR.
-string(REPLACE "|" ";" launcher "${LAUNCHER}")
+# Expects -DEXE and -DOUTDIR, and the test launcher with its arguments after --:
+#   cmake -DEXE=... -DOUTDIR=... -P check_stdout.cmake -- mpirun --oversubscribe
+set(launcher "")
+set(after_dashes FALSE)
+math(EXPR last "${CMAKE_ARGC} - 1")
+foreach(i RANGE ${last})
+  if(after_dashes)
+    list(APPEND launcher "${CMAKE_ARGV${i}}")
+  elseif("${CMAKE_ARGV${i}}" STREQUAL "--")
+    set(after_dashes TRUE)
+  endif()
+endforeach()
+if(NOT launcher)
+  message(FATAL_ERROR "no test launcher given after --")
+endif()
 
 function(run_partitions)
   execute_process(COMMAND ${launcher} ${ARGN}
