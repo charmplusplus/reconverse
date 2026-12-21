@@ -93,6 +93,7 @@ void init(char **argv) {
           "no PMI service reached it; with srun, use srun --mpi=pmi2");
       return;
     }
+    lci_impl::prepareLockedMemory();
     gCommBackend = new lci_impl::CommBackendLCI();
 #else
     CmiAbort("LCI backend is not enabled in this build.\n");

@@ -4,7 +4,12 @@
 #include "comm_backend/lci/comm_backend_lci.h"
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -728,6 +733,73 @@ void closeBootstrap() {
   g_bootstrap_open = false;
   LCT_pmi_finalize();
   LCT_fina();
+}
+
+// True if the host has an RDMA device (InfiniBand or RoCE), where libfabric
+// picks its verbs provider, which registers (locks) memory.
+static bool hostHasRdmaDevice() {
+  DIR *d = opendir("/sys/class/infiniband");
+  if (d == nullptr) return false;
+  bool found = false;
+  for (struct dirent *e; !found && (e = readdir(d)) != nullptr;)
+    found = e->d_name[0] != '.';
+  closedir(d);
+  return found;
+}
+
+void prepareLockedMemory() {
+  // Slurm passes on the soft limit of the shell that submitted the job, and a
+  // login over ssh gets the system's default; both are often 8 MB while the
+  // hard limit is higher. LCI's packet pool alone is 512 MB by default.
+  struct rlimit rl;
+  bool have = getrlimit(RLIMIT_MEMLOCK, &rl) == 0;
+  if (have && rl.rlim_cur != rl.rlim_max) {
+    rl.rlim_cur = rl.rlim_max;
+    setrlimit(RLIMIT_MEMLOCK, &rl);
+  }
+  // FI_PROVIDER is the user's choice when set; launchers pass it on to every
+  // process, so all of them return here alike.
+  if (getenv("FI_PROVIDER") != nullptr) return;
+  const rlim_t kNeeded = (rlim_t)1 << 30;
+  bool low = have && rl.rlim_max != RLIM_INFINITY && rl.rlim_max < kNeeded &&
+             hostHasRdmaDevice();
+  // Every process learns whether any is low, so that all use the same
+  // provider. The value is "-", or the limit in KB and the host name.
+  int rank = LCT_pmi_get_rank(), size = LCT_pmi_get_size();
+  char key[LCT_PMI_STRING_LIMIT + 1], value[LCT_PMI_STRING_LIMIT + 1];
+  char host[64] = "?";
+  gethostname(host, sizeof(host) - 1);
+  snprintf(key, sizeof(key), "reconverse_memlock_%d", rank);
+  if (low)
+    snprintf(value, sizeof(value), "%lu %s",
+             (unsigned long)(rl.rlim_max / 1024), host);
+  else
+    snprintf(value, sizeof(value), "-");
+  LCT_pmi_publish(key, value);
+  LCT_pmi_barrier();
+  int nlow = 0;
+  char first[LCT_PMI_STRING_LIMIT + 1] = "";
+  for (int r = 0; r < size; r++) {
+    snprintf(key, sizeof(key), "reconverse_memlock_%d", r);
+    LCT_pmi_getname(r, key, value);
+    if (strcmp(value, "-") == 0) continue;
+    if (nlow++ == 0) snprintf(first, sizeof(first), "%s", value);
+  }
+  if (nlow == 0) return;
+  setenv("FI_PROVIDER", "tcp", 1);
+  if (rank == 0) {
+    unsigned long kb = 0;
+    char where[LCT_PMI_STRING_LIMIT + 1] = "?";
+    sscanf(first, "%lu %255s", &kb, where);
+    fprintf(stderr,
+            "Reconverse> Warning: %d of %d processes may lock at most %lu KB "
+            "of memory (ulimit -l; first on %s), too little for InfiniBand or "
+            "RoCE, so the network runs over TCP (FI_PROVIDER=tcp). For "
+            "InfiniBand, the hard limit must be raised, e.g. to unlimited by "
+            "memlock in /etc/security/limits.d for processes started over "
+            "ssh. Set FI_PROVIDER to choose the provider yourself.\n",
+            nlow, size, kb, where);
+  }
 }
 
 AmHandler CommBackendLCI::registerAmHandler(CompHandler handler) {
