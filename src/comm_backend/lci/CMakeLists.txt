@@ -61,7 +61,7 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
   string(REPLACE ";" ", " _lci_named_by_text "${_lci_named_by}")
 
   set(_lci_source "") # checkout, fetched or installed
-  set(_lci_no_backend OFF)
+  set(_lci_no_backend "")
   if(FETCHCONTENT_SOURCE_DIR_LCI)
     set(_lci_source checkout)
     if(_lci_named_by)
@@ -101,14 +101,47 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
     endif()
   endif()
 
+  # RECONVERSE_LCI_PORTABLE's cache values for an LCI built here (README.md,
+  # "Portable LCI build"). Turning the option on sets those still at LCI's
+  # default; turning it off removes those still at the option's value.
+  if(_lci_source STREQUAL "checkout"
+     OR (NOT _lci_source AND RECONVERSE_AUTOFETCH_LCI2))
+    set(_lci_portable_turned_on OFF)
+    get_property(_lct_configured CACHE LCT_PMI_BACKEND_ENABLE_PMI2
+                 PROPERTY VALUE SET)
+    if(RECONVERSE_LCI_PORTABLE AND NOT _RECONVERSE_LCI_PORTABLE_WAS
+       AND (DEFINED _RECONVERSE_LCI_PORTABLE_WAS OR _lct_configured))
+      set(_lci_portable_turned_on ON)
+    endif()
+    macro(_reconverse_lci_portable_value var type value lci_default doc)
+      if(RECONVERSE_LCI_PORTABLE)
+        if(_lci_portable_turned_on AND "${${var}}" STREQUAL "${lci_default}")
+          set(${var} "${value}" CACHE ${type} "${doc}" FORCE)
+        else()
+          set(${var} "${value}" CACHE ${type} "${doc}")
+        endif()
+      elseif(_RECONVERSE_LCI_PORTABLE_WAS AND "${${var}}" STREQUAL "${value}")
+        unset(${var} CACHE)
+      endif()
+    endmacro()
+    _reconverse_lci_portable_value(LCI_USE_TCMALLOC BOOL OFF ON
+                                   "Use TCMalloc for memory allocation")
+    _reconverse_lci_portable_value(LCI_NETWORK_BACKENDS STRING ofi "ibv;ofi"
+                                   "Network backends to build.")
+    set(_RECONVERSE_LCI_PORTABLE_WAS ${RECONVERSE_LCI_PORTABLE}
+        CACHE INTERNAL "RECONVERSE_LCI_PORTABLE at the last configure")
+  endif()
+
   if(NOT _lci_source)
     if(RECONVERSE_AUTOFETCH_LCI2)
       set(_lci_source fetched)
       # LCI's configure stops with an error when it finds neither libibverbs
       # nor libfabric. Look for them as LCI's FindIBV and FindOFI do (same
-      # cache variables) and leave LCI out without either. A user-set
+      # cache variables) and leave LCI out without either, or without
+      # libfabric for RECONVERSE_LCI_PORTABLE. A user-set
       # LCI_NETWORK_BACKENDS is left to LCI.
-      if(NOT DEFINED LCI_NETWORK_BACKENDS)
+      if(NOT DEFINED LCI_NETWORK_BACKENDS
+         OR (RECONVERSE_LCI_PORTABLE AND LCI_NETWORK_BACKENDS STREQUAL "ofi"))
         find_package(PkgConfig QUIET)
         if(PKG_CONFIG_FOUND)
           pkg_check_modules(_IBV_PC QUIET libibverbs)
@@ -130,10 +163,15 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
                      PATHS ${_OFI_PC_LIBRARY_DIRS}
                      HINTS $ENV{OFI_ROOT} $ENV{LIBFABRIC_ROOT}
                      PATH_SUFFIXES lib)
-        if(NOT (IBV_INCLUDE_DIR AND IBV_LIBRARY)
-           AND NOT (OFI_INCLUDE_DIR AND OFI_LIBRARY))
+        if(RECONVERSE_LCI_PORTABLE)
+          if(NOT (OFI_INCLUDE_DIR AND OFI_LIBRARY))
+            set(_lci_source "")
+            set(_lci_no_backend "RECONVERSE_LCI_PORTABLE builds LCI over libfabric, and libfabric was not found (set OFI_ROOT, or OFI_INCLUDE_DIR and OFI_LIBRARY).")
+          endif()
+        elseif(NOT (IBV_INCLUDE_DIR AND IBV_LIBRARY)
+               AND NOT (OFI_INCLUDE_DIR AND OFI_LIBRARY))
           set(_lci_source "")
-          set(_lci_no_backend ON)
+          set(_lci_no_backend "LCI needs libibverbs or libfabric, and neither was found.")
         endif()
       endif()
     else()
@@ -154,6 +192,10 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
   endif()
 
   if(_lci_source STREQUAL "installed")
+    if(RECONVERSE_LCI_PORTABLE)
+      message(WARNING "LCI: RECONVERSE_LCI_PORTABLE applies to an LCI built "
+                      "here; the installed LCI at ${LCI_DIR} is used as it was built.")
+    endif()
     # LCI's config gives LCI_VERSION (2.0.0); its installed lci_config.hpp
     # also has LCI_VERSION_FULL, which ends in the short hash of the commit
     # it was configured from.
@@ -222,6 +264,27 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
     # is already in the cache and is kept.
     set(LCI_USE_PAPI OFF CACHE BOOL "Use PAPI to collect hardware counters")
     set(LCI_OPTIMIZE_FOR_NATIVE OFF CACHE BOOL "Build with -march=native")
+    # RECONVERSE_LCI_PORTABLE: LCT's own PMI-1/PMI-2 clients, unless a -D
+    # sets one of these variables.
+    if(RECONVERSE_LCI_PORTABLE)
+      foreach(_pkg PMI PMI2 PMIx)
+        get_property(_user_set CACHE CMAKE_DISABLE_FIND_PACKAGE_${_pkg}
+                     PROPERTY VALUE SET)
+        if(NOT _user_set)
+          set(CMAKE_DISABLE_FIND_PACKAGE_${_pkg} ON)
+        endif()
+      endforeach()
+    endif()
+    # LCT caches LCT_PMI_BACKEND_ENABLE_PMIX from its first PMIx search: off
+    # while that search is off, and searched for again once it is back on.
+    if(CMAKE_DISABLE_FIND_PACKAGE_PMIx)
+      set(LCT_PMI_BACKEND_ENABLE_PMIX OFF CACHE BOOL
+          "Enable PMIx as the process management backend" FORCE)
+      set(_RECONVERSE_LCI_PMIX_OFF ON CACHE INTERNAL "")
+    elseif(_RECONVERSE_LCI_PMIX_OFF)
+      unset(LCT_PMI_BACKEND_ENABLE_PMIX CACHE)
+      set(_RECONVERSE_LCI_PMIX_OFF OFF CACHE INTERNAL "")
+    endif()
     FetchContent_Declare(
       lci
       GIT_REPOSITORY https://github.com/uiuc-hpc/lci.git
@@ -317,10 +380,7 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
     endif()
     set(RECONVERSE_ENABLE_COMM_LCI2 ON PARENT_SCOPE)
   elseif(_lci_no_backend)
-    message(
-      WARNING
-        "LCI needs libibverbs or libfabric, and neither was found. The LCI backend is not enabled."
-    )
+    message(WARNING "${_lci_no_backend} The LCI backend is not enabled.")
   else()
     message(
       WARNING

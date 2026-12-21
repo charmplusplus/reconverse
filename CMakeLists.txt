@@ -46,6 +46,11 @@ option(RECONVERSE_AUTOFETCH_LCI2
 set(RECONVERSE_AUTOFETCH_LCI2_TAG
     "60e829841181701ef37f34f4f1def0661b9345fe"
     CACHE STRING "The LCIv2 commit that reconverse pins and fetches")
+# A fetched LCI that runs on machines other than the build host (README.md,
+# "Portable LCI build").
+option(RECONVERSE_LCI_PORTABLE
+       "build a fetched LCI to run on other machines: LCI's own PMI-1/PMI-2 clients instead of the build host's PMI libraries, no TCMalloc, and only the libfabric (ofi) network backend" OFF)
+
 option(RECONVERSE_TRY_ENABLE_COMM_LCW "whether to enable the LCW backend" ON)
 option(RECONVERSE_AUTOFETCH_LCW
         "whether to autofetch LCW if LCW cannot be found" OFF)
