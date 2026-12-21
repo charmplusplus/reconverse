@@ -213,6 +213,15 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
       set(LCI_USE_REG_CACHE ON CACHE BOOL
           "Enable LCI's memory registration cache" FORCE)
     endif()
+    # LCI defaults two options from the build host: PAPI counters when
+    # libpapi is installed (the library then needs libpapi.so at run time)
+    # and -march=native when the compiler takes it (the library then needs
+    # the build host's CPU). Neither is wanted in a Charm++ build that is
+    # installed or copied to other machines, so default both off here.
+    # A -DLCI_USE_PAPI=ON or -DLCI_OPTIMIZE_FOR_NATIVE=ON given to CMake
+    # is already in the cache and is kept.
+    set(LCI_USE_PAPI OFF CACHE BOOL "Use PAPI to collect hardware counters")
+    set(LCI_OPTIMIZE_FOR_NATIVE OFF CACHE BOOL "Build with -march=native")
     FetchContent_Declare(
       lci
       GIT_REPOSITORY https://github.com/uiuc-hpc/lci.git
