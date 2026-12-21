@@ -292,3 +292,45 @@ jobs:
           Write-Host "Skipped: multi-process or CCS ($($skip.Count)): $($skip -join ', ')"
           $exclude = '^(' + (($skip | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
           ctest --test-dir build --output-on-failure --timeout 120 -E $exclude
+
+      # CPU affinity with hwloc, which the build above does not have: the
+      # Windows code inside RECONVERSE_ENABLE_CPU_AFFINITY is compiled and run
+      # only here. hwloc publishes a Windows build for x64 only (no ARM64 zip),
+      # so this is the x64 job. The version is pinned and the download checked
+      # against its SHA-256 (hwloc-win64-build-2.13.0.zip from
+      # download.open-mpi.org). The zip unpacks to hwloc-win64-build-2.13.0\
+      # with include\, lib\libhwloc.lib and bin\libhwloc-15.dll. HWLOC is
+      # that directory: FindHWLOC reads it as an install prefix.
+      - name: Get hwloc for Windows
+        run: |
+          $ver = '2.13.0'
+          $sha = '44309472b04f4a27b3a1ed2d9b70280d773a87604470099a954f90a0c1659df4'
+          $zip = Join-Path $env:RUNNER_TEMP "hwloc-win64-build-$ver.zip"
+          Invoke-WebRequest -UseBasicParsing -OutFile $zip `
+              "https://download.open-mpi.org/release/hwloc/v2.13/hwloc-win64-build-$ver.zip"
+          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash
+          if ($got -ne $sha.ToUpper()) { throw "hwloc zip SHA-256 is $got, expected $sha" }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
+          $root = Join-Path $env:RUNNER_TEMP "hwloc-win64-build-$ver"
+          foreach ($f in 'include\hwloc.h', 'lib\libhwloc.lib', 'bin\libhwloc-15.dll') {
+            if (-not (Test-Path (Join-Path $root $f))) { throw "missing $f in $root" }
+          }
+          # For the steps that follow: the prefix for FindHWLOC, and the DLL
+          # on PATH, which the test programs need to start.
+          Add-Content -Path $env:GITHUB_ENV -Value "HWLOC=$root"
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root 'bin')
+
+      - name: Build with hwloc (CPU affinity)
+        run: |
+          cmake -Bbuild-affinity -GNinja -DCMAKE_BUILD_TYPE=Debug `
+              -DRECONVERSE_ENABLE_CPU_AFFINITY=ON `
+              -DRECONVERSE_TRY_ENABLE_COMM_LCI2=OFF `
+              -DRECONVERSE_TRY_ENABLE_COMM_LCW=OFF .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-affinity --target all
+
+      # cpuaffinity_args runs +pemap L0 +setcpuaffinity +showcpuaffinity in
+      # one process, which goes through the hwloc binding of this PR.
+      # --no-tests=error: a pattern that matches nothing must not pass.
+      - name: Test CPU affinity
+        run: ctest --test-dir build-affinity --output-on-failure --timeout 120 --no-tests=error -R cpuaffinity
