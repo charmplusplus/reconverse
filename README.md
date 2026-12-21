@@ -205,6 +205,17 @@ The example executables are located in the build/test/<program_name> folders. Yo
 
 A single process can also be started directly (`./program +pe 4`), also in a
 shell inside a Slurm job, such as a batch script or an interactive session.
+A job of one process does not start LCI or open the network, so it also runs
+on a machine that has no network LCI can use (no RDMA device and no libfabric
+provider), where LCI's initialization stops with "No available network backend
+found". A job of several processes that has no network still stops there.
+When a launcher started several processes but each runs as a job of one, the
+first process prints a warning: they run as separate copies of the program.
+That happens with `+backend none`, with a build without a network backend, and
+under a launcher whose PMI service LCI's bootstrap does not reach: Open MPI's
+`mpirun` when LCI was built without PMIx, or Slurm's `cray_shasta` plugin (the
+default `srun` on Cray systems) when LCI was built without Cray's PMI library.
+Under Slurm, `srun --mpi=pmi2` serves LCI's own PMI-2 client.
 With an LCI older than 8d0be6b (uiuc-hpc/lci#223), such as a separately
 installed one, a process started that way waits at startup forever: LCI's
 bootstrap took the job's `SLURM_NTASKS` to mean that many processes had been

@@ -337,16 +337,56 @@ void CommBackendLCI::free(void *msg)
   }
 }
 
-void CommBackendLCI::init(char **argv) {
-  int num_devices = 1;
-  CmiGetArgInt(argv, "+lci_ndevices", (int *)&num_devices);
-  CmiAssert(num_devices >= 1);
+static Args g_args;
+static bool g_args_parsed = false;
+
+void parseArgs(char **argv) {
+  if (g_args_parsed) return;
+  g_args_parsed = true;
+  Args &a = g_args;
+  CmiGetArgInt(argv, "+lci_ndevices", &a.ndevices);
   // On unless +nomempool_remote_free; +mempool_remote_free is still accepted,
   // from launch lines written before it was the default.
   CmiGetArgFlagDesc(argv, "+mempool_remote_free",
       "free blocks of another PE's message pool through a lock-free list it drains, not under its lock (default)");
-  m_remote_free = !CmiGetArgFlagDesc(argv, "+nomempool_remote_free",
+  a.remote_free = !CmiGetArgFlagDesc(argv, "+nomempool_remote_free",
       "free blocks of another PE's message pool under its lock");
+  if (CmiGetArgFlagDesc(argv, "+lci_poll_yields_to_mr",
+                        "leave a device unpolled while memory is registered "
+                        "on it, except for one poll per ms (default on macOS "
+                        "with OFI)"))
+    a.poll_yields_to_mr = 1;
+  if (CmiGetArgFlagDesc(argv, "+nolci_poll_yields_to_mr",
+                        "poll a device while memory is registered on it"))
+    a.poll_yields_to_mr = 0;
+  a.no_put_signal = CmiGetArgFlagDesc(argv, "+lci_no_put_signal",
+                                      "do not use LCI put with remote "
+                                      "completion for a put with signal");
+  a.put_signal_emulate = CmiGetArgFlagDesc(
+      argv, "+lci_put_signal_emulate",
+      "carry the signal of a put with signal in a zero-length message after "
+      "the put completes, as LCI does on networks without write with "
+      "immediate data");
+  a.put_signal_verbose = CmiGetArgFlagDesc(
+      argv, "+lci_put_signal_verbose", "report how a put's signal travels");
+  a.have_max_rdv_sends = CmiGetArgIntDesc(
+      argv, "+lci_max_rdv_sends", &a.max_rdv_sends,
+      "rendezvous-size sends a process keeps in flight; the rest wait their "
+      "turn (default: half the LCI packets that are not preposted receives)");
+  CmiGetArgIntDesc(argv, "+lci_post_tries", &a.post_tries,
+                   "attempts to hand LCI a send, with progress in between, "
+                   "before it is queued and the PE goes on (default: 4)");
+  a.send_stats = CmiGetArgFlagDesc(argv, "+lci_send_stats",
+      "each process that queued sends prints how many: at exit, and every 10 "
+      "seconds while any are queued");
+}
+
+void CommBackendLCI::init(char **argv) {
+  parseArgs(argv);
+  const Args &args = g_args;
+  int num_devices = args.ndevices;
+  CmiAssert(num_devices >= 1);
+  m_remote_free = args.remote_free;
 
   // Slingshot (cxi): hardware RX matching aborts once NIC list entries run out
   // ("LE resources not recovered"); hybrid falls back to software matching.
@@ -412,14 +452,8 @@ void CommBackendLCI::init(char **argv) {
 #ifdef __APPLE__
   m_poll_yields_to_mr = g_attr.backend == lci::attr_backend_t::ofi;
 #endif
-  if (CmiGetArgFlagDesc(argv, "+lci_poll_yields_to_mr",
-                        "leave a device unpolled while memory is registered "
-                        "on it, except for one poll per ms (default on macOS "
-                        "with OFI)"))
-    m_poll_yields_to_mr = true;
-  if (CmiGetArgFlagDesc(argv, "+nolci_poll_yields_to_mr",
-                        "poll a device while memory is registered on it"))
-    m_poll_yields_to_mr = false;
+  if (args.poll_yields_to_mr >= 0)
+    m_poll_yields_to_mr = args.poll_yields_to_mr == 1;
   for (int i = 0; i < num_devices; i++) {
     m_devices[i] = lci::alloc_device();
     m_progress_locks[i].v.store(false, std::memory_order_relaxed);
@@ -434,16 +468,9 @@ void CommBackendLCI::init(char **argv) {
   // put cannot carry). The rcomps are checked as each kind registers them.
   // Every process decides alike: same provider, attributes and arguments.
   {
-    bool off = CmiGetArgFlagDesc(argv, "+lci_no_put_signal",
-                                 "do not use LCI put with remote completion "
-                                 "for a put with signal");
-    m_put_signal_emulate = CmiGetArgFlagDesc(
-        argv, "+lci_put_signal_emulate",
-        "carry the signal of a put with signal in a zero-length message after "
-        "the put completes, as LCI does on networks without write with "
-        "immediate data");
-    bool verbose = CmiGetArgFlagDesc(argv, "+lci_put_signal_verbose",
-                                     "report how a put's signal travels");
+    bool off = args.no_put_signal;
+    m_put_signal_emulate = args.put_signal_emulate;
+    bool verbose = args.put_signal_verbose;
     bool native = lci::get_default_net_context().get_attr_support_putimm();
     m_put_signal_native = native;
     m_put_signal_capable =
@@ -466,20 +493,11 @@ void CommBackendLCI::init(char **argv) {
   m_maxEager = lci::get_max_bcopy_size();
   m_rdvMax = ((long)g_attr.npackets -
               (long)g_attr.net_max_recvs * num_devices) / 2;
-  int rdvMax = 0;
-  if (CmiGetArgIntDesc(argv, "+lci_max_rdv_sends", &rdvMax,
-                       "rendezvous-size sends a process keeps in flight; the "
-                       "rest wait their turn (default: half the LCI packets "
-                       "that are not preposted receives)"))
-    m_rdvMax = rdvMax;
+  if (args.have_max_rdv_sends) m_rdvMax = args.max_rdv_sends;
   if (m_rdvMax < 1) m_rdvMax = 1;
-  CmiGetArgIntDesc(argv, "+lci_post_tries", &m_postTries,
-                   "attempts to hand LCI a send, with progress in between, "
-                   "before it is queued and the PE goes on (default: 4)");
+  m_postTries = args.post_tries;
   if (m_postTries < 1) m_postTries = 1;
-  m_sendStats = CmiGetArgFlagDesc(argv, "+lci_send_stats",
-      "each process that queued sends prints how many: at exit, and every 10 "
-      "seconds while any are queued");
+  m_sendStats = args.send_stats;
 #ifndef _WIN32
   // With +lci_send_stats, SIGUSR2 asks for the queue line, unless the program
   // uses the signal. exit() puts the default action back.
@@ -647,6 +665,7 @@ void CommBackendLCI::exit() {
   m_num_put_signal_kinds.store(0);
   lci::g_runtime_fina();
   lci::global_finalize();
+  closeBootstrap();
 
   // Only now, with no network progress left anywhere, release every PE's
   // mempool. Until this point any thread's progress() may still complete a
@@ -692,6 +711,24 @@ void CommBackendLCI::exitThread() {
 int CommBackendLCI::getMyNodeId() { return lci::get_rank_me(); }
 
 int CommBackendLCI::getNumNodes() { return lci::get_rank_n(); }
+
+static bool g_bootstrap_open = false;
+
+int bootstrapNumProcesses() {
+  if (!g_bootstrap_open) {
+    LCT_init();
+    LCT_pmi_initialize();
+    g_bootstrap_open = true;
+  }
+  return LCT_pmi_get_size();
+}
+
+void closeBootstrap() {
+  if (!g_bootstrap_open) return;
+  g_bootstrap_open = false;
+  LCT_pmi_finalize();
+  LCT_fina();
+}
 
 AmHandler CommBackendLCI::registerAmHandler(CompHandler handler) {
   g_handlers.push_back(handler);

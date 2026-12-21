@@ -43,6 +43,30 @@ bool usesMpiTransport(char **argv) {
 #endif
 }
 
+// Warns, from the launcher's first process, when a launcher started several
+// processes but this one runs as a job of one (doc/internals/comm-backend.md,
+// "Startup"). reason says why it is a job of one.
+static void warnIfLauncherStartedMore(const char *reason) {
+  static const char *const kLauncherSizes[][2] = {
+      {"SLURM_STEP_NUM_TASKS", "srun"},
+      {"OMPI_COMM_WORLD_SIZE", "mpirun"},
+      {"PMI_SIZE", "the launcher"}};
+  for (const auto &v : kLauncherSizes) {
+    const char *n = getenv(v[0]);
+    if (n == nullptr || atoi(n) <= 1) continue;
+    const char *rank = getenv("SLURM_PROCID");
+    if (rank == nullptr) rank = getenv("OMPI_COMM_WORLD_RANK");
+    if (rank == nullptr) rank = getenv("PMI_RANK");
+    if (rank != nullptr && atoi(rank) != 0) return;
+    fprintf(stderr,
+            "Reconverse> Warning: %s started %s processes (%s=%s), but this "
+            "one runs as a job of one process (%s), so they run as %s "
+            "separate copies of the program.\n",
+            v[1], n, v[0], n, reason, n);
+    return;
+  }
+}
+
 void init(char **argv) {
   const char *backend_str = kDefaultBackend;
   if (gInteropMpiCommSet && !usesMpiTransport(argv))
@@ -56,8 +80,19 @@ void init(char **argv) {
   if (backend_str_input) {
     backend_str = backend_str_input;
   }
+#ifdef RECONVERSE_ENABLE_COMM_LCI2
+  // Whichever backend runs, and however many processes there are.
+  lci_impl::parseArgs(argv);
+#endif
   if (strcmp(backend_str, "lci") == 0) {
 #ifdef RECONVERSE_ENABLE_COMM_LCI2
+    // A job of one process does not start LCI.
+    if (lci_impl::bootstrapNumProcesses() == 1) {
+      lci_impl::closeBootstrap();
+      warnIfLauncherStartedMore(
+          "no PMI service reached it; with srun, use srun --mpi=pmi2");
+      return;
+    }
     gCommBackend = new lci_impl::CommBackendLCI();
 #else
     CmiAbort("LCI backend is not enabled in this build.\n");
@@ -69,6 +104,9 @@ void init(char **argv) {
     CmiAbort("LCW backend is not enabled in this build.\n");
 #endif
   } else if (strcmp(backend_str, "none") == 0) {
+    warnIfLauncherStartedMore(backend_str_input != nullptr
+                                  ? "+backend none"
+                                  : "this build has no network backend");
     return;
   } else {
     CmiAbort("Unknown communication backend: %s\n", backend_str);
