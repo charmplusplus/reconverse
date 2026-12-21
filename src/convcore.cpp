@@ -777,14 +777,14 @@ static void CmiRedirectStdout(char **argv) {
   const int part = CmiMyPartition();
   const int nconv = stdoutFormatConversions(base);
   if (nconv < 0 || nconv > 3) {
-    // Every process reaches the same verdict, so all of them exit and only
-    // the first one reports.
-    if (_Cmi_mynode_global == 0)
-      fprintf(stderr,
-              "Error: +stdout %s: the file name may contain up to three "
-              "integer conversions (%%d) for the partition number, and no "
-              "other %% conversion (write %%%% for a literal %%)\n",
-              base);
+    // Every process reaches the same verdict and exits. Each one reports:
+    // a launcher may kill the others as soon as the first exits, so a
+    // message from one chosen process could be lost.
+    fprintf(stderr,
+            "Rank %d: Error: +stdout %s: the file name may contain up to "
+            "three integer conversions (%%d) for the partition number, and "
+            "no other %% conversion (write %%%% for a literal %%)\n",
+            _Cmi_mynode_global, base);
     exit(1);
   }
 
