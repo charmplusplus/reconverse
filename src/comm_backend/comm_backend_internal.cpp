@@ -43,6 +43,35 @@ bool usesMpiTransport(char **argv) {
 #endif
 }
 
+// A launcher that started several processes (srun, mpirun, Hydra's mpiexec)
+// when this one runs as a job of one: the processes did not reach each other
+// and run as that many separate copies of the program, each with every PE.
+// That is what srun gives without --mpi=pmi2 where Slurm's default is none,
+// since LCI's own PMI clients need the launcher's PMI-2 or PMI-1 service, and
+// what any launcher gives with a build without a network backend. Running
+// separate copies on purpose (one per task of a job step) is allowed, so
+// this is a warning, from the first process only.
+static void warnIfLauncherStartedMore(const char *reason) {
+  static const char *const kLauncherSizes[][2] = {
+      {"SLURM_STEP_NUM_TASKS", "srun"},
+      {"OMPI_COMM_WORLD_SIZE", "mpirun"},
+      {"PMI_SIZE", "the launcher"}};
+  for (const auto &v : kLauncherSizes) {
+    const char *n = getenv(v[0]);
+    if (n == nullptr || atoi(n) <= 1) continue;
+    const char *rank = getenv("SLURM_PROCID");
+    if (rank == nullptr) rank = getenv("OMPI_COMM_WORLD_RANK");
+    if (rank == nullptr) rank = getenv("PMI_RANK");
+    if (rank != nullptr && atoi(rank) != 0) return;
+    fprintf(stderr,
+            "Reconverse> Warning: %s started %s processes (%s=%s), but this "
+            "one runs as a job of one process (%s), so they run as %s "
+            "separate copies of the program.\n",
+            v[1], n, v[0], n, reason, n);
+    return;
+  }
+}
+
 void init(char **argv) {
   const char *backend_str = kDefaultBackend;
   if (gInteropMpiCommSet && !usesMpiTransport(argv))
@@ -58,6 +87,17 @@ void init(char **argv) {
   }
   if (strcmp(backend_str, "lci") == 0) {
 #ifdef RECONVERSE_ENABLE_COMM_LCI2
+    // A job of one process does not use the network, so LCI is not started:
+    // on a machine with no network LCI can use (no RDMA device, no libfabric
+    // provider) LCI's initialization would abort the run ("No available
+    // network backend found"). A job of several processes still starts LCI,
+    // and still fails there when it has no network.
+    if (lci_impl::bootstrapNumProcesses() == 1) {
+      lci_impl::closeBootstrap();
+      warnIfLauncherStartedMore(
+          "no PMI service reached it; with srun, use srun --mpi=pmi2");
+      return;
+    }
     gCommBackend = new lci_impl::CommBackendLCI();
 #else
     CmiAbort("LCI backend is not enabled in this build.\n");
@@ -69,6 +109,9 @@ void init(char **argv) {
     CmiAbort("LCW backend is not enabled in this build.\n");
 #endif
   } else if (strcmp(backend_str, "none") == 0) {
+    warnIfLauncherStartedMore(backend_str_input != nullptr
+                                  ? "+backend none"
+                                  : "this build has no network backend");
     return;
   } else {
     CmiAbort("Unknown communication backend: %s\n", backend_str);

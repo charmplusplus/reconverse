@@ -647,6 +647,7 @@ void CommBackendLCI::exit() {
   m_num_put_signal_kinds.store(0);
   lci::g_runtime_fina();
   lci::global_finalize();
+  closeBootstrap();
 
   // Only now, with no network progress left anywhere, release every PE's
   // mempool. Until this point any thread's progress() may still complete a
@@ -692,6 +693,27 @@ void CommBackendLCI::exitThread() {
 int CommBackendLCI::getMyNodeId() { return lci::get_rank_me(); }
 
 int CommBackendLCI::getNumNodes() { return lci::get_rank_n(); }
+
+// LCT counts its initializations, so lci::global_initialize's own LCT_init and
+// LCT_pmi_initialize take over the open bootstrap, and lci::global_finalize
+// leaves it open for closeBootstrap.
+static bool g_bootstrap_open = false;
+
+int bootstrapNumProcesses() {
+  if (!g_bootstrap_open) {
+    LCT_init();
+    LCT_pmi_initialize();
+    g_bootstrap_open = true;
+  }
+  return LCT_pmi_get_size();
+}
+
+void closeBootstrap() {
+  if (!g_bootstrap_open) return;
+  g_bootstrap_open = false;
+  LCT_pmi_finalize();
+  LCT_fina();
+}
 
 AmHandler CommBackendLCI::registerAmHandler(CompHandler handler) {
   g_handlers.push_back(handler);

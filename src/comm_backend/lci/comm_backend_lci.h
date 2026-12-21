@@ -247,6 +247,14 @@ private:
   int checkedDeviceIndex(uint32_t device_idx);
 };
 
+// The number of processes in the job, from LCI's process-management bootstrap
+// (LCT's PMI: Slurm's PMI-2, PMIx, LCI's TCP bootstrap, ..., or one process
+// when no launcher serves one), without starting LCI or opening the network.
+// The bootstrap stays open for lci::global_initialize to use, and is closed
+// by closeBootstrap, which CommBackendLCI::exit calls after LCI's finalize.
+int bootstrapNumProcesses();
+void closeBootstrap();
+
 } // namespace lci_impl
 } // namespace comm_backend
 
