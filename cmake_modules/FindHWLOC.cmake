@@ -51,8 +51,10 @@ if(NOT HWLOC_FOUND AND NOT TARGET HWLOC)
   # Also accept the Windows names (hwloc.lib, libhwloc.lib) on every
   # platform: Cygwin's CMake drives MSVC but searches only for lib*.a and
   # lib*.dll.a.
-  set(_HWLOC_SAVED_PREFIXES ${CMAKE_FIND_LIBRARY_PREFIXES})
-  set(_HWLOC_SAVED_SUFFIXES ${CMAKE_FIND_LIBRARY_SUFFIXES})
+  # Quoted, so that empty elements survive: native Windows CMake starts with
+  # the prefixes "" and "lib".
+  set(_HWLOC_SAVED_PREFIXES "${CMAKE_FIND_LIBRARY_PREFIXES}")
+  set(_HWLOC_SAVED_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
   list(APPEND CMAKE_FIND_LIBRARY_PREFIXES "" lib)
   list(APPEND CMAKE_FIND_LIBRARY_SUFFIXES .lib)
   list(REMOVE_DUPLICATES CMAKE_FIND_LIBRARY_PREFIXES)
@@ -61,8 +63,8 @@ if(NOT HWLOC_FOUND AND NOT TARGET HWLOC)
     NAMES hwloc
     PATH_SUFFIXES lib
     ${_HWLOC_FIND_OPTS})
-  set(CMAKE_FIND_LIBRARY_PREFIXES ${_HWLOC_SAVED_PREFIXES})
-  set(CMAKE_FIND_LIBRARY_SUFFIXES ${_HWLOC_SAVED_SUFFIXES})
+  set(CMAKE_FIND_LIBRARY_PREFIXES "${_HWLOC_SAVED_PREFIXES}")
+  set(CMAKE_FIND_LIBRARY_SUFFIXES "${_HWLOC_SAVED_SUFFIXES}")
 
   if(HWLOC_ROOT_DIR)
     # Restore the existing prefix options
