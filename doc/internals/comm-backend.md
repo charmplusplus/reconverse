@@ -1,6 +1,6 @@
 # The communication backend
 
-Only startup and the layout of message memory are written so far.
+Only startup, locked memory and the layout of message memory are written so far.
 
 ## Startup
 
@@ -56,6 +56,58 @@ launcher's first process (`SLURM_STEP_NUM_TASKS`, `OMPI_COMM_WORLD_SIZE` or
 file bootstrap counts the step's tasks (`SLURM_STEP_NUM_TASKS`) and joins them
 through files in `~/.tmp`. It is a warning, not an error, because running one
 copy per task of a job step on purpose is a valid use.
+
+## Locked memory
+
+The code is `prepareLockedMemory` in
+`src/comm_backend/lci/comm_backend_lci.cpp`, which `comm_backend::init` calls
+for a job of several processes, after `bootstrapNumProcesses` and before LCI
+starts.
+
+InfiniBand and RoCE register memory, and registering locks it, against
+`RLIMIT_MEMLOCK`. LCI registers its packet pool on each device at startup
+(`LCI_ATTR_NPACKETS` × `LCI_ATTR_PACKET_SIZE`, 512 MB with the defaults), so
+under a low limit LCI's start aborts (`fi_enable` on verbs;ofi_rxm, "Cannot
+allocate memory"). Two common ways to get there: Slurm passes on the soft limit
+of the submitting shell, often 8 MB, while slurmd's hard limit is unlimited;
+and a process started over ssh gets the login limits, often 8 MB soft and hard,
+which only the administrator can raise (`memlock` in `/etc/security/limits.d`,
+and possibly sshd's `LimitMEMLOCK`).
+
+`prepareLockedMemory` first raises the soft limit to the hard limit, which is
+enough under Slurm. It computes what LCI will register as
+`CommBackendLCI::init` sizes the pool (the same environment variables and
+defaults, `adjustPacketCounts`, and `+lci_ndevices` from `parseArgs`). A process
+whose hard limit is below that, on a host with an RDMA device
+(`/sys/class/infiniband` not empty), is low.
+
+All processes must use the same network backend and libfabric provider, so
+every process publishes its verdict in the bootstrap's key-value store
+(`LCT_pmi_publish` of `reconverse_memlock_<rank>`, `LCT_pmi_barrier`, then
+`LCT_pmi_getname` for every rank), and all of them decide alike. The exchange
+is collective: every process takes part, whatever its environment, because LCI's
+bootstrap uses the same store and barriers afterwards, and a process that
+skipped the exchange would meet the others' barrier there.
+
+If any process is low:
+- An LCI without the ofi backend (`LCI_BACKEND_ENABLE_OFI` in
+  `lci_config.hpp`), or a run with `LCI_ATTR_BACKEND` naming another backend,
+  has no TCP to fall back to: the first process prints the advice as an error,
+  and every process exits (`CmiStartupExit`), instead of LCI's "Cannot
+  allocate memory". This does not depend on `FI_PROVIDER`, which LCI's ibv
+  backend ignores, so all processes decide alike.
+- Otherwise every process sets `LCI_ATTR_BACKEND=ofi` (unless it is set), so
+  that all use LCI's ofi backend: LCI takes the first available backend of
+  `LCI_NETWORK_BACKENDS` (`ibv;ofi` by default), and its ibv backend is
+  available on any host with an RDMA device. A process without `FI_PROVIDER`
+  sets `FI_PROVIDER=tcp`; a set `FI_PROVIDER` is the user's choice and is kept.
+  The first process prints a warning naming the first low host.
+- Libfabric reads `FI_PROVIDER` once, the first time it is used in the
+  process. With MPI interoperation, an MPI library that uses libfabric may have
+  read it before reconverse starts, and setting it then has no effect.
+
+The value each process publishes is `-` or `<limit in KB>:<host>`, without
+spaces, which LCT's PMI-1 client could not carry.
 
 ## Message memory layout
 

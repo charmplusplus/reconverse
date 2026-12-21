@@ -179,15 +179,20 @@ bootstrap took the job's `SLURM_NTASKS` to mean that many processes had been
 launched without a PMI service. With such an LCI, start it with `srun -n 1`, or
 set `LCT_PMI_BACKEND=local`.
 
-InfiniBand and RoCE need memory that the NIC can lock (`ulimit -l`); LCI's
-packet pool alone is 512 MB by default. A job of several processes raises its
-locked-memory limit to the hard limit before LCI starts: Slurm passes on the
-soft limit of the submitting shell, often 8 MB. If any process of the job is
-on a host with an RDMA device and may lock less than 1 GiB, every process gets
-`FI_PROVIDER=tcp`, so that libfabric runs over TCP instead of failing to
-register memory, and the first process prints a warning. To use InfiniBand
-there, raise the hard limit (for processes started over ssh, `memlock` in
-`/etc/security/limits.d`). Nothing is changed when `FI_PROVIDER` is set.
+InfiniBand and RoCE need memory that the NIC can lock (`ulimit -l`); LCI
+registers its packet pool, 512 MB by default (`LCI_ATTR_NPACKETS` ×
+`LCI_ATTR_PACKET_SIZE`), on each device. A job of several processes raises its
+soft locked-memory limit to the hard limit before LCI starts: Slurm passes on
+the soft limit of the submitting shell, often 8 MB. If any process is on a host
+with an RDMA device and its hard limit is below that, every process runs LCI
+over libfabric's tcp provider (`LCI_ATTR_BACKEND=ofi`, `FI_PROVIDER=tcp`), and
+the first prints a warning. An LCI without the ofi backend, or a run with
+`LCI_ATTR_BACKEND=ibv`, stops there instead, with the same advice. To use
+InfiniBand, raise the hard limit (for processes started over ssh, `memlock` in
+`/etc/security/limits.d`). A process with `FI_PROVIDER` set keeps that provider; libfabric
+reads it once, so with MPI interoperation, where MPI may start libfabric
+first, setting it here may have no effect. See
+[doc/internals/comm-backend.md](doc/internals/comm-backend.md), "Locked memory".
 
 ### Runtime Options
 - **`+pe <num>`**: specify the total number of PEs across all processes.
