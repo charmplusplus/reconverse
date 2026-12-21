@@ -333,7 +333,19 @@ void CmiInitHwlocTopology(void) {
   // binding.
   hwloc_cpuset_t binding = hwloc_bitmap_alloc();
   hwloc_const_cpuset_t all = hwloc_get_root_obj(topology)->cpuset;
-  if (hwloc_get_cpubind(topology, binding, HWLOC_CPUBIND_THREAD) == 0)
+#ifdef _WIN32
+  // Ask for the process, not the thread. On a host with more than 64 logical
+  // processors Windows splits them into processor groups, and a thread's
+  // affinity is within one group, so the thread query returns that group only
+  // while the topology covers all of them; the process would then look as
+  // though a launcher had bound it. For a process spanning several groups
+  // hwloc has no reader and the query fails, which leaves start_binding unset.
+  // For a process in one group it returns that group's mask (start /affinity).
+  const hwloc_cpubind_flags_t start_flags = HWLOC_CPUBIND_PROCESS;
+#else
+  const hwloc_cpubind_flags_t start_flags = HWLOC_CPUBIND_THREAD;
+#endif
+  if (hwloc_get_cpubind(topology, binding, start_flags) == 0)
   {
     hwloc_bitmap_and(binding, binding, all);
     if (!hwloc_bitmap_iszero(binding) && !hwloc_bitmap_isequal(binding, all))
