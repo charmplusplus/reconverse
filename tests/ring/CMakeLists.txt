@@ -12,3 +12,11 @@ if(RECONVERSE_ENABLE_COMM_LCI2)
             +pe 8 +lci_ndevices 2 +backend_poll_thread 4)
   set_tests_properties(ring-backend-poll-thread-multinode PROPERTIES TIMEOUT 60)
 endif()
+
+# One process on a machine with no network LCI can use: LCI is not started,
+# so the run does not stop in LCI's initialization.
+if(RECONVERSE_ENABLE_COMM_LCI2)
+  add_test(NAME ring-one-process-no-network COMMAND ring +pe 2)
+  set_tests_properties(ring-one-process-no-network PROPERTIES TIMEOUT 60
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi;FI_PROVIDER=no_such_provider")
+endif()

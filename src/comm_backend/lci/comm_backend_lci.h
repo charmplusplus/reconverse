@@ -247,11 +247,29 @@ private:
   int checkedDeviceIndex(uint32_t device_idx);
 };
 
+// The values of the LCI backend's command-line flags.
+struct Args {
+  int ndevices = 1;                 // +lci_ndevices
+  bool remote_free = true;          // off with +nomempool_remote_free
+  int poll_yields_to_mr = -1;       // +[no]lci_poll_yields_to_mr; -1: neither
+  bool no_put_signal = false;       // +lci_no_put_signal
+  bool put_signal_emulate = false;  // +lci_put_signal_emulate
+  bool put_signal_verbose = false;  // +lci_put_signal_verbose
+  bool have_max_rdv_sends = false;  // +lci_max_rdv_sends given
+  int max_rdv_sends = 0;            // its value
+  int post_tries = 4;               // +lci_post_tries
+  bool send_stats = false;          // +lci_send_stats
+};
+
+// Removes the LCI backend's flags from argv and keeps their values for
+// CommBackendLCI::init. comm_backend::init calls it before it learns the
+// process count; later calls do nothing.
+void parseArgs(char **argv);
+
 // The number of processes in the job, from LCI's process-management bootstrap
-// (LCT's PMI: Slurm's PMI-2, PMIx, LCI's TCP bootstrap, ..., or one process
-// when no launcher serves one), without starting LCI or opening the network.
-// The bootstrap stays open for lci::global_initialize to use, and is closed
-// by closeBootstrap, which CommBackendLCI::exit calls after LCI's finalize.
+// (LCT's PMI), without starting LCI or opening the network. The bootstrap
+// stays open for lci::global_initialize, and closeBootstrap closes it; see
+// doc/internals/comm-backend.md, "Startup".
 int bootstrapNumProcesses();
 void closeBootstrap();
 

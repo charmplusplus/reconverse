@@ -43,14 +43,9 @@ bool usesMpiTransport(char **argv) {
 #endif
 }
 
-// A launcher that started several processes (srun, mpirun, Hydra's mpiexec)
-// when this one runs as a job of one: the processes did not reach each other
-// and run as that many separate copies of the program, each with every PE.
-// That is what srun gives without --mpi=pmi2 where Slurm's default is none,
-// since LCI's own PMI clients need the launcher's PMI-2 or PMI-1 service, and
-// what any launcher gives with a build without a network backend. Running
-// separate copies on purpose (one per task of a job step) is allowed, so
-// this is a warning, from the first process only.
+// Warns, from the launcher's first process, when a launcher started several
+// processes but this one runs as a job of one (doc/internals/comm-backend.md,
+// "Startup"). reason says why it is a job of one.
 static void warnIfLauncherStartedMore(const char *reason) {
   static const char *const kLauncherSizes[][2] = {
       {"SLURM_STEP_NUM_TASKS", "srun"},
@@ -85,13 +80,13 @@ void init(char **argv) {
   if (backend_str_input) {
     backend_str = backend_str_input;
   }
+#ifdef RECONVERSE_ENABLE_COMM_LCI2
+  // Whichever backend runs, and however many processes there are.
+  lci_impl::parseArgs(argv);
+#endif
   if (strcmp(backend_str, "lci") == 0) {
 #ifdef RECONVERSE_ENABLE_COMM_LCI2
-    // A job of one process does not use the network, so LCI is not started:
-    // on a machine with no network LCI can use (no RDMA device, no libfabric
-    // provider) LCI's initialization would abort the run ("No available
-    // network backend found"). A job of several processes still starts LCI,
-    // and still fails there when it has no network.
+    // A job of one process does not start LCI.
     if (lci_impl::bootstrapNumProcesses() == 1) {
       lci_impl::closeBootstrap();
       warnIfLauncherStartedMore(
