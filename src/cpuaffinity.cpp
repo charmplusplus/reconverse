@@ -29,8 +29,8 @@
 #include "hwloc.h"
 
 #ifdef _WIN32
-// MSVC's strtok_s has the POSIX strtok_r signature.
-#define strtok_r strtok_s
+// strtok_r (as strtok_s), memset, and <windows.h> without min/max macros.
+#include "win32_compat.h"
 
 // Windows has no cpu_set_t. The binding itself goes through hwloc; the
 // affinity check below only needs a mask it can OR, count and carry in a
