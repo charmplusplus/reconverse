@@ -197,6 +197,34 @@ The header costs 64 bytes per receive queue and 128 bytes per host PE, about
 
 ## Start-up
 
+Every process on a host calls `CmiMakeIpcManager` the same number of times,
+and the n-th call in each process builds manager n (its key). A setup message
+names the key, and the handler looks the manager up by it, so no process may
+receive a setup message for key n before it has registered manager n. The
+start of setup waits for that, per host and without blocking:
+
+1. Rank 0 of each process registers manager n, then tells the host's first
+   process ("registered n"); the first process counts these per key.
+2. When the first process has registered n itself and has heard from every
+   other process on the host, it sends "start n", with its own pid, to each
+   of them and starts its own bootstrap. Each process starts its bootstrap
+   when "start n" arrives:
+   - shm: the segment names contain the first process's pid, which "start n"
+     carries, so each process maps every segment on the host and is ready.
+   - xpmem: each process sends its segment id to the others, and is ready
+     once it has sent its own and attached every peer's. Readiness waits for
+     its own send, so a process never leaves set-up with "start n" still
+     queued and its peers waiting for its segment id.
+3. The PEs that called `CmiMakeIpcManager` sleep until setup finishes, so a
+   call made from a handler blocks nothing. A process that calls late delays
+   only its own host's pool; one that never calls leaves that host's pool
+   unset, and the PEs waiting for it never wake (under `+ipc`, the start-up
+   deadline aborts the job).
+
+Only processes on one host wait for each other: no job-wide barrier is taken.
+Every setup message for key n follows "start n", so its handler always finds
+manager n.
+
 A peer can map P's segment before P has initialized it, and the segment then
 reads as zeros, which the lists would take for real offsets. The constructor
 of `ipc_shared_` initializes every list and stores `heap` last, with release

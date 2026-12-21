@@ -1923,8 +1923,9 @@ enum CmiIpcAllocStatus {
 // sets up ipc environment
 void CmiIpcInit(char** argv);
 
-// creates an ipc manager, waking the thread when it's done
-// ( this must be called in the same order on all pes! )
+// creates an ipc manager, waking the thread when it's done. Every PE of every
+// process on a host calls it, the same number of times; a host's pool is set
+// up once the last of its processes has called it.
 CmiIpcManager* CmiMakeIpcManager(CthThread th);
 
 // push/pop blocks from the manager's send/recv queue

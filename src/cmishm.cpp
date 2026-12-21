@@ -7,8 +7,8 @@
 // Each process creates one shm segment named after the pid of its host's
 // leader process and its own logical node number, and maps the segment of
 // every other process on the host. The leader's pid is the only thing that
-// cannot be derived locally, so it is broadcast over ordinary Converse
-// messages before any segment is opened.
+// cannot be derived locally; the leader's "start" message carries it
+// (cmishmem.cpp, host-level start of setup).
 #include <cerrno>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -23,21 +23,10 @@
 
 #include <memory>
 
-CpvStaticDeclare(int, num_cbs_recvd);
-CpvStaticDeclare(int, num_cbs_exptd);
-CpvStaticDeclare(int, handle_callback);
-CpvStaticDeclare(int, handle_node_pid);
 CsvStaticDeclare(pid_t, node_pid);
 
 struct ipcManagerShm_;
-static int sendPid_(ipcManagerShm_*);
 static void openAllShared_(ipcManagerShm_*);
-
-struct pid_message_ {
-  char core[CmiMsgHeaderSizeBytes];
-  std::size_t key;
-  pid_t pid;
-};
 
 #define CMI_SHARED_FMT "cmi_pid%lu_node%d_shared_"
 
@@ -151,8 +140,8 @@ static void openAllShared_(ipcManagerShm_* meta) {
   CmiGetPesOnPhysicalNode(thisNode, &pes, &nPes);
   int nSize = CmiMyNodeSize();
   int nProcs = nPes / nSize;
-  // the node pid is known by now (set by sendPid_/nodePidHandler_);
-  // cache it for the destructor's shm_unlink
+  // the node pid is known by now (set by ipcBootstrapShm_); cache it for the
+  // destructor's shm_unlink
   meta->node_pid_val = (std::size_t)CsvAccess(node_pid);
   // for each rank in this physical node:
   for (auto rank = 0; rank < nProcs; rank++) {
@@ -172,112 +161,23 @@ static void openAllShared_(ipcManagerShm_* meta) {
   finishSetup_(meta);
 }
 
-// returns number of processes in node
-static int procBroadcastAndFree_(char* msg, std::size_t size) {
-  int* pes;
-  int nPes;
-  int thisPe = CmiMyPe();
-  int thisNode = CmiPhysicalNodeID(thisPe);
-  CmiGetPesOnPhysicalNode(thisNode, &pes, &nPes);
-  int nSize = CmiMyNodeSize();
-  int nProcs = nPes / nSize;
-  CmiAssert(thisPe == pes[0]);
-
-  CpvAccess(num_cbs_exptd) = nProcs - 1;
-  for (auto rank = 1; rank < nProcs; rank++) {
-    auto& pe = pes[rank * nSize];
-    if (rank == (nProcs - 1)) {
-      CmiSyncSendAndFree(pe, size, msg);
-    } else {
-      CmiSyncSend(pe, size, msg);
-    }
-  }
-
-  // free if we didn't send anything
-  if (nProcs == 1) {
-    CmiFree(msg);
-  }
-
-  return nProcs;
-}
-
-static int sendPid_(ipcManagerShm_* manager) {
-  CsvInitialize(pid_t, node_pid);
-  CsvAccess(node_pid) = getpid();
-
-  auto* pmsg = (pid_message_*)CmiAlloc(sizeof(pid_message_));
-  CmiSetHandler(pmsg, CpvAccess(handle_node_pid));
-  pmsg->key = manager->key;
-  pmsg->pid = CsvAccess(node_pid);
-
-  return procBroadcastAndFree_((char*)pmsg, sizeof(pid_message_));
-}
-
-static void callbackHandler_(void* msg) {
-  int mine = CmiMyPe();
-  int node = CmiPhysicalNodeID(mine);
-  int first = CmiGetFirstPeOnPhysicalNode(node);
-  auto* pmsg = (pid_message_*)msg;
-  int key = pmsg->key;
-
-  if (mine == first) {
-    // if we're still expecting messages:
-    if (++(CpvAccess(num_cbs_recvd)) < CpvAccess(num_cbs_exptd)) {
-      // free this one
-      CmiFree(msg);
-      // and move along
-      return;
-    } else {
-      // otherwise -- tell everyone we're ready!
-      if (CmiMyPe() == 0) printIpcStartupMessage_("pxshm");
-      procBroadcastAndFree_((char*)msg, sizeof(pid_message_));
-    }
-  } else {
-    CmiFree(msg);
-  }
-
-  auto& meta = (CsvAccess(managers_))[(key - 1)];
-  openAllShared_(static_cast<ipcManagerShm_*>(meta.get()));
-  awakenSleepers_();
-}
-
-static void nodePidHandler_(void* msg) {
-  auto* pmsg = (pid_message_*)msg;
-  CsvInitialize(pid_t, node_pid);
-  CsvAccess(node_pid) = pmsg->pid;
-
-  int node = CmiPhysicalNodeID(CmiMyPe());
-  int root = CmiGetFirstPeOnPhysicalNode(node);
-  CmiSetHandler(msg, CpvAccess(handle_callback));
-  CmiSyncSendAndFree(root, sizeof(pid_message_), (char*)msg);
-}
-
-static void ipcInitShm_(char** argv) {
-  CpvInitialize(int, num_cbs_recvd);
-  CpvInitialize(int, num_cbs_exptd);
-  CpvInitialize(int, handle_callback);
-  CpvAccess(handle_callback) = CmiRegisterHandler(callbackHandler_);
-  CpvInitialize(int, handle_node_pid);
-  CpvAccess(handle_node_pid) = CmiRegisterHandler(nodePidHandler_);
-}
-
 // Runs on rank 0 only, with every other rank of this process waiting on the
 // node barrier in CmiMakeIpcManager.
 static CmiIpcManager* ipcMakeManagerShm_(std::size_t key) {
-  CpvAccess(num_cbs_recvd) = CpvAccess(num_cbs_exptd) = 0;
   return new ipcManagerShm_(key);
 }
 
-// Starts the pid exchange. Split from the constructor so the manager is in
-// the registry before any reply can be handled: callbackHandler_ finds it
-// there by key.
-static void ipcBootstrapShm_(CmiIpcManager* base) {
+// Runs on rank 0 when this host starts setting up the pool, with the pid of
+// the host's first process; maps every segment on the host.
+static void ipcBootstrapShm_(CmiIpcManager* base, pid_t leaderPid) {
   auto* meta = static_cast<ipcManagerShm_*>(base);
-  auto firstPe = CmiNodeFirst(CmiMyNode());
-  if (CmiPhysicalRank(firstPe) != 0) return;  // not this host's leader process
-  if (sendPid_(meta) == 1) {
-    // sole process on this host: nobody to hear from, so finish here
-    openAllShared_(meta);
-    awakenSleepers_();
+  CsvAccess(node_pid) = leaderPid;
+  if (CmiMyPe() == 0) {
+    int* pes;
+    int nPes;
+    CmiGetPesOnPhysicalNode(CmiPhysicalNodeID(CmiMyPe()), &pes, &nPes);
+    if (nPes > CmiMyNodeSize()) printIpcStartupMessage_("pxshm");
   }
+  openAllShared_(meta);
+  awakenSleepers_();
 }
