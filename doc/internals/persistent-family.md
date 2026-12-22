@@ -871,7 +871,7 @@ with cxi with EIO. Such transfers are staged through host memory instead
   (`CmiSetRdmaBufferInfo`, the Charm++ zero-copy API and `CkDeviceChannel`;
   a persistent channel) and a get, put or put with signal whose buffer's
   registration was refused. The message names the buffer, the LCI device,
-  LCI's message, the combination (zero-copy x refused registration, P44)
+  LCI's message, the combination (zero-copy x refused registration, P52)
   and the remedy, `+nordma`, which carries zero-copy transfers in messages.
   An active message whose buffer (the runtime's host memory) cannot be
   registered aborts naming message memory, with no remedy, and a message

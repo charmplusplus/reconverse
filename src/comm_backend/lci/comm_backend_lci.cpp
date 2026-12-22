@@ -1494,7 +1494,7 @@ bool CommBackendLCI::ensureRegisteredFor(mr_t mr, const void *rkey,
              what, region->addr, region->size, dev, why);
   CmiAbort("LCI backend: %s: the network refused to register %p (%zu bytes) "
            "on network device %d: %s. A zero-copy buffer has no path through "
-           "host memory here [combo P44]; run with +nordma, which carries "
+           "host memory here [combo P52]; run with +nordma, which carries "
            "zero-copy transfers in messages\n",
            what, region->addr, region->size, dev, why);
 }

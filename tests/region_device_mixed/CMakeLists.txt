@@ -289,7 +289,7 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
     add_test(NAME region_device_mixed_refused_rdma_2proc
       COMMAND sh -c "${_rdm_launcher3} -n 2 $<TARGET_FILE:region_device_mixed> refused_rdma +pe 2 +region_test_refuse_device_reg 0 2>&1; true")
     set_tests_properties(region_device_mixed_refused_rdma_2proc PROPERTIES
-      PASS_REGULAR_EXPRESSION "LCI backend: a buffer exported for one-sided transfers \\(CmiSetRdmaBufferInfo, a persistent channel\\): the network refused to register [0-9a-fx]+ \\(4096 bytes\\) on network device 0: refused for a test \\(setTestRegistrationRefuser\\). A zero-copy buffer has no path through host memory here \\[combo P44\\]. run with \\+nordma"
+      PASS_REGULAR_EXPRESSION "LCI backend: a buffer exported for one-sided transfers \\(CmiSetRdmaBufferInfo, a persistent channel\\): the network refused to register [0-9a-fx]+ \\(4096 bytes\\) on network device 0: refused for a test \\(setTestRegistrationRefuser\\). A zero-copy buffer has no path through host memory here \\[combo P52\\]. run with \\+nordma"
       FAIL_REGULAR_EXPRESSION "${_uncaught}"
       TIMEOUT 60)
   endif()
@@ -301,7 +301,7 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
   add_test(NAME region_device_mixed_refused_real_2proc
     COMMAND sh -c "${_rdm_launcher4} -n 2 $<TARGET_FILE:region_device_mixed> refused_real +pe 2 2>&1; true")
   set_tests_properties(region_device_mixed_refused_real_2proc PROPERTIES
-    PASS_REGULAR_EXPRESSION "LCI backend: a buffer exported for one-sided transfers \\(CmiSetRdmaBufferInfo, a persistent channel\\): the network refused to register [0-9a-fx]+ \\(4096 bytes\\) on network device 0: .*\\[combo P44\\]. run with \\+nordma"
+    PASS_REGULAR_EXPRESSION "LCI backend: a buffer exported for one-sided transfers \\(CmiSetRdmaBufferInfo, a persistent channel\\): the network refused to register [0-9a-fx]+ \\(4096 bytes\\) on network device 0: .*\\[combo P52\\]. run with \\+nordma"
     SKIP_REGULAR_EXPRESSION "refused_real skipped"
     FAIL_REGULAR_EXPRESSION "${_uncaught4}"
     TIMEOUT 60)
