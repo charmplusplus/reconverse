@@ -152,8 +152,7 @@ Slurm's `libpmi` and `libpmi2` also need that Slurm's `libslurm_pmi`.
   installed, and Ethernet through its `tcp` provider. Without libfabric
   (`OFI_ROOT`), the LCI backend is left out.
 
-`LCI_USE_PAPI` and `LCI_OPTIMIZE_FOR_NATIVE` (PAPI counters and
-`-march=native`) are off with or without the option.
+`LCI_OPTIMIZE_FOR_NATIVE` (`-march=native`) is off with or without the option.
 
 A `-D` on the cmake line still sets any of these, for example
 `-DLCI_NETWORK_BACKENDS="ibv;ofi"`, or `-DCMAKE_DISABLE_FIND_PACKAGE_PMIx=OFF`
