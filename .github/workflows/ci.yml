@@ -322,12 +322,16 @@ jobs:
       # CPU affinity with hwloc, which the build above does not have: the
       # Windows code inside RECONVERSE_ENABLE_CPU_AFFINITY is compiled and run
       # only here. hwloc publishes a Windows build for x64 only (no ARM64 zip),
-      # so this is the x64 job. The version is pinned and the download checked
+      # and an x64 libhwloc.lib cannot link into an ARM64 program, so these
+      # three steps run in the x64 entry of the matrix only (matrix.arch x64);
+      # the ARM64 entries (arm64, x64_arm64) build without hwloc as before.
+      # The version is pinned and the download checked
       # against its SHA-256 (hwloc-win64-build-2.13.0.zip from
       # download.open-mpi.org). The zip unpacks to hwloc-win64-build-2.13.0\
       # with include\, lib\libhwloc.lib and bin\libhwloc-15.dll. HWLOC is
       # that directory: FindHWLOC reads it as an install prefix.
       - name: Get hwloc for Windows
+        if: matrix.arch == 'x64'
         run: |
           $ver = '2.13.0'
           $sha = '44309472b04f4a27b3a1ed2d9b70280d773a87604470099a954f90a0c1659df4'
@@ -347,6 +351,7 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root 'bin')
 
       - name: Build with hwloc (CPU affinity)
+        if: matrix.arch == 'x64'
         run: |
           cmake -Bbuild-affinity -GNinja -DCMAKE_BUILD_TYPE=Debug `
               -DRECONVERSE_ENABLE_CPU_AFFINITY=ON `
@@ -359,4 +364,5 @@ jobs:
       # one process, which goes through the hwloc binding of this PR.
       # --no-tests=error: a pattern that matches nothing must not pass.
       - name: Test CPU affinity
+        if: matrix.arch == 'x64'
         run: ctest --test-dir build-affinity --output-on-failure --timeout 120 --no-tests=error -R cpuaffinity
