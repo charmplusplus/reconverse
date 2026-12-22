@@ -111,8 +111,8 @@ one without a message, and a build linked an LCI from another branch.
 Configuring prints one line saying which LCI was chosen, for example
 
 ```
--- LCI: <build>/_deps/lci-src, LCI 2.0.0-dev, fetched at 60e829841181701ef37f34f4f1def0661b9345fe
--- LCI: /opt/lci/lib/cmake/LCI, LCI 2.0.0-dev-14fc08e, installed (named by LCI_ROOT=/opt/lci (environment)), not the pinned commit 60e829841181701ef37f34f4f1def0661b9345fe
+-- LCI: <build>/_deps/lci-src, LCI 2.0.0-dev, fetched at 92c1b70c8f61856f21ad8e5670af6d1cb4a328af
+-- LCI: /opt/lci/lib/cmake/LCI, LCI 2.0.0-dev-14fc08e, installed (named by LCI_ROOT=/opt/lci (environment)), not the pinned commit 92c1b70c8f61856f21ad8e5670af6d1cb4a328af
 ```
 
 An installed LCI is compared with the pin through the commit hash at the end
