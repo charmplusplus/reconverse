@@ -26,12 +26,15 @@
 #include <thread> // std::thread::hardware_concurrency, for the no-hwloc CmiNumCores
 
 #ifdef RECONVERSE_ENABLE_CPU_AFFINITY
+#ifdef _WIN32
+// Ahead of hwloc.h, which includes <windows.h>: this sets NOMINMAX and
+// WIN32_LEAN_AND_MEAN for it. Also gives strtok_r (as strtok_s) and memset.
+#include "win32_compat.h"
+#endif
+
 #include "hwloc.h"
 
 #ifdef _WIN32
-// strtok_r (as strtok_s), memset, and <windows.h> without min/max macros.
-#include "win32_compat.h"
-
 // Windows has no cpu_set_t. The binding itself goes through hwloc; the
 // affinity check below only needs a mask it can OR, count and carry in a
 // message, so give it one: 1024 PUs (glibc's CPU_SETSIZE), filled from hwloc
