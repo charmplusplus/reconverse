@@ -59,6 +59,7 @@ static int CPU_COUNT(const cpu_set_t *s) {
 #include <atomic>
 #include <map>
 #include <queue>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -98,6 +99,28 @@ int CmiNumCores(void)
 {
   // PU count is the intended output here rather than literal cores
   return CmiHwlocTopologyLocal.total_num_pus;
+}
+
+// A cpuset as text, in hwloc's mask format ("0x0000000f") or, with list set,
+// as a list ("0-3"). hwloc_bitmap_asprintf would hand back a string that
+// hwloc allocated, which the caller must free with the C runtime hwloc was
+// built against. On Windows that is not ours: the published hwloc builds are
+// MinGW DLLs that allocate from msvcrt.dll, while MSVC code frees from the
+// UCRT, and in a Debug build the debug heap rejects the foreign block with an
+// assertion dialog that leaves the run hanging. The snprintf forms write into
+// a buffer this side owns, so nothing crosses the runtime boundary.
+static std::string bitmapString(hwloc_const_bitmap_t set, bool list = false)
+{
+  int n = list ? hwloc_bitmap_list_snprintf(nullptr, 0, set)
+               : hwloc_bitmap_snprintf(nullptr, 0, set);
+  if (n < 0) return "?";
+  std::string s((size_t)n + 1, '\0');
+  if (list)
+    hwloc_bitmap_list_snprintf(&s[0], s.size(), set);
+  else
+    hwloc_bitmap_snprintf(&s[0], s.size(), set);
+  s.resize((size_t)n);
+  return s;
 }
 
 static int search_pemap(char *pecoremap, int pe)
@@ -211,10 +234,8 @@ int CmiPrintCPUAffinity(void) {
     return -1;
   }
 
-  char *str;
-  hwloc_bitmap_asprintf(&str, cpuset);
-  CmiPrintf("[%d] thread CPU affinity mask is %s\n", CmiMyPe(), str);
-  free(str);
+  CmiPrintf("[%d] thread CPU affinity mask is %s\n", CmiMyPe(),
+            bitmapString(cpuset).c_str());
   hwloc_bitmap_free(cpuset);
   return 0;
 
@@ -380,11 +401,9 @@ static int set_process_affinity(hwloc_cpuset_t cpuset)
 {
   if (hwloc_set_cpubind(topology, cpuset, HWLOC_CPUBIND_PROCESS|HWLOC_CPUBIND_STRICT))
   {
-    char *str;
     int error = errno;
-    hwloc_bitmap_asprintf(&str, cpuset);
-    CmiPrintf("HWLOC> Couldn't bind to cpuset %s: %s\n", str, strerror(error));
-    free(str);
+    CmiPrintf("HWLOC> Couldn't bind to cpuset %s: %s\n",
+              bitmapString(cpuset).c_str(), strerror(error));
     return -1;
   }
   return 0;
@@ -395,11 +414,9 @@ static int set_thread_affinity(hwloc_cpuset_t cpuset)
 {
   if (hwloc_set_cpubind(topology, cpuset, HWLOC_CPUBIND_THREAD|HWLOC_CPUBIND_STRICT))
   {
-    char *str;
     int error = errno;
-    hwloc_bitmap_asprintf(&str, cpuset);
-    CmiPrintf("HWLOC> Couldn't bind to cpuset %s: %s\n", str, strerror(error));
-    free(str);
+    CmiPrintf("HWLOC> Couldn't bind to cpuset %s: %s\n",
+              bitmapString(cpuset).c_str(), strerror(error));
     return -1;
   }
   return 0;
@@ -706,8 +723,8 @@ static int set_auto_affinity(void)
     // the same CPUs; +showcpuaffinity shows where every PE went.
     if (CmiMyPe() == 0)
     {
-      char *str;
-      hwloc_bitmap_list_asprintf(&str, start_binding);
+      const std::string cpus = bitmapString(start_binding, true);
+      const char *str = cpus.c_str();
       if (use_start_binding && processes == 1)
         CmiPrintf("Reconverse> +setcpuaffinity: process 0 was started on CPUs %s (%d core(s)), and "
                   "its PEs are placed within them\n",
@@ -727,7 +744,6 @@ static int set_auto_affinity(void)
                   "started on the same %d core(s) (CPUs %s), fewer than their %d PEs, so their PEs "
                   "are placed as if they were not bound. (+pemap places PEs on given CPUs.)\n",
                   processes - 1, cores, str, group_pes);
-      free(str);
     }
   }
 
