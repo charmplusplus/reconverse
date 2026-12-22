@@ -245,6 +245,13 @@ CmiStartFn mymain(int argc, char **argv) {
               CmiNumPartitions(), CmiNumNodes(), CmiNumPes(),
               CmiNumNodesGlobal(), CmiNumPesGlobal());
 
+  // One line per process, which the +stdout test looks for in the file of
+  // the process's own partition.
+  if (CmiMyRank() == 0)
+    CmiPrintf("Partition %d of %d: process %d (global %d) started\n",
+              CmiMyPartition(), CmiNumPartitions(), CmiMyNode(),
+              CmiMyNodeGlobal());
+
   CmiNodeBarrier();
 
   for (int pe = 0; pe < CmiNumPes(); pe++)
