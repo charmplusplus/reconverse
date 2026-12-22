@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -191,21 +192,31 @@ struct DeviceReg {
   uint64_t allocation;
   comm_backend::mr_t mr;
   int users;        // CmiSetRdmaBufferInfo calls without their CmiDeregisterMem
-  uint64_t lastUse;
   bool listed;      // in deviceRegs; otherwise it goes with its last user
+  std::list<DeviceReg *>::iterator idlePos; // listed with no users
 };
+using DeviceRegKey = std::pair<uintptr_t, int>;
 std::mutex deviceRegLock; // all of these
-std::map<std::pair<uintptr_t, int>, DeviceReg *> deviceRegs;
+std::map<DeviceRegKey, DeviceReg *> deviceRegs;
 std::unordered_map<comm_backend::mr_t, DeviceReg *> deviceRegOf;
-uint64_t deviceRegClock = 0;
+std::list<DeviceReg *> deviceRegIdle; // least recently used last
+DeviceRegKey deviceRegCursor{0, 0};   // the last entry checked for a free
 int deviceRegMax = 1024; // +nocopy_device_reg_cache
 std::atomic<long> deviceRegsMade{0};
+std::atomic<long> deviceRegsLive{0}; // entries not yet deregistered
+// Listed entries a miss checks for a freed allocation.
+constexpr int kDeviceRegChecks = 4;
+
+DeviceRegKey deviceRegKey(const DeviceReg *e) {
+  return {(uintptr_t)e->ptr, e->size};
+}
 
 // Under deviceRegLock. dead collects what the caller deregisters after it.
 void deviceRegUnlist(DeviceReg *e, std::vector<DeviceReg *> &dead) {
-  deviceRegs.erase({(uintptr_t)e->ptr, e->size});
+  deviceRegs.erase(deviceRegKey(e));
   e->listed = false;
   if (e->users == 0) {
+    deviceRegIdle.erase(e->idlePos);
     deviceRegOf.erase(e->mr);
     dead.push_back(e);
   }
@@ -215,7 +226,34 @@ void deviceRegFree(const std::vector<DeviceReg *> &dead) {
   for (DeviceReg *e : dead) {
     comm_backend::deregisterMemory(e->mr);
     delete e;
+    deviceRegsLive.fetch_sub(1, std::memory_order_release);
   }
+}
+
+// Under deviceRegLock: a use of e, if it is the allocation's entry.
+bool deviceRegUse(DeviceReg *e, uint64_t allocation, comm_backend::mr_t *mr) {
+  if (e == nullptr || e->allocation != allocation) return false;
+  if (e->users++ == 0) deviceRegIdle.erase(e->idlePos);
+  *mr = e->mr;
+  return true;
+}
+
+struct DeviceRegCheck {
+  DeviceRegKey key;
+  uint64_t allocation;
+};
+
+// Under deviceRegLock: up to kDeviceRegChecks listed entries after the cursor,
+// in turn.
+int deviceRegPickChecks(DeviceRegCheck *out) {
+  int n = 0;
+  auto it = deviceRegs.upper_bound(deviceRegCursor);
+  for (; n < kDeviceRegChecks && n < (int)deviceRegs.size(); ++it) {
+    if (it == deviceRegs.end()) it = deviceRegs.begin();
+    deviceRegCursor = it->first;
+    out[n++] = {it->first, it->second->allocation};
+  }
+  return n;
 }
 
 // The registration of the device buffer [ptr, ptr + size), or MR_NULL where
@@ -228,44 +266,58 @@ comm_backend::mr_t deviceRegAcquire(const void *ptr, int size) {
       size <= 0 ||
       ops->pointerDevice(ptr) < 0 || ops->allocationId(ptr, &allocation) != 0)
     return comm_backend::MR_NULL;
+  const DeviceRegKey key{(uintptr_t)ptr, size};
   std::vector<DeviceReg *> dead;
   comm_backend::mr_t mr = comm_backend::MR_NULL;
+  DeviceRegCheck checks[kDeviceRegChecks];
+  int nchecks = 0;
   {
     std::lock_guard<std::mutex> lock(deviceRegLock);
-    auto it = deviceRegs.find({(uintptr_t)ptr, size});
+    auto it = deviceRegs.find(key);
     DeviceReg *e = it == deviceRegs.end() ? nullptr : it->second;
     if (e != nullptr && e->allocation != allocation) {
       deviceRegUnlist(e, dead); // freed, and its address given out again
       e = nullptr;
     }
-    if (e == nullptr) {
-      // A registration keeps the memory of a freed allocation in use.
-      for (auto o = deviceRegs.begin(); o != deviceRegs.end();) {
-        DeviceReg *old = (o++)->second;
-        uint64_t now = 0;
-        if (ops->allocationId(old->ptr, &now) != 0 || now != old->allocation)
-          deviceRegUnlist(old, dead);
-      }
-      if ((int)deviceRegs.size() >= deviceRegMax) {
-        DeviceReg *lru = nullptr;
-        for (auto &kv : deviceRegs)
-          if (kv.second->users == 0 &&
-              (lru == nullptr || kv.second->lastUse < lru->lastUse))
-            lru = kv.second;
-        if (lru != nullptr) deviceRegUnlist(lru, dead);
-      }
+    if (!deviceRegUse(e, allocation, &mr))
+      nchecks = deviceRegPickChecks(checks);
+  }
+  if (mr == comm_backend::MR_NULL) {
+    // A miss. A registration can keep the memory of a freed allocation in
+    // use, so it checks a few other entries, without the lock.
+    int nfreed = 0;
+    for (int i = 0; i < nchecks; i++) {
+      uint64_t now = 0;
+      if (ops->allocationId((const void *)checks[i].key.first, &now) != 0 ||
+          now != checks[i].allocation)
+        checks[nfreed++] = checks[i];
+    }
+    std::lock_guard<std::mutex> lock(deviceRegLock);
+    for (int i = 0; i < nfreed; i++) {
+      auto o = deviceRegs.find(checks[i].key);
+      if (o != deviceRegs.end() &&
+          o->second->allocation == checks[i].allocation)
+        deviceRegUnlist(o->second, dead);
+    }
+    auto it = deviceRegs.find(key);
+    DeviceReg *e = it == deviceRegs.end() ? nullptr : it->second;
+    if (e != nullptr && e->allocation != allocation) {
+      deviceRegUnlist(e, dead);
+      e = nullptr;
+    }
+    if (!deviceRegUse(e, allocation, &mr)) { // not made by another thread since
+      if ((int)deviceRegs.size() >= deviceRegMax && !deviceRegIdle.empty())
+        deviceRegUnlist(deviceRegIdle.back(), dead);
       if ((int)deviceRegs.size() < deviceRegMax) {
         e = new DeviceReg{ptr, size, allocation,
-                          comm_backend::registerMemory((void *)ptr, size), 0, 0, true};
-        deviceRegs[{(uintptr_t)ptr, size}] = e;
+                          comm_backend::registerMemory((void *)ptr, size), 1,
+                          true, deviceRegIdle.end()};
+        deviceRegs[key] = e;
         deviceRegOf[e->mr] = e;
+        deviceRegsLive.fetch_add(1, std::memory_order_relaxed);
         deviceRegsMade.fetch_add(1, std::memory_order_relaxed);
+        mr = e->mr;
       }
-    }
-    if (e != nullptr) {
-      e->users++;
-      e->lastUse = ++deviceRegClock;
-      mr = e->mr;
     }
   }
   deviceRegFree(dead);
@@ -274,15 +326,22 @@ comm_backend::mr_t deviceRegAcquire(const void *ptr, int size) {
 
 // False if mr is not one of the cache's.
 bool deviceRegRelease(comm_backend::mr_t mr) {
+  // An mr of the cache is an entry not yet deregistered: none, none of ours.
+  if (deviceRegsLive.load(std::memory_order_acquire) == 0) return false;
   std::vector<DeviceReg *> dead;
   {
     std::lock_guard<std::mutex> lock(deviceRegLock);
     auto it = deviceRegOf.find(mr);
     if (it == deviceRegOf.end()) return false;
     DeviceReg *e = it->second;
-    if (--e->users == 0 && !e->listed) {
-      deviceRegOf.erase(it);
-      dead.push_back(e);
+    if (--e->users == 0) {
+      if (e->listed) {
+        deviceRegIdle.push_front(e);
+        e->idlePos = deviceRegIdle.begin();
+      } else {
+        deviceRegOf.erase(it);
+        dead.push_back(e);
+      }
     }
   }
   deviceRegFree(dead);
@@ -1090,6 +1149,10 @@ long CmiRegisteredBuffers(void) {
 
 long CmiDeviceRegistrationsMade(void) {
   return deviceRegsMade.load(std::memory_order_relaxed);
+}
+
+long CmiDeviceRegistrationsHeld(void) {
+  return deviceRegsLive.load(std::memory_order_relaxed);
 }
 
 /* De-register registered memory for pointer */

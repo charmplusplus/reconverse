@@ -163,6 +163,9 @@ long CmiRegisteredBuffers(void);
 // memory was freed and allocated anew. For tests and diagnostics.
 long CmiDeviceRegistrationsMade(void);
 
+// Of those, the ones not yet deregistered. For tests and diagnostics.
+long CmiDeviceRegistrationsHeld(void);
+
 // Ask the PE that owns the other side's buffer to deregister it and invoke its
 // callback: Charm++ calls this from its Direct API acknowledgement handler for
 // the buffer whose deregMode is CMK_BUFFER_DEREG. If ncpyOpInfo->freeMe is

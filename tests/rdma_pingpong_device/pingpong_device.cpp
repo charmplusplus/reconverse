@@ -6,7 +6,11 @@
  * or under +nordma the copy-based path, which carries the data in a message.
  *
  * With -check, each get's destination is compared with the source PE's fill
- * byte, and refilled with this PE's own before the other PE's get.
+ * byte, and refilled with this PE's own before the other PE's get. The fill
+ * byte depends on the round (one per size, each with a new allocation), so a
+ * registration of an earlier round's freed allocation shows as wrong bytes;
+ * PE 0 prints how many new allocations were at the address of the one just
+ * freed, the case where such a registration could be used.
  *
  * Build with -DRECONVERSE_ENABLE_CUDA=ON or -DRECONVERSE_ENABLE_HIP=ON.
  */
@@ -50,6 +54,8 @@ CpvDeclare(int, currentCycle);
 CpvDeclare(bool, checkData);
 
 CpvDeclare(void *, deviceBuf);   // raw device allocation (owned by this PE)
+CpvDeclare(int, round);          // allocations made so far
+CpvDeclare(int, sameAddress);    // of them, at the address of the one freed
 CpvDeclare(CmiNcpyBuffer, localBuf);
 CpvDeclare(CmiNcpyBuffer, remoteBuf);
 CpvStaticDeclare(double, startTime);
@@ -64,7 +70,9 @@ CpvDeclare(int, exitBenchmarkHIdx);
 void setupRMABuf();
 
 // The byte a PE's buffer holds before the other PE gets from it.
-static unsigned char fillByte(int pe) { return (unsigned char)(0xA0 + pe); }
+static unsigned char fillByte(int pe) {
+  return (unsigned char)(0xA0 + pe + 2 * CpvAccess(round));
+}
 
 void startRing() {
   CmiAssert(CmiMyPe() == 0);
@@ -73,6 +81,7 @@ void startRing() {
 
 void setupRMABuf() {
   // Release the previous device buffer if one exists
+  void *freed = CpvAccess(deviceBuf);
   if (CpvAccess(deviceBuf) != nullptr) {
     CpvAccess(localBuf).deregisterMem();
     GPU_FREE(CpvAccess(deviceBuf));
@@ -84,6 +93,8 @@ void setupRMABuf() {
   // complete before the other PE can read the buffer.
   void *dbuf = nullptr;
   GPU_MALLOC(&dbuf, CpvAccess(msgSize));
+  CpvAccess(round)++;
+  if (freed != nullptr && dbuf == freed) CpvAccess(sameAddress)++;
   GPU_MEMSET(dbuf, fillByte(CmiMyPe()), CpvAccess(msgSize));
   GPU_SYNC();
   CpvAccess(deviceBuf) = dbuf;
@@ -219,6 +230,9 @@ void endRing() {
     CpvAccess(msgSize) *= CpvAccess(factor);
     startRing();
   } else {
+    CmiPrintf("[GPU] %d of %d new allocations on PE 0 were at the address of "
+              "the one just freed\n", CpvAccess(sameAddress),
+              CpvAccess(round) - 1);
     exitBenchmark();
   }
 }
@@ -247,6 +261,10 @@ CmiStartFn mymain(int argc, char *argv[]) {
   CpvInitialize(double, endTime);
 
   CpvAccess(deviceBuf) = nullptr;
+  CpvInitialize(int, round);
+  CpvInitialize(int, sameAddress);
+  CpvAccess(round) = 0;
+  CpvAccess(sameAddress) = 0;
 
   CpvInitialize(int, setRemoteBufHIdx);
   CpvAccess(setRemoteBufHIdx) =
