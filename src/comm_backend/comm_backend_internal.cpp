@@ -1,4 +1,5 @@
 #include "comm_backend/comm_backend_internal.h"
+#include "converse_internal.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -92,6 +93,10 @@ void init(char **argv) {
       warnIfLauncherStartedMore(
           "no PMI service reached it; with srun, use srun --mpi=pmi2");
       return;
+    }
+    if (!lci_impl::prepareLockedMemory()) {
+      lci_impl::closeBootstrap();
+      CmiStartupExit();
     }
     gCommBackend = new lci_impl::CommBackendLCI();
 #else

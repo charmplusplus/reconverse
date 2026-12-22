@@ -4,7 +4,13 @@
 #include "comm_backend/lci/comm_backend_lci.h"
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <strings.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -340,6 +346,20 @@ void CommBackendLCI::free(void *msg)
 static Args g_args;
 static bool g_args_parsed = false;
 
+// The total packet number is kept at least twice the total preposted
+// receives, with at least 1024 preposted receives per device; the number of
+// packets grows if needed.
+static void adjustPacketCounts(int num_devices, size_t &npackets,
+                               size_t &net_max_recvs) {
+  if (net_max_recvs * num_devices > npackets / 2) {
+    net_max_recvs = npackets / 2 / num_devices;
+    if (net_max_recvs < 1024) {
+      net_max_recvs = 1024;
+      npackets = 1024 * num_devices * 2;
+    }
+  }
+}
+
 void parseArgs(char **argv) {
   if (g_args_parsed) return;
   g_args_parsed = true;
@@ -428,15 +448,7 @@ void CommBackendLCI::init(char **argv) {
   if (g_attr.backend == lci::attr_backend_t::ofi && g_attr.use_reg_cache &&
       getenv("LCI_ATTR_USE_REG_CACHE") == nullptr)
     g_attr.use_reg_cache = false;
-  // We will make sure the total packet number is always at least twice as large as the total preposted receives.
-  // We also set a minimum of 1024 preposted receives per device and increase the total number of packets if needed.
-  if (g_attr.net_max_recvs * num_devices > g_attr.npackets / 2) {
-    g_attr.net_max_recvs = g_attr.npackets / 2 / num_devices;
-    if (g_attr.net_max_recvs < 1024) {
-      g_attr.net_max_recvs = 1024;
-      g_attr.npackets = 1024 * num_devices * 2;
-    }
-  }
+  adjustPacketCounts(num_devices, g_attr.npackets, g_attr.net_max_recvs);
   // SMP mode has multiple PE threads per node sharing one device. The CXI
   // provider is not thread-safe without FI_THREAD_SAFE, so enable LCI's
   // built-in per-device trylock for all OFI operations.
@@ -728,6 +740,116 @@ void closeBootstrap() {
   g_bootstrap_open = false;
   LCT_pmi_finalize();
   LCT_fina();
+}
+
+// True if the host has an RDMA device (InfiniBand or RoCE).
+static bool hostHasRdmaDevice() {
+  DIR *d = opendir("/sys/class/infiniband");
+  if (d == nullptr) return false;
+  bool found = false;
+  for (struct dirent *e; !found && (e = readdir(d)) != nullptr;)
+    found = e->d_name[0] != '.';
+  closedir(d);
+  return found;
+}
+
+// An LCI attribute from the environment, as LCI reads it, or def.
+static size_t lciAttrFromEnv(const char *name, size_t def) {
+  const char *v = getenv(name);
+  return v != nullptr ? (size_t)atoi(v) : def;
+}
+
+// The memory LCI registers for its packets: the packet pool, on every device.
+static unsigned long long packetMemoryBytes() {
+  size_t npackets = lciAttrFromEnv("LCI_ATTR_NPACKETS", LCI_PACKET_NUM_DEFAULT);
+  size_t max_recvs =
+      lciAttrFromEnv("LCI_ATTR_NET_MAX_RECVS", LCI_BACKEND_MAX_RECVS_DEFAULT);
+  size_t packet_size =
+      lciAttrFromEnv("LCI_ATTR_PACKET_SIZE", LCI_PACKET_SIZE_DEFAULT);
+  adjustPacketCounts(g_args.ndevices, npackets, max_recvs);
+  return (unsigned long long)npackets * packet_size * g_args.ndevices;
+}
+
+bool prepareLockedMemory() {
+  struct rlimit rl;
+  bool have = getrlimit(RLIMIT_MEMLOCK, &rl) == 0;
+  if (have && rl.rlim_cur != rl.rlim_max) {
+    rl.rlim_cur = rl.rlim_max;
+    setrlimit(RLIMIT_MEMLOCK, &rl);
+  }
+  const unsigned long long needed = packetMemoryBytes();
+  bool low = have && rl.rlim_max != RLIM_INFINITY && rl.rlim_max < needed &&
+             hostHasRdmaDevice();
+  // Every process publishes "-", or "<hard limit in KB>:<host name>", and
+  // reads every other's.
+  int rank = LCT_pmi_get_rank(), size = LCT_pmi_get_size();
+  char key[LCT_PMI_STRING_LIMIT + 1], value[LCT_PMI_STRING_LIMIT + 1];
+  char host[64] = "?";
+  gethostname(host, sizeof(host) - 1);
+  snprintf(key, sizeof(key), "reconverse_memlock_%d", rank);
+  if (low)
+    snprintf(value, sizeof(value), "%lu:%s",
+             (unsigned long)(rl.rlim_max / 1024), host);
+  else
+    snprintf(value, sizeof(value), "-");
+  LCT_pmi_publish(key, value);
+  LCT_pmi_barrier();
+  int nlow = 0;
+  char first[LCT_PMI_STRING_LIMIT + 1] = "";
+  for (int r = 0; r < size; r++) {
+    snprintf(key, sizeof(key), "reconverse_memlock_%d", r);
+    LCT_pmi_getname(r, key, value);
+    if (strcmp(value, "-") == 0) continue;
+    if (nlow++ == 0) snprintf(first, sizeof(first), "%s", value);
+  }
+  if (nlow == 0) return true;
+  unsigned long kb = 0;
+  char where[LCT_PMI_STRING_LIMIT + 1] = "?";
+  sscanf(first, "%lu:%255s", &kb, where);
+  const char *backend = getenv("LCI_ATTR_BACKEND");
+#ifdef LCI_BACKEND_ENABLE_OFI
+  bool ofi = backend == nullptr || strcasecmp(backend, "ofi") == 0;
+#else
+  bool ofi = false;
+#endif
+  if (!ofi) {
+    if (rank == 0)
+      CmiError(
+          "Reconverse> Error: %d of %d processes may lock at most %lu KB of "
+          "memory (ulimit -l; first on %s), and LCI registers %llu KB for its "
+          "packets over InfiniBand or RoCE. %s, so there is no TCP to fall "
+          "back to. Raise the hard limit, e.g. to unlimited by memlock in "
+          "/etc/security/limits.d for processes started over ssh.\n",
+          nlow, size, kb, where, needed / 1024,
+          backend != nullptr ? "LCI_ATTR_BACKEND selects LCI's ibv backend"
+                             : "This build's LCI has no ofi backend");
+    return false;
+  }
+  // Every process uses LCI's ofi backend; a set FI_PROVIDER is the user's
+  // choice of provider.
+  if (backend == nullptr) setenv("LCI_ATTR_BACKEND", "ofi", 1);
+  const char *provider = getenv("FI_PROVIDER");
+  if (provider == nullptr) setenv("FI_PROVIDER", "tcp", 1);
+  if (rank == 0 && provider != nullptr)
+    fprintf(stderr,
+            "Reconverse> Warning: %d of %d processes may lock at most %lu KB "
+            "of memory (ulimit -l; first on %s), less than the %llu KB LCI "
+            "registers for its packets over InfiniBand or RoCE. LCI runs over "
+            "libfabric (LCI_ATTR_BACKEND=ofi) with the provider FI_PROVIDER=%s "
+            "names; one that registers memory will fail.\n",
+            nlow, size, kb, where, needed / 1024, provider);
+  else if (rank == 0)
+    fprintf(stderr,
+            "Reconverse> Warning: %d of %d processes may lock at most %lu KB "
+            "of memory (ulimit -l; first on %s), less than the %llu KB LCI "
+            "registers for its packets over InfiniBand or RoCE, so LCI runs "
+            "over libfabric's tcp provider (LCI_ATTR_BACKEND=ofi, "
+            "FI_PROVIDER=tcp). For InfiniBand, raise the hard limit, e.g. to "
+            "unlimited by memlock in /etc/security/limits.d for processes "
+            "started over ssh. Set FI_PROVIDER to choose the provider "
+            "yourself.\n",
+            nlow, size, kb, where, needed / 1024);
+  return true;
 }
 
 AmHandler CommBackendLCI::registerAmHandler(CompHandler handler) {

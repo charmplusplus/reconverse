@@ -273,6 +273,14 @@ void parseArgs(char **argv);
 int bootstrapNumProcesses();
 void closeBootstrap();
 
+// For a job of several processes, before LCI starts: raises the soft
+// locked-memory limit to the hard limit, and if any process of the job is on
+// a host with an RDMA device and a hard limit below what LCI registers, runs
+// LCI over libfabric's tcp provider in every process, or returns false when
+// this LCI cannot. Collective over the bootstrap bootstrapNumProcesses opened;
+// see doc/internals/comm-backend.md, "Locked memory".
+bool prepareLockedMemory();
+
 } // namespace lci_impl
 } // namespace comm_backend
 
