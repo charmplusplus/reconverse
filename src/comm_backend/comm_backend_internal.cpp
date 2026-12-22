@@ -337,11 +337,11 @@ mr_t registerMemory(void *addr, size_t size) {
   return gCommBackend->registerMemory(addr, size);
 }
 
-size_t getRMR(mr_t mr, void *addr, size_t size) {
+size_t getRMR(mr_t mr, const void *base, void *addr, size_t size) {
   if (gCommBackend == nullptr) {
     return 0;
   }
-  return gCommBackend->getRMR(mr, addr, size);
+  return gCommBackend->getRMR(mr, base, addr, size);
 }
 
 void deregisterMemory(mr_t mr) {

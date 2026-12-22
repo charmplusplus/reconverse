@@ -183,25 +183,30 @@ static void putDoneHandler(ConverseRdmaMsg *doneMsg) {
 }
 
 // The registrations of device buffers, kept between transfers. An entry
-// belongs to one allocation, by its id, which is checked at every use
+// registers one whole allocation, and is checked by its id at every use
 // (doc/internals/rdma.md, "Registrations of device buffers").
 namespace {
 struct DeviceReg {
-  const void *ptr;
-  int size;
-  uint64_t allocation;
-  comm_backend::mr_t mr;
-  int users;        // CmiSetRdmaBufferInfo calls without their CmiDeregisterMem
-  bool listed;      // in deviceRegs; otherwise it goes with its last user
+  // the allocation, or for one over +nocopy_device_reg_whole_max_mb the
+  // buffer: [base, base + bytes)
+  uintptr_t base = 0;
+  size_t bytes = 0;
+  uint64_t allocation = 0;
+  comm_backend::mr_t mr = comm_backend::MR_NULL;
+  int users = 0; // CmiSetRdmaBufferInfo calls without their CmiDeregisterMem
+  bool listed = true; // in deviceRegs; otherwise it goes with its last user
   std::list<DeviceReg *>::iterator idlePos; // listed with no users
+  // set by the call that made it once its getRMR returned; until then other
+  // calls register their own buffers
+  std::atomic<bool> ready{false};
 };
-using DeviceRegKey = std::pair<uintptr_t, int>;
-std::mutex deviceRegLock; // all of these
-std::map<DeviceRegKey, DeviceReg *> deviceRegs;
+std::mutex deviceRegLock; // all of these but ready
+std::map<uintptr_t, DeviceReg *> deviceRegs; // by base; they do not overlap
 std::unordered_map<comm_backend::mr_t, DeviceReg *> deviceRegOf;
 std::list<DeviceReg *> deviceRegIdle; // least recently used last
-DeviceRegKey deviceRegCursor{0, 0};   // the last entry checked for a free
+uintptr_t deviceRegCursor = 0;        // the last entry checked for a free
 int deviceRegMax = 1024; // +nocopy_device_reg_cache
+int deviceRegWholeMaxMb = 2048; // +nocopy_device_reg_whole_max_mb
 std::atomic<long> deviceRegsMade{0};
 std::atomic<long> deviceRegsLive{0}; // entries not yet deregistered
 // Listed entries a miss checks for a freed allocation, whose memory stays in
@@ -209,13 +214,9 @@ std::atomic<long> deviceRegsLive{0}; // entries not yet deregistered
 // all (tests/rdma_device_reg_cache_freed knows the number).
 constexpr int kDeviceRegChecks = 128;
 
-DeviceRegKey deviceRegKey(const DeviceReg *e) {
-  return {(uintptr_t)e->ptr, e->size};
-}
-
 // Under deviceRegLock. dead collects what the caller deregisters after it.
 void deviceRegUnlist(DeviceReg *e, std::vector<DeviceReg *> &dead) {
-  deviceRegs.erase(deviceRegKey(e));
+  deviceRegs.erase(e->base);
   e->listed = false;
   if (e->users == 0) {
     deviceRegIdle.erase(e->idlePos);
@@ -232,16 +233,29 @@ void deviceRegFree(const std::vector<DeviceReg *> &dead) {
   }
 }
 
-// Under deviceRegLock: a use of e, if it is the allocation's entry.
-bool deviceRegUse(DeviceReg *e, uint64_t allocation, comm_backend::mr_t *mr) {
-  if (e == nullptr || e->allocation != allocation) return false;
+// Under deviceRegLock: the entry whose range holds p, or nullptr.
+DeviceReg *deviceRegAt(uintptr_t p) {
+  auto it = deviceRegs.upper_bound(p);
+  if (it == deviceRegs.begin()) return nullptr;
+  DeviceReg *e = std::prev(it)->second;
+  return p - e->base < e->bytes ? e : nullptr;
+}
+
+// Whether e, whose range holds p, covers [p, p + size).
+bool deviceRegCovers(const DeviceReg *e, uintptr_t p, int size) {
+  return (size_t)size <= e->bytes - (p - e->base);
+}
+
+// Under deviceRegLock: a use of e, which covers the buffer; *mr stays MR_NULL
+// where e is not ready yet and the caller registers its own buffer.
+void deviceRegUse(DeviceReg *e, comm_backend::mr_t *mr) {
+  if (!e->ready.load(std::memory_order_acquire)) return;
   if (e->users++ == 0) deviceRegIdle.erase(e->idlePos);
   *mr = e->mr;
-  return true;
 }
 
 struct DeviceRegCheck {
-  DeviceRegKey key;
+  uintptr_t base;
   uint64_t allocation;
 };
 
@@ -258,72 +272,110 @@ int deviceRegPickChecks(DeviceRegCheck *out) {
   return n;
 }
 
-// The registration of the device buffer [ptr, ptr + size), or MR_NULL where
-// the caller has to make one of its own: for host memory, or a full cache.
-comm_backend::mr_t deviceRegAcquire(const void *ptr, int size) {
+// The registration of an allocation that holds the device buffer
+// [ptr, ptr + size), or of the buffer alone where the allocation is over
+// +nocopy_device_reg_whole_max_mb; or MR_NULL where the caller has to make
+// one of its own: for host memory, a table without allocationBase, an entry
+// not ready yet, or a full cache. *made is the entry when this call made it:
+// the caller calls deviceRegReady once its getRMR returned.
+comm_backend::mr_t deviceRegAcquire(const void *ptr, int size,
+                                    DeviceReg **made) {
+  *made = nullptr;
   const CmiDeviceOps *ops = cmi_region::deviceOps();
   if (ops == nullptr) ops = CmiDeviceOpsNative();
   uint64_t allocation = 0;
-  if (ops == nullptr || ops->allocationId == nullptr || deviceRegMax == 0 ||
-      size <= 0 ||
+  if (ops == nullptr || ops->allocationId == nullptr ||
+      ops->allocationBase == nullptr || deviceRegMax == 0 || size <= 0 ||
       ops->pointerDevice(ptr) < 0 || ops->allocationId(ptr, &allocation) != 0)
     return comm_backend::MR_NULL;
-  const DeviceRegKey key{(uintptr_t)ptr, size};
+  const uintptr_t p = (uintptr_t)ptr;
   std::vector<DeviceReg *> dead;
   comm_backend::mr_t mr = comm_backend::MR_NULL;
   DeviceRegCheck checks[kDeviceRegChecks];
   int nchecks = 0;
+  bool miss;
   {
     std::lock_guard<std::mutex> lock(deviceRegLock);
-    auto it = deviceRegs.find(key);
-    DeviceReg *e = it == deviceRegs.end() ? nullptr : it->second;
+    DeviceReg *e = deviceRegAt(p);
     if (e != nullptr && e->allocation != allocation) {
       deviceRegUnlist(e, dead); // freed, and its address given out again
       e = nullptr;
     }
-    if (!deviceRegUse(e, allocation, &mr))
+    // a buffer-sized entry may hold p and not cover the buffer
+    miss = e == nullptr || !deviceRegCovers(e, p, size);
+    if (miss)
       nchecks = deviceRegPickChecks(checks);
+    else
+      deviceRegUse(e, &mr);
   }
-  if (mr == comm_backend::MR_NULL) {
-    // A miss. A registration can keep the memory of a freed allocation in
-    // use, so it checks up to kDeviceRegChecks entries, without the lock.
+  if (miss) {
+    // A registration can keep the memory of a freed allocation in use, so a
+    // miss checks up to kDeviceRegChecks entries, without the lock.
     int nfreed = 0;
     for (int i = 0; i < nchecks; i++) {
       uint64_t now = 0;
-      if (ops->allocationId((const void *)checks[i].key.first, &now) != 0 ||
+      if (ops->allocationId((const void *)checks[i].base, &now) != 0 ||
           now != checks[i].allocation)
         checks[nfreed++] = checks[i];
     }
-    std::lock_guard<std::mutex> lock(deviceRegLock);
-    for (int i = 0; i < nfreed; i++) {
-      auto o = deviceRegs.find(checks[i].key);
-      if (o != deviceRegs.end() &&
-          o->second->allocation == checks[i].allocation)
-        deviceRegUnlist(o->second, dead);
+    uintptr_t base = 0;
+    size_t bytes = 0;
+    bool insert = ops->allocationBase(ptr, &base, &bytes) == 0 &&
+                  p >= base && p - base < bytes &&
+                  (size_t)size <= bytes - (p - base);
+    if (bytes > ((size_t)deviceRegWholeMaxMb << 20)) { // the buffer alone
+      base = p;
+      bytes = (size_t)size;
     }
-    auto it = deviceRegs.find(key);
-    DeviceReg *e = it == deviceRegs.end() ? nullptr : it->second;
-    if (e != nullptr && e->allocation != allocation) {
-      deviceRegUnlist(e, dead);
-      e = nullptr;
-    }
-    if (!deviceRegUse(e, allocation, &mr)) { // not made by another thread since
-      if ((int)deviceRegs.size() >= deviceRegMax && !deviceRegIdle.empty())
-        deviceRegUnlist(deviceRegIdle.back(), dead);
-      if ((int)deviceRegs.size() < deviceRegMax) {
-        e = new DeviceReg{ptr, size, allocation,
-                          comm_backend::registerMemory((void *)ptr, size), 1,
-                          true, deviceRegIdle.end()};
-        deviceRegs[key] = e;
-        deviceRegOf[e->mr] = e;
-        deviceRegsLive.fetch_add(1, std::memory_order_relaxed);
-        deviceRegsMade.fetch_add(1, std::memory_order_relaxed);
-        mr = e->mr;
+    if (nfreed > 0 || insert) {
+      std::lock_guard<std::mutex> lock(deviceRegLock);
+      for (int i = 0; i < nfreed; i++) {
+        auto o = deviceRegs.find(checks[i].base);
+        if (o != deviceRegs.end() &&
+            o->second->allocation == checks[i].allocation)
+          deviceRegUnlist(o->second, dead);
+      }
+      DeviceReg *e = insert ? deviceRegAt(p) : nullptr;
+      if (e != nullptr && e->allocation == allocation &&
+          deviceRegCovers(e, p, size)) {
+        deviceRegUse(e, &mr); // made by another thread since
+      } else if (insert) {
+        // entries over the range are of freed allocations, or other buffers
+        // of this one, where it is over the whole-allocation limit
+        auto o = deviceRegs.lower_bound(base);
+        if (o != deviceRegs.begin()) {
+          DeviceReg *below = std::prev(o)->second;
+          if (below->base + below->bytes > base) deviceRegUnlist(below, dead);
+        }
+        for (o = deviceRegs.lower_bound(base);
+             o != deviceRegs.end() && o->first < base + bytes;)
+          deviceRegUnlist((o++)->second, dead);
+        if ((int)deviceRegs.size() >= deviceRegMax && !deviceRegIdle.empty())
+          deviceRegUnlist(deviceRegIdle.back(), dead);
+        if ((int)deviceRegs.size() < deviceRegMax) {
+          e = new DeviceReg;
+          e->base = base;
+          e->bytes = bytes;
+          e->allocation = allocation;
+          e->mr = comm_backend::registerMemory((void *)base, bytes);
+          e->users = 1; // ours, so it is not idle before it is ready
+          deviceRegs[base] = e;
+          deviceRegOf[e->mr] = e;
+          deviceRegsLive.fetch_add(1, std::memory_order_relaxed);
+          deviceRegsMade.fetch_add(1, std::memory_order_relaxed);
+          mr = e->mr;
+          *made = e;
+        }
       }
     }
   }
   deviceRegFree(dead);
   return mr;
+}
+
+// The entry deviceRegAcquire made, which the caller still uses, may be hit.
+void deviceRegReady(DeviceReg *e) {
+  e->ready.store(true, std::memory_order_release);
 }
 
 // False if mr is not one of the cache's.
@@ -357,6 +409,13 @@ void RDMAInit(char **argv) {
                        "keeps (default 1024, 0 for none)") &&
       deviceRegMax < 0)
     CmiAbort("+nocopy_device_reg_cache %d: give 0 or more\n", deviceRegMax);
+  if (CmiGetArgIntDesc(argv, "+nocopy_device_reg_whole_max_mb",
+                       &deviceRegWholeMaxMb,
+                       "largest device allocation, in MiB, that the "
+                       "registrations kept cover whole (default 2048)") &&
+      deviceRegWholeMaxMb < 0)
+    CmiAbort("+nocopy_device_reg_whole_max_mb %d: give 0 or more\n",
+             deviceRegWholeMaxMb);
   CmiUseCopyBasedRDMA = !comm_backend::isRMACapable();
   int force_copybased =
       CmiGetArgFlagDesc(argv, "+nordma", "Force use of copy-based RDMA");
@@ -1217,7 +1276,8 @@ void CmiSetRdmaBufferInfo(void *info, const void *ptr, int size,
     // The info buffer is used for both local and remote memory operation
     // We need to write both the local memory region (mr_t) and the remote
     // memory region (rmr) into the info
-    auto mr = deviceRegAcquire(ptr, size);
+    DeviceReg *made;
+    auto mr = deviceRegAcquire(ptr, size, &made);
     if (mr == comm_backend::MR_NULL)
       mr = comm_backend::registerMemory((void *)ptr, size);
     registeredBuffers.fetch_add(1, std::memory_order_relaxed);
@@ -1226,7 +1286,10 @@ void CmiSetRdmaBufferInfo(void *info, const void *ptr, int size,
     memcpy(info, &mr, sizeof(mr));
     info = (char *)info + sizeof(mr);
     size_t info_size_left = CMK_NOCOPY_DIRECT_BYTES - sizeof(mr);
-    size_t rmr_size = comm_backend::getRMR(mr, info, info_size_left);
+    // the peer's puts count from ptr, which may lie inside a registration of
+    // its whole allocation
+    size_t rmr_size = comm_backend::getRMR(mr, ptr, info, info_size_left);
+    if (made != nullptr) deviceRegReady(made);
     // getRMR writes nothing when the space is too small, and the peer would
     // then read or write through a garbage region, so this check stays in
     // optimized builds, where CmiAssert is compiled out.

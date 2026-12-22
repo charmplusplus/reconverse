@@ -237,7 +237,8 @@ void fillBufDescs(PersistentReceivesTable *slot, PersistentBufDesc *descs) {
     descs[i].addr = (CmiUInt8)(uintptr_t)slot->msgPtr[i];
     descs[i].disp = (CmiUInt8)kMsgOffset;
     if (slot->mr[i] != comm_backend::MR_NULL) {
-      size_t needed = comm_backend::getRMR(slot->mr[i], descs[i].rmr,
+      size_t needed = comm_backend::getRMR(slot->mr[i], slot->base[i],
+                                           descs[i].rmr,
                                            CMK_PERSISTENT_RMR_BYTES);
       /* getRMR writes nothing when the buffer is too small, which would leave
          the sender putting into a null region, so this has to be fatal even

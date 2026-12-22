@@ -1112,11 +1112,11 @@ void CmiRegionNodeInit(char **argv) {
         comm_backend::registerPutSignalKind(regionSignalHandler, nullptr, nranks);
   }
   if (g_useRma &&
-      comm_backend::getRMR(comm_backend::MR_NULL, nullptr, 0) >
+      comm_backend::getRMR(comm_backend::MR_NULL, nullptr, nullptr, 0) >
           CMI_TARGET_RKEY_BYTES)
     CmiAbort("regions: the backend's remote key takes %zu bytes, more than a "
              "target's %d\n",
-             comm_backend::getRMR(comm_backend::MR_NULL, nullptr, 0),
+             comm_backend::getRMR(comm_backend::MR_NULL, nullptr, nullptr, 0),
              CMI_TARGET_RKEY_BYTES);
   // Where the backend emulates the put with signal (the write, its delivery
   // completion, then a message), a put whose message, header included, fits
@@ -1553,7 +1553,7 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
     // registered once, on this PE's network device (design 6); the backend
     // registers device memory by the pointer's kind (GPUDirect)
     r->mr = comm_backend::registerMemory(base, bytes);
-    comm_backend::getRMR(r->mr, r->rkey, sizeof(r->rkey));
+    comm_backend::getRMR(r->mr, base, r->rkey, sizeof(r->rkey));
   }
   r->expectedUncounted = 0;
   r->devHandleState = 0;
