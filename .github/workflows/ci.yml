@@ -319,17 +319,11 @@ jobs:
           $exclude = '^(' + (($skip | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
           ctest --test-dir build --output-on-failure --timeout 120 -E $exclude
 
-      # CPU affinity with hwloc, which the build above does not have: the
-      # Windows code inside RECONVERSE_ENABLE_CPU_AFFINITY is compiled and run
-      # only here. hwloc publishes a Windows build for x64 only (no ARM64 zip),
-      # and an x64 libhwloc.lib cannot link into an ARM64 program, so these
-      # three steps run in the x64 entry of the matrix only (matrix.arch x64);
-      # the ARM64 entries (arm64, x64_arm64) build without hwloc as before.
-      # The version is pinned and the download checked
-      # against its SHA-256 (hwloc-win64-build-2.13.0.zip from
-      # download.open-mpi.org). The zip unpacks to hwloc-win64-build-2.13.0\
-      # with include\, lib\libhwloc.lib and bin\libhwloc-15.dll. HWLOC is
-      # that directory: FindHWLOC reads it as an install prefix.
+      # CPU affinity with hwloc, which the build above does not have. x64 only:
+      # hwloc publishes no ARM64 Windows build (doc/internals/cpu-affinity.md,
+      # "Windows"). The version is pinned and the download checked against its
+      # SHA-256. HWLOC is the unpacked directory, which FindHWLOC reads as an
+      # install prefix.
       - name: Get hwloc for Windows
         if: matrix.arch == 'x64'
         run: |
@@ -361,7 +355,7 @@ jobs:
           cmake --build build-affinity --target all
 
       # cpuaffinity_args runs +pemap L0 +setcpuaffinity +showcpuaffinity in
-      # one process, which goes through the hwloc binding of this PR.
+      # one process, which goes through the hwloc binding.
       # --no-tests=error: a pattern that matches nothing must not pass.
       - name: Test CPU affinity
         if: matrix.arch == 'x64'

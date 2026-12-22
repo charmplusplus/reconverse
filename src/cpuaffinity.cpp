@@ -35,10 +35,9 @@
 #include "hwloc.h"
 
 #ifdef _WIN32
-// Windows has no cpu_set_t. The binding itself goes through hwloc; the
-// affinity check below only needs a mask it can OR, count and carry in a
-// message, so give it one: 1024 PUs (glibc's CPU_SETSIZE), filled from hwloc
-// in get_thread_affinity. Defining CPU_OR enables the same code as on Linux.
+// Windows has no cpu_set_t; this mask of 1024 PUs stands in for it in the
+// affinity check, and defining CPU_OR enables the same code as on Linux. See
+// doc/internals/cpu-affinity.md, "Windows".
 #define CMI_WIN_CPU_SETSIZE 1024
 typedef struct {
   unsigned long long bits[CMI_WIN_CPU_SETSIZE / 64];
@@ -105,13 +104,8 @@ int CmiNumCores(void)
 }
 
 // A cpuset as text, in hwloc's mask format ("0x0000000f") or, with list set,
-// as a list ("0-3"). hwloc_bitmap_asprintf would hand back a string that
-// hwloc allocated, which the caller must free with the C runtime hwloc was
-// built against. On Windows that is not ours: the published hwloc builds are
-// MinGW DLLs that allocate from msvcrt.dll, while MSVC code frees from the
-// UCRT, and in a Debug build the debug heap rejects the foreign block with an
-// assertion dialog that leaves the run hanging. The snprintf forms write into
-// a buffer this side owns, so nothing crosses the runtime boundary.
+// as a list ("0-3"). The buffer is ours: never free() a string hwloc
+// allocated. See doc/internals/cpu-affinity.md, "Strings from hwloc".
 static std::string bitmapString(hwloc_const_bitmap_t set, bool list = false)
 {
   int n = list ? hwloc_bitmap_list_snprintf(nullptr, 0, set)
@@ -358,13 +352,9 @@ void CmiInitHwlocTopology(void) {
   hwloc_cpuset_t binding = hwloc_bitmap_alloc();
   hwloc_const_cpuset_t all = hwloc_get_root_obj(topology)->cpuset;
 #ifdef _WIN32
-  // Ask for the process, not the thread. On a host with more than 64 logical
-  // processors Windows splits them into processor groups, and a thread's
-  // affinity is within one group, so the thread query returns that group only
-  // while the topology covers all of them; the process would then look as
-  // though a launcher had bound it. For a process spanning several groups
-  // hwloc has no reader and the query fails, which leaves start_binding unset.
-  // For a process in one group it returns that group's mask (start /affinity).
+  // The process query: a thread's affinity covers one processor group only.
+  // That query fails for a process spanning groups, so start_binding stays unset.
+  // See doc/internals/cpu-affinity.md, "Processor groups".
   const hwloc_cpubind_flags_t start_flags = HWLOC_CPUBIND_PROCESS;
 #else
   const hwloc_cpubind_flags_t start_flags = HWLOC_CPUBIND_THREAD;
@@ -398,8 +388,7 @@ unsigned int CmiStartBindingFingerprint(void)
   return h != 0 ? h : 1;
 }
 
-// Both binders act on the calling process or thread through hwloc_set_cpubind,
-// which needs no pid_t or pthread_t and so also builds on Windows.
+// Both binders act on the caller: the process, or the calling thread.
 static int set_process_affinity(hwloc_cpuset_t cpuset)
 {
   if (hwloc_set_cpubind(topology, cpuset, HWLOC_CPUBIND_PROCESS|HWLOC_CPUBIND_STRICT))

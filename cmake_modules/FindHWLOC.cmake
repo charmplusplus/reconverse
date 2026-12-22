@@ -22,8 +22,7 @@
 #
 # The library is found under its Unix names (libhwloc.so, .dylib, .a) and its
 # Windows names (hwloc.lib, libhwloc.lib, as installed by vcpkg and by the
-# hwloc Windows release). Cygwin's CMake looks only for the Unix-style names
-# by default, so a Windows hwloc was never found there.
+# hwloc Windows release). See doc/internals/cpu-affinity.md, "Finding hwloc".
 #
 if(NOT HWLOC_FOUND AND NOT TARGET HWLOC)
   if(NOT HWLOC_ROOT_DIR AND DEFINED ENV{HWLOC})
@@ -48,9 +47,7 @@ if(NOT HWLOC_FOUND AND NOT TARGET HWLOC)
   find_path(HWLOC_INCLUDE_DIR hwloc.h
     PATH_SUFFIXES include
     ${_HWLOC_FIND_OPTS})
-  # Also accept the Windows names (hwloc.lib, libhwloc.lib) on every
-  # platform: Cygwin's CMake drives MSVC but searches only for lib*.a and
-  # lib*.dll.a.
+  # Also accept the Windows names (hwloc.lib, libhwloc.lib) on every platform.
   # Quoted, so that empty elements survive: native Windows CMake starts with
   # the prefixes "" and "lib".
   set(_HWLOC_SAVED_PREFIXES "${CMAKE_FIND_LIBRARY_PREFIXES}")
