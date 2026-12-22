@@ -34,6 +34,7 @@ Some general options include:
 
 * **`RECONVERSE_ENABLE_CPU_AFFINITY`** (`ON` by default if HWLOC is found)
   Enables CPU affinity support via [hwloc](https://www.open-mpi.org/projects/hwloc/). Requires HWLOC to be installed.
+  If CMake does not find it on its own, set the environment variable `HWLOC`, or pass `-DHWLOC_ROOT_DIR=<prefix>`, to the hwloc install prefix (the directory that holds `include/` and `lib/`); only that directory is then searched. `-DHWLOC_ROOT=<prefix>` adds the prefix to the normal search instead. On Windows, `libhwloc-15.dll` from the prefix's `bin\` must also be on `PATH` at run time.
 
 * **`RECONVERSE_ENABLE_XPMEM`** (`OFF` by default)
   Builds the XPMEM backend for shared-memory IPC in addition to the POSIX
@@ -253,6 +254,7 @@ first, setting it here may have no effect. See
 - **`+region_arena_bytes <num>`**: with `+ipc`, where the process shares its host with another, `CmiRegionAlloc` takes regions from a shared-memory arena of this many bytes of address space, which the host's other processes map and copy into directly; pages are allocated when first touched (on Linux, reserved in `/dev/shm` when the region is allocated). Default 256 MiB; 0 for no arena. A region that does not fit, or whose memory `/dev/shm` cannot hold, is ordinary memory, which those processes reach through the network. See [Regions and counters](#regions-and-counters-conv-regionh).
 - **`+region_verbose`**: say how a `CmiPut`, `CmiGet` or `CmiSignal` to another process travels, the first time each way is used, and every time a shared-memory way is not used where it could have been (without it, each kind of such failure is reported once, in every build).
 - **`+region_device_ipc on|off`**: with `+ipc`, whether a device put or get from a process of the owner's host copies through a CUDA or HIP IPC mapping (on, the default) or goes through the network (off, for comparisons).
+- **`+nocopy_device_reg_cache <num>`**: the network registrations of device buffers used by the zero-copy API (`nocopydevice`, `CkDeviceBuffer`) that a process keeps between transfers, one per buffer (default 1024, 0 for none). An entry is checked against the driver's id of the allocation at every use, so memory that was freed and allocated again is registered again.
 - **`+region_device_reg_cache <num>`**: the network registrations of device allocations used as sources of device puts and destinations of device gets that a process keeps, one per allocation; beyond this the least recently used one with nothing in flight is deregistered. Default 1024.
 - **`+region_destroy_report_s <seconds>`**: a `CmiRegionDestroy` or `CmiCounterDestroy` still waiting after this long prints one line to stderr saying what it waits for (a process that has not detached, contributions that have not landed, regions not yet destroyed). Default 30; 0 turns it off.
 - **`+msg_free_history <N>`**: in builds with error checking (`RECONVERSE_ERROR_CHECKING`), each PE holds the last N messages it freed out of reuse (default 64; 1 to 65536; a message over 64 KiB is not held) and records where each was freed, so that a duplicate free of one aborts with the stack of the first free as well as its own. Without the option those builds still abort on a duplicate free, and on sending a freed message or receiving a freed shared-memory (IPC) block, while the message is among the last 64 its PE freed. Production builds have neither and leave the option in argv. See [Duplicate frees of messages](doc/internals/message-free-checks.md).
@@ -303,7 +305,8 @@ A `GLIBC_TUNABLES` setting containing `glibc.malloc.` takes precedence: the
 
 ### CPU affinity (`+setcpuaffinity`, `+pemap`)
 
-Binding needs a build with hwloc (`RECONVERSE_ENABLE_CPU_AFFINITY`), on Linux.
+Binding needs a build with hwloc (`RECONVERSE_ENABLE_CPU_AFFINITY`), on Linux
+or Windows.
 `+pemap <list>` binds PE k to the k-th CPU of the list, in the format the
 Charm++ manual describes, and implies `+setcpuaffinity`. `+showcpuaffinity`
 prints the CPU each PE was bound to.

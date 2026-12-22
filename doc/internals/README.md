@@ -18,11 +18,12 @@ What goes where:
 | [Regions, counters and targets](persistent-family.md) | written 2026-11-25 |
 | [The shrink/expand coordinator](coordinator.md): descriptor exhaustion, option limits | partial, 2026-12-09 (#370) |
 | [Shrink/expand: the rescale point](rescale.md) | partial, 2026-12-09 (#371) |
+| [CPU affinity](cpu-affinity.md): hwloc topology, the starting binding, `+setcpuaffinity` and `+pemap`, the oversubscription check, Windows | written 2026-12-21 (#406) |
 | [Duplicate frees of messages](message-free-checks.md): the freed mark, the ring of held blocks | written 2026-12-10 |
 | Start-up and exit: `ConverseInit`, PE threads, `ConverseExit`, interop return mode (`CmiInteropReturnOnExit`, `ConverseInteropFinalize`) | not yet written |
 | Schedulers and queues: the registered, randomized and old schedulers, per-PE and node queues, priorities, which thread delivers a network message, and the order guarantees that do and do not hold | not yet written |
 | [The communication backend](comm-backend.md): `comm_backend.h`, LCI devices and progress, the registered mempool, LCW/MPI | partial, 2026-12-21: startup, locked memory, message pool layout |
-| Zero-copy and RDMA: `conv-rdma.cpp`, `CmiIssueRget`/`CmiIssueRput`, device memory | not yet written |
+| [Zero-copy and RDMA](rdma.md): `conv-rdma.cpp`, `CmiIssueRget`/`CmiIssueRput`, device memory | partial, 2026-12-21: registrations of device buffers |
 | Collectives and broadcasts: spanning trees, node broadcasts, reductions | not yet written |
 | Persistent channels | not yet written |
 | User-level threads and futures: `threads.cpp`, `uFcontext.h`, `futures.cpp` | not yet written |

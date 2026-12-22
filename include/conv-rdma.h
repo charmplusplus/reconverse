@@ -158,6 +158,11 @@ void CmiDeregisterMem(const void *ptr, void *info, int pe,
 // to find registrations a program never releases.
 long CmiRegisteredBuffers(void);
 
+// Registrations of device buffers this process has made to keep between
+// transfers (+nocopy_device_reg_cache): one per buffer, and again when its
+// memory was freed and allocated anew. For tests and diagnostics.
+long CmiDeviceRegistrationsMade(void);
+
 // Ask the PE that owns the other side's buffer to deregister it and invoke its
 // callback: Charm++ calls this from its Direct API acknowledgement handler for
 // the buffer whose deregMode is CMK_BUFFER_DEREG. If ncpyOpInfo->freeMe is
