@@ -6,13 +6,19 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# The three "Build and Test" jobs run at the same time; each makes its own
+# builds. RECONVERSE_SHRINK_EXPAND is a compile-time option that changes
+# start-up, exit, the collectives, the topology, regions and the IPC pool, so
+# the tests of those run with it on for every pull request, and the whole
+# suite runs with it on after a merge to main.
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
     env:
       LCI_ATTR_BACKEND: ofi
       FI_PROVIDER: tcp
-    name: Build and Test
+    name: Build and Test (LCI)
 
     steps:
       - uses: actions/checkout@v7
@@ -78,6 +84,33 @@ jobs:
             r+='|region_device_mixed_[a-z_]+_(net|emulate|flush_off|nordma|no_put_signal)_2proc|region_device_mixed_mixed_paths_3proc'
             ctest --test-dir build-regions --extra-verbose --timeout 120 -R "$r"
 
+  build-and-test-shrink-expand:
+    runs-on: ubuntu-latest
+    env:
+      LCI_ATTR_BACKEND: ofi
+      FI_PROVIDER: tcp
+    name: Build and Test (LCI, shrink/expand)
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          # libhwloc-dev is what turns RECONVERSE_ENABLE_CPU_AFFINITY on, and with
+          # it the runtime_modes test asserts that +pemap really binds (-expect-bound).
+          # It also arrives transitively with libopenmpi-dev; name it so that a change
+          # to the MPI packages cannot silently disable affinity here.
+          sudo apt-get install -y cmake ninja-build libhwloc-dev libfabric-bin libfabric-dev openmpi-bin openmpi-common openmpi-doc libopenmpi-dev
+
+      - name: Verify Installation
+        run: |
+          cmake --version
+          ninja --version
+          mpicc --version
+          mpirun --version
+          fi_info --version
+
       # The shared-memory IPC pool is built unconditionally and turned on at
       # run time with +ipc, so the tests above already cover it. This build
       # only checks that CMK_USE_SHMEM -- which Charm++'s buildcmake passes
@@ -99,8 +132,12 @@ jobs:
             cmake --build build-shmem --target all
             ctest --test-dir build-shmem --extra-verbose --timeout 120 -R 'runtime_modes|ipc|rescale_noop'
 
-      # The whole test suite with RECONVERSE_SHRINK_EXPAND=ON, including the
-      # rescale_noop entries.
+      # RECONVERSE_SHRINK_EXPAND=ON. A pull request runs the rescale_noop
+      # entries and the tests of the code the option changes (start-up and
+      # exit, aborts, broadcasts and reductions, physical nodes and
+      # partitions, the IPC pool, persistent communication, regions in several
+      # processes, megarecon, CCS, the interop flush): about 180 of the 640
+      # tests. A push to main runs the whole suite.
       - name: With the LCI communication backend and RECONVERSE_SHRINK_EXPAND=ON
         shell: bash
         run: |
@@ -115,7 +152,40 @@ jobs:
                 -DRECONVERSE_SHRINK_EXPAND=ON \
                 .
             cmake --build build-rescale --target all
-            ctest --test-dir build-rescale --extra-verbose --timeout 120
+            r='rescale_noop|^startup|^args|runtime_modes|^exit_|^abort_|^broadcast|^within-node-bcast|^reduction'
+            r+='|^physical_nodes|^partitions|^ipc|^persistent|^region_counter_mixed|^megarecon|^ccs|^interop_flush'
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              ctest --test-dir build-rescale --extra-verbose --timeout 120 -R "$r"
+            else
+              ctest --test-dir build-rescale --extra-verbose --timeout 120
+            fi
+
+  build-and-test-lcw:
+    runs-on: ubuntu-latest
+    env:
+      LCI_ATTR_BACKEND: ofi
+      FI_PROVIDER: tcp
+    name: Build and Test (LCW, shrink/expand)
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          # libhwloc-dev is what turns RECONVERSE_ENABLE_CPU_AFFINITY on, and with
+          # it the runtime_modes test asserts that +pemap really binds (-expect-bound).
+          # It also arrives transitively with libopenmpi-dev; name it so that a change
+          # to the MPI packages cannot silently disable affinity here.
+          sudo apt-get install -y cmake ninja-build libhwloc-dev libfabric-bin libfabric-dev openmpi-bin openmpi-common openmpi-doc libopenmpi-dev
+
+      - name: Verify Installation
+        run: |
+          cmake --version
+          ninja --version
+          mpicc --version
+          mpirun --version
+          fi_info --version
 
       # RECONVERSE_SHRINK_EXPAND=ON: rescale_noop-refuse-lcw-multinode checks
       # that a rescalable run of two processes on LCW is refused at startup.
