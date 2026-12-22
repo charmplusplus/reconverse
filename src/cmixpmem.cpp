@@ -100,6 +100,8 @@ struct ipcManagerXpmem_ : public CmiIpcManager {
   std::recursive_mutex lock;
   // size of this process's own pool, sent to peers so they attach all of it
   std::size_t span;
+  // whether this process has sent its segment id to its peers
+  bool bootstrapped = false;
   // create our local shared data
   ipcManagerXpmem_(std::size_t key) : CmiIpcManager(key) {
     this->span = sizeof(ipc_shared_) + CpvAccess(kSegmentSize);
@@ -182,32 +184,33 @@ static void* translateAddr_(ipcManagerXpmem_* meta, int proc, void* remote_ptr,
   }
 }
 
-static void handleInitialize_(void* msg) {
-  auto* imsg = (init_msg_*)msg;
-  auto* meta =
-      static_cast<ipcManagerXpmem_*>((CsvAccess(managers_))[(imsg->key - 1)].get());
-  // extract the segment id and shared region
-  // from the msg (registering it in our metadata)
-  meta->put_segment(imsg->from, imsg->segid);
-  auto* peer = (ipc_shared_*)translateAddr_(meta, imsg->from, imsg->shared,
-                                            imsg->span);
-  meta->shared[imsg->from].store(peer, std::memory_order_release);
-  // then free the message
-  CmiFree(imsg);
+// The pool is ready once this process has sent its own segment id and has
+// attached every peer's.
+static void finishIfComplete_(ipcManagerXpmem_* meta) {
+  if (!meta->bootstrapped) return;
   // count the segments attached so far (the vector is pre-sized, so
   // occupancy -- not size -- tracks received peer messages)
   int nAttached = 0;
   for (auto& seg : meta->shared) {
     if (seg.load(std::memory_order_relaxed) != nullptr) nAttached++;
   }
-  // if we received messages from all our peers:
-  if (meta->nPeers == nAttached) {
-    if (CmiMyPe() == 0) {
-      printIpcStartupMessage_("xpmem");
-    }
-    finishSetup_(meta);
-    awakenSleepers_();
-  }
+  if (meta->nPeers != nAttached) return;
+  if (CmiMyPe() == 0) printIpcStartupMessage_("xpmem");
+  finishSetup_(meta);
+  awakenSleepers_();
+}
+
+static void handleInitialize_(void* msg) {
+  auto* imsg = (init_msg_*)msg;
+  auto* meta = static_cast<ipcManagerXpmem_*>(registeredManager_(imsg->key));
+  // extract the segment id and shared region
+  // from the msg (registering it in our metadata)
+  meta->put_segment(imsg->from, imsg->segid);
+  auto* peer = (ipc_shared_*)translateAddr_(meta, imsg->from, imsg->shared,
+                                            imsg->span);
+  meta->shared[imsg->from].store(peer, std::memory_order_release);
+  CmiFree(imsg);
+  finishIfComplete_(meta);
 }
 
 static void ipcInitXpmem_(char** argv) {
@@ -226,9 +229,8 @@ static CmiIpcManager* ipcMakeManagerXpmem_(std::size_t key) {
   return meta;
 }
 
-// Publishes this process's segment id to its peers on this host. Split from
-// the constructor so the manager is in the registry before any reply can be
-// handled: handleInitialize_ finds it there by key.
+// Runs on rank 0 when this host starts setting up the pool: publishes this
+// process's segment id to its peers on this host.
 static void ipcBootstrapXpmem_(CmiIpcManager* base) {
   auto* meta = static_cast<ipcManagerXpmem_*>(base);
   int* pes;
@@ -239,11 +241,9 @@ static void ipcBootstrapXpmem_(CmiIpcManager* base) {
   auto nProcs = meta->nPeers;
 
   if (nProcs <= 1) {
-    // sole process on this host: nothing to attach, so the pool is as ready
-    // as it will ever be
-    if (CmiMyPe() == 0) printIpcStartupMessage_("xpmem");
-    finishSetup_(meta);
-    awakenSleepers_();
+    // sole process on this host: nothing to attach
+    meta->bootstrapped = true;
+    finishIfComplete_(meta);
     return;
   }
 
@@ -271,4 +271,6 @@ static void ipcBootstrapXpmem_(CmiIpcManager* base) {
       CmiSyncSend(pe, sizeof(init_msg_), (char*)imsg);
     }
   }
+  meta->bootstrapped = true;
+  finishIfComplete_(meta);
 }

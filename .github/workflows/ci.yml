@@ -252,17 +252,42 @@ jobs:
 
   # Windows, built with MSVC. There is no communication backend there (LCI and
   # LCW off): a job is a single process whose PEs are threads. Charm++ builds
-  # on this for NAMD's Windows users (reconverse-win-x86_64).
+  # on this for NAMD's Windows users (reconverse-win-x86_64 and
+  # reconverse-win-arm8).
+  #
+  # Three builds: x64, ARM64 on an ARM64 runner, and ARM64 cross-compiled on
+  # an x64 runner (vcvarsall x64_arm64), which builds but cannot run its
+  # tests there. CMake takes the target from the compiler, so the configure
+  # is the same for all three.
   windows-msvc:
-    runs-on: windows-latest
-    name: Windows (MSVC, single process)
+    runs-on: ${{ matrix.runner }}
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (MSVC, single process)
+            runner: windows-latest
+            arch: x64
+            test: true
+          - name: Windows ARM64 (MSVC, single process)
+            runner: windows-11-arm
+            arch: arm64
+            test: true
+          - name: Windows ARM64 cross-build on x64 (MSVC)
+            runner: windows-latest
+            arch: x64_arm64
+            test: false
 
     steps:
       - uses: actions/checkout@v7
 
-      # cl, link and ml64 (the fcontext sources are MASM), and Visual Studio's
-      # CMake and Ninja, on PATH for the steps below.
+      # cl, link and the assembler (ml64 or armasm64: the fcontext sources
+      # are MASM or armasm), and Visual Studio's CMake and Ninja, on PATH for
+      # the steps below.
       - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
 
       - name: Build
         run: |
@@ -283,6 +308,7 @@ jobs:
       # administrator can answer; this job should run what Windows developers
       # without one can run themselves.
       - name: Test (single process)
+        if: ${{ matrix.test }}
         run: |
           $launcher = 'mpirun'
           $tests = (ctest --test-dir build --show-only=json-v1 | ConvertFrom-Json).tests

@@ -116,6 +116,8 @@ static void getRequestHandler(ConverseRdmaMsg *getReqMsg) {
   CmiIssueRput(ncpyOpInfo);
 }
 
+static void memcpyAnyPtr(void *dst, const void *src, size_t size);
+
 // Invoked when this PE receives a large array as the target of an Rput or the
 // initiator of an Rget.
 //
@@ -134,8 +136,9 @@ static void putDataHandler(ConverseRdmaMsg *payloadMsg) {
 
   resetNcpyOpInfoPointers(ncpyOpInfo);
 
-  // copy the received messsage into the user's destination address
-  memcpy((char *)ncpyOpInfo->destPtr,
+  // copy the received message into the user's destination address, which
+  // may be device memory (a CkDeviceBuffer under +nordma)
+  memcpyAnyPtr((char *)ncpyOpInfo->destPtr,
          (char *)payloadMsg + sizeof(ConverseRdmaMsg) +
              ncpyOpInfo->ncpyOpInfoSize,
          std::min(ncpyOpInfo->srcSize, ncpyOpInfo->destSize));
@@ -214,9 +217,10 @@ void CmiIssueRputCopyBased(NcpyOperationInfo *ncpyOpInfo) {
   memcpy((char *)payloadMsg + sizeof(ConverseRdmaMsg), (char *)ncpyOpInfo,
          ncpyOpInfoSize);
 
-  // copy the large array into the recvMsg
-  memcpy((char *)payloadMsg + sizeof(ConverseRdmaMsg) + ncpyOpInfoSize,
-         ncpyOpInfo->srcPtr, size);
+  // copy the source into the message; it may be device memory (a
+  // CkDeviceBuffer under +nordma)
+  memcpyAnyPtr((char *)payloadMsg + sizeof(ConverseRdmaMsg) + ncpyOpInfoSize,
+               ncpyOpInfo->srcPtr, size);
 
   // No acknowledgement here. putDataHandler on the destination raises the
   // one ack of this operation: on itself when it initiated a get that this
@@ -237,66 +241,92 @@ void CommRputRemoteHandler(comm_backend::Status status);
 void CommRgetRemoteHandler(comm_backend::Status status);
 
 // Copy size bytes from src to dst, dispatching to the GPU runtime when either
-// pointer is a device allocation.  Falls back to host-staged copies if the
-// direct GPU transfer fails (e.g. peer access unavailable), and to plain
-// memcpy when neither pointer is a device allocation or no GPU support is
-// compiled in.
+// pointer is a device allocation, and to memcpy otherwise. The copy is
+// complete at return, also for a copy from host to device memory (a copy from
+// pageable memory may otherwise return before the data reaches the device), so
+// a caller can acknowledge the data to readers on any stream. Two device
+// allocations without peer access are copied through host memory. A failed
+// copy aborts.
+#if CMK_CUDA || CMK_HIP
+#if CMK_CUDA
+#define AP_(x) cuda##x
+#define AP_Pointer cudaPointerAttributes
+#define AP_TypeDevice cudaMemoryTypeDevice
+#define AP_Name "cuda"
+#else
+#define AP_(x) hip##x
+#define AP_Pointer hipPointerAttribute_t
+#define AP_TypeDevice hipMemoryTypeDevice
+#define AP_Name "hip"
+#endif
+static bool anyPtrIsDevice(const void *p, AP_Pointer *attr) {
+  if (AP_(PointerGetAttributes)(attr, p) == AP_(Success))
+    return attr->type == AP_TypeDevice;
+  (void)AP_(GetLastError)(); // a host pointer unknown to the runtime
+  return false;
+}
+
+static void anyPtrCheck(AP_(Error_t) err, const char *what, size_t size) {
+  if (err != AP_(Success))
+    CmiAbort("memcpyAnyPtr: %s of %zu bytes failed: %s\n", what, size,
+             AP_(GetErrorString)(err));
+}
+#endif
+
 static void memcpyAnyPtr(void *dst, const void *src, size_t size) {
   if (size == 0)
     return;
-#if CMK_CUDA
-  {
-    cudaPointerAttributes srcAttr{}, dstAttr{};
-    bool srcIsDevice = (cudaPointerGetAttributes(&srcAttr, src) == cudaSuccess &&
-                        srcAttr.type == cudaMemoryTypeDevice);
-    bool dstIsDevice = (cudaPointerGetAttributes(&dstAttr, dst) == cudaSuccess &&
-                        dstAttr.type == cudaMemoryTypeDevice);
-    if (srcIsDevice || dstIsDevice) {
-      if (cudaMemcpy(dst, src, size, cudaMemcpyDefault) == cudaSuccess)
-        return;
-      // Host staging fallback (e.g. P2P not available between two devices)
-      void *h = malloc(size);
-      CmiAssert(h != nullptr);
-      if (srcIsDevice)
-        cudaMemcpy(h, src, size, cudaMemcpyDeviceToHost);
-      else
-        memcpy(h, src, size);
-      if (dstIsDevice)
-        cudaMemcpy(dst, h, size, cudaMemcpyHostToDevice);
-      else
-        memcpy(dst, h, size);
-      free(h);
+#if CMK_CUDA || CMK_HIP
+  AP_Pointer srcAttr{}, dstAttr{};
+  bool srcIsDevice = anyPtrIsDevice(src, &srcAttr);
+  bool dstIsDevice = anyPtrIsDevice(dst, &dstAttr);
+  if (srcIsDevice && dstIsDevice) {
+    if (AP_(Memcpy)(dst, src, size, AP_(MemcpyDefault)) == AP_(Success)) {
+      // a device-to-device copy may return before it completes; this waits
+      // for the whole current device, not only its default stream (the copy
+      // may involve a second device), at the cost of unrelated kernels
+      anyPtrCheck(AP_(DeviceSynchronize)(), AP_Name "DeviceSynchronize", size);
       return;
     }
+    (void)AP_(GetLastError)();
+    // Two devices without peer access: through host memory.
+    void *h = malloc(size);
+    if (h == nullptr)
+      CmiAbort("memcpyAnyPtr: no host memory to stage %zu bytes\n", size);
+    anyPtrCheck(AP_(Memcpy)(h, src, size, AP_(MemcpyDeviceToHost)),
+                AP_Name "Memcpy to host", size);
+    anyPtrCheck(AP_(Memcpy)(dst, h, size, AP_(MemcpyHostToDevice)),
+                AP_Name "Memcpy to device", size);
+    anyPtrCheck(AP_(DeviceSynchronize)(), AP_Name "DeviceSynchronize", size);
+    free(h);
+    return;
   }
-#elif CMK_HIP
-  {
-    hipPointerAttribute_t srcAttr{}, dstAttr{};
-    bool srcIsDevice = (hipPointerGetAttributes(&srcAttr, src) == hipSuccess &&
-                        srcAttr.type == hipMemoryTypeDevice);
-    bool dstIsDevice = (hipPointerGetAttributes(&dstAttr, dst) == hipSuccess &&
-                        dstAttr.type == hipMemoryTypeDevice);
-    if (srcIsDevice || dstIsDevice) {
-      if (hipMemcpy(dst, src, size, hipMemcpyDefault) == hipSuccess)
-        return;
-      // Host staging fallback
-      void *h = malloc(size);
-      CmiAssert(h != nullptr);
-      if (srcIsDevice)
-        hipMemcpy(h, src, size, hipMemcpyDeviceToHost);
-      else
-        memcpy(h, src, size);
-      if (dstIsDevice)
-        hipMemcpy(dst, h, size, hipMemcpyHostToDevice);
-      else
-        memcpy(dst, h, size);
-      free(h);
-      return;
-    }
+  if (srcIsDevice) {
+    anyPtrCheck(AP_(Memcpy)(dst, src, size, AP_(MemcpyDefault)),
+                AP_Name "Memcpy to host", size);
+    return;
+  }
+  if (dstIsDevice) {
+    int prev = 0;
+    anyPtrCheck(AP_(GetDevice)(&prev), AP_Name "GetDevice", size);
+    if (prev != dstAttr.device)
+      anyPtrCheck(AP_(SetDevice)(dstAttr.device), AP_Name "SetDevice", size);
+    anyPtrCheck(AP_(Memcpy)(dst, src, size, AP_(MemcpyDefault)),
+                AP_Name "Memcpy to device", size);
+    anyPtrCheck(AP_(StreamSynchronize)(0), AP_Name "StreamSynchronize", size);
+    if (prev != dstAttr.device)
+      anyPtrCheck(AP_(SetDevice)(prev), AP_Name "SetDevice", size);
+    return;
   }
 #endif
   memcpy(dst, src, size);
 }
+#if CMK_CUDA || CMK_HIP
+#undef AP_
+#undef AP_Pointer
+#undef AP_TypeDevice
+#undef AP_Name
+#endif
 
 static void regAndPutHandler(ConverseRdmaMsg *msg);
 static void regAndGetHandler(ConverseRdmaMsg *msg);

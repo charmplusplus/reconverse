@@ -91,6 +91,9 @@ Currently, Reconverse has two communication backends:
 * **`LCI_ROOT`** (CMake variable or environment variable) or **`LCI_DIR`**
   Use the installed LCI at that prefix (`LCI_ROOT`), or whose `LCIConfig.cmake` is in that directory (`LCI_DIR`).
 
+* **`RECONVERSE_LCI_PORTABLE`** (`OFF` by default)
+  Builds a fetched LCI whose libraries run on machines other than the build host; see "Portable LCI build" below.
+
 ##### Which LCI is used
 
 Reconverse is tested with one LCI commit, `RECONVERSE_AUTOFETCH_LCI2_TAG` in
@@ -121,6 +124,46 @@ combination is untested.
 found is dropped when the build directory is reconfigured, so removing
 `LCI_ROOT` or the `CMAKE_PREFIX_PATH` entry goes back to the pinned LCI; an
 `LCI_DIR` you passed stays until you remove it (`-ULCI_DIR`).
+
+##### Portable LCI build
+
+A fetched LCI follows the build host by default: LCI's bootstrap (LCT) links
+the host's `libpmi`, `libpmi2` and `libpmix` when it finds them, LCI links
+TCMalloc when the host has it, and LCI builds every network backend whose
+library it finds (`ibv`, `ofi`). A build that is installed or copied to other
+machines, such as a release package, then needs those libraries there too;
+Slurm's `libpmi` and `libpmi2` also need that Slurm's `libslurm_pmi`.
+`-DRECONVERSE_LCI_PORTABLE=ON` builds the fetched LCI without them:
+
+- **PMI.** LCT builds its own PMI-1 and PMI-2 clients, which speak the PMI
+  wire protocol and need no library. Under Slurm, start such a build with
+  `srun --mpi=pmi2`; Hydra's `mpiexec` and LCI's TCP bootstrap also work.
+  Launchers that serve only PMIx (`srun --mpi=pmix`, Open MPI's `mpirun`) and
+  Slurm's `cray_shasta` plugin (the default `srun` on Cray systems, which sets
+  `PMI_RANK` but neither `PMI_FD` nor `PMI_PORT`) do not reach the built-in
+  clients: use `srun --mpi=pmi2` there, or leave the option off.
+- **TCMalloc off** (`LCI_USE_TCMALLOC=OFF`). With a static LCI (the default),
+  `-ltcmalloc` reaches the program's link line, so TCMalloc serves `malloc` for
+  the whole program, not only LCI. With the option on the program uses the
+  system allocator, or jemalloc with `RECONVERSE_USE_JEMALLOC`.
+- **libfabric only** (`LCI_NETWORK_BACKENDS=ofi`). LCI's `ibv` backend links
+  `libibverbs`, which a machine without InfiniBand often lacks; libfabric
+  reaches InfiniBand and RoCE through its verbs provider where `libibverbs` is
+  installed, and Ethernet through its `tcp` provider. Without libfabric
+  (`OFI_ROOT`), the LCI backend is left out.
+
+`LCI_USE_PAPI` and `LCI_OPTIMIZE_FOR_NATIVE` (PAPI counters and
+`-march=native`) are off with or without the option.
+
+A `-D` on the cmake line still sets any of these, for example
+`-DLCI_NETWORK_BACKENDS="ibv;ofi"`, or `-DCMAKE_DISABLE_FIND_PACKAGE_PMIx=OFF`
+to keep LCT's PMIx client. In a build directory configured without the
+option, turning it on sets `LCI_USE_TCMALLOC` and `LCI_NETWORK_BACKENDS` where
+they still have LCI's defaults; turning it off returns those that still have
+the option's values to LCI's defaults.
+
+Through Charm++, the option goes on the build line:
+`./build charm++ reconverse-linux-x86_64 --with-production --with-cmake-args="-DRECONVERSE_LCI_PORTABLE=ON"`.
 
 If LCI is autofetched, you can further customize the LCI build by passing additional CMake variables. Important ones include
 - **`-DLCI_NETWORK_BACKENDS=[ofi|ibv]`** (`ibv;ofi` by default): explicitly select the LCI backend to be libfabric (ofi) or libibverbs (ibv). `ibv` should be used for Infiniband and RoCE clusters. `ofi` should be used for shared memory system (e.g. laptop) and slingshot-11 clusters.
@@ -163,11 +206,37 @@ The example executables are located in the build/test/<program_name> folders. Yo
 
 A single process can also be started directly (`./program +pe 4`), also in a
 shell inside a Slurm job, such as a batch script or an interactive session.
+A job of one process does not start LCI or open the network, so it also runs
+on a machine that has no network LCI can use (no RDMA device and no libfabric
+provider), where LCI's initialization stops with "No available network backend
+found". A job of several processes that has no network still stops there.
+When a launcher started several processes but each runs as a job of one, the
+first process prints a warning: they run as separate copies of the program.
+That happens with `+backend none`, with a build without a network backend, and
+under a launcher whose PMI service LCI's bootstrap does not reach: Open MPI's
+`mpirun` when LCI was built without PMIx, or Slurm's `cray_shasta` plugin (the
+default `srun` on Cray systems) when LCI was built without Cray's PMI library.
+Under Slurm, `srun --mpi=pmi2` serves LCI's own PMI-2 client.
 With an LCI older than 8d0be6b (uiuc-hpc/lci#223), such as a separately
 installed one, a process started that way waits at startup forever: LCI's
 bootstrap took the job's `SLURM_NTASKS` to mean that many processes had been
 launched without a PMI service. With such an LCI, start it with `srun -n 1`, or
 set `LCT_PMI_BACKEND=local`.
+
+InfiniBand and RoCE need memory that the NIC can lock (`ulimit -l`); LCI
+registers its packet pool, 512 MB by default (`LCI_ATTR_NPACKETS` ×
+`LCI_ATTR_PACKET_SIZE`), on each device. A job of several processes raises its
+soft locked-memory limit to the hard limit before LCI starts: Slurm passes on
+the soft limit of the submitting shell, often 8 MB. If any process is on a host
+with an RDMA device and its hard limit is below that, every process runs LCI
+over libfabric's tcp provider (`LCI_ATTR_BACKEND=ofi`, `FI_PROVIDER=tcp`), and
+the first prints a warning. An LCI without the ofi backend, or a run with
+`LCI_ATTR_BACKEND=ibv`, stops there instead, with the same advice. To use
+InfiniBand, raise the hard limit (for processes started over ssh, `memlock` in
+`/etc/security/limits.d`). A process with `FI_PROVIDER` set keeps that provider; libfabric
+reads it once, so with MPI interoperation, where MPI may start libfabric
+first, setting it here may have no effect. See
+[doc/internals/comm-backend.md](doc/internals/comm-backend.md), "Locked memory".
 
 ### Runtime Options
 - **`+pe <num>`**: specify the total number of PEs across all processes.
