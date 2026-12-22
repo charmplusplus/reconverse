@@ -2,6 +2,7 @@
  * Specific implementations are in arch/layer/machine-onesided.{h,c}
  */
 #include "conv-rdma.h"
+#include "conv-region-internal.h"
 #include "converse_internal.h"
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if CMK_CUDA
@@ -176,7 +181,121 @@ static void putDoneHandler(ConverseRdmaMsg *doneMsg) {
   CmiFree(doneMsg);
 }
 
+// The registrations of device buffers, kept between transfers. An entry
+// belongs to one allocation, by its id, which is checked at every use
+// (doc/internals/rdma.md, "Registrations of device buffers").
+namespace {
+struct DeviceReg {
+  const void *ptr;
+  int size;
+  uint64_t allocation;
+  comm_backend::mr_t mr;
+  int users;        // CmiSetRdmaBufferInfo calls without their CmiDeregisterMem
+  uint64_t lastUse;
+  bool listed;      // in deviceRegs; otherwise it goes with its last user
+};
+std::mutex deviceRegLock; // all of these
+std::map<std::pair<uintptr_t, int>, DeviceReg *> deviceRegs;
+std::unordered_map<comm_backend::mr_t, DeviceReg *> deviceRegOf;
+uint64_t deviceRegClock = 0;
+int deviceRegMax = 1024; // +nocopy_device_reg_cache
+std::atomic<long> deviceRegsMade{0};
+
+// Under deviceRegLock. dead collects what the caller deregisters after it.
+void deviceRegUnlist(DeviceReg *e, std::vector<DeviceReg *> &dead) {
+  deviceRegs.erase({(uintptr_t)e->ptr, e->size});
+  e->listed = false;
+  if (e->users == 0) {
+    deviceRegOf.erase(e->mr);
+    dead.push_back(e);
+  }
+}
+
+void deviceRegFree(const std::vector<DeviceReg *> &dead) {
+  for (DeviceReg *e : dead) {
+    comm_backend::deregisterMemory(e->mr);
+    delete e;
+  }
+}
+
+// The registration of the device buffer [ptr, ptr + size), or MR_NULL where
+// the caller has to make one of its own: for host memory, or a full cache.
+comm_backend::mr_t deviceRegAcquire(const void *ptr, int size) {
+  const CmiDeviceOps *ops = cmi_region::deviceOps();
+  if (ops == nullptr) ops = CmiDeviceOpsNative();
+  uint64_t allocation = 0;
+  if (ops == nullptr || ops->allocationId == nullptr || deviceRegMax == 0 ||
+      size <= 0 ||
+      ops->pointerDevice(ptr) < 0 || ops->allocationId(ptr, &allocation) != 0)
+    return comm_backend::MR_NULL;
+  std::vector<DeviceReg *> dead;
+  comm_backend::mr_t mr = comm_backend::MR_NULL;
+  {
+    std::lock_guard<std::mutex> lock(deviceRegLock);
+    auto it = deviceRegs.find({(uintptr_t)ptr, size});
+    DeviceReg *e = it == deviceRegs.end() ? nullptr : it->second;
+    if (e != nullptr && e->allocation != allocation) {
+      deviceRegUnlist(e, dead); // freed, and its address given out again
+      e = nullptr;
+    }
+    if (e == nullptr) {
+      // A registration keeps the memory of a freed allocation in use.
+      for (auto o = deviceRegs.begin(); o != deviceRegs.end();) {
+        DeviceReg *old = (o++)->second;
+        uint64_t now = 0;
+        if (ops->allocationId(old->ptr, &now) != 0 || now != old->allocation)
+          deviceRegUnlist(old, dead);
+      }
+      if ((int)deviceRegs.size() >= deviceRegMax) {
+        DeviceReg *lru = nullptr;
+        for (auto &kv : deviceRegs)
+          if (kv.second->users == 0 &&
+              (lru == nullptr || kv.second->lastUse < lru->lastUse))
+            lru = kv.second;
+        if (lru != nullptr) deviceRegUnlist(lru, dead);
+      }
+      if ((int)deviceRegs.size() < deviceRegMax) {
+        e = new DeviceReg{ptr, size, allocation,
+                          comm_backend::registerMemory((void *)ptr, size), 0, 0, true};
+        deviceRegs[{(uintptr_t)ptr, size}] = e;
+        deviceRegOf[e->mr] = e;
+        deviceRegsMade.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (e != nullptr) {
+      e->users++;
+      e->lastUse = ++deviceRegClock;
+      mr = e->mr;
+    }
+  }
+  deviceRegFree(dead);
+  return mr;
+}
+
+// False if mr is not one of the cache's.
+bool deviceRegRelease(comm_backend::mr_t mr) {
+  std::vector<DeviceReg *> dead;
+  {
+    std::lock_guard<std::mutex> lock(deviceRegLock);
+    auto it = deviceRegOf.find(mr);
+    if (it == deviceRegOf.end()) return false;
+    DeviceReg *e = it->second;
+    if (--e->users == 0 && !e->listed) {
+      deviceRegOf.erase(it);
+      dead.push_back(e);
+    }
+  }
+  deviceRegFree(dead);
+  return true;
+}
+} // namespace
+
 void RDMAInit(char **argv) {
+  if (CmiGetArgIntDesc(argv, "+nocopy_device_reg_cache", &deviceRegMax,
+                       "network registrations of device buffers a process "
+                       "keeps (default 1024, 0 for none)") &&
+      deviceRegMax < 0)
+    CmiAbort("+nocopy_device_reg_cache %d: give 0 or more\n", deviceRegMax);
   CmiUseCopyBasedRDMA = !comm_backend::isRMACapable();
   int force_copybased =
       CmiGetArgFlagDesc(argv, "+nordma", "Force use of copy-based RDMA");
@@ -969,6 +1088,10 @@ long CmiRegisteredBuffers(void) {
   return registeredBuffers.load(std::memory_order_relaxed);
 }
 
+long CmiDeviceRegistrationsMade(void) {
+  return deviceRegsMade.load(std::memory_order_relaxed);
+}
+
 /* De-register registered memory for pointer */
 void CmiDeregisterMem(const void *ptr, void *info, int pe,
                       unsigned short int mode) {
@@ -976,7 +1099,8 @@ void CmiDeregisterMem(const void *ptr, void *info, int pe,
 //   LrtsDeregisterMem(ptr, info, pe, mode);
 // #endif
   if (!CmiUseCopyBasedRDMA) {
-    comm_backend::deregisterMemory(*(comm_backend::mr_t *)info);
+    auto mr = *(comm_backend::mr_t *)info;
+    if (!deviceRegRelease(mr)) comm_backend::deregisterMemory(mr);
     registeredBuffers.fetch_sub(1, std::memory_order_relaxed);
   }
 }
@@ -1028,7 +1152,9 @@ void CmiSetRdmaBufferInfo(void *info, const void *ptr, int size,
     // The info buffer is used for both local and remote memory operation
     // We need to write both the local memory region (mr_t) and the remote
     // memory region (rmr) into the info
-    auto mr = comm_backend::registerMemory((void *)ptr, size);
+    auto mr = deviceRegAcquire(ptr, size);
+    if (mr == comm_backend::MR_NULL)
+      mr = comm_backend::registerMemory((void *)ptr, size);
     registeredBuffers.fetch_add(1, std::memory_order_relaxed);
     static_assert(CMK_NOCOPY_DIRECT_BYTES >= sizeof(mr),
                   "CMK_NOCOPY_DIRECT_BYTES cannot hold an mr_t");
