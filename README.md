@@ -34,6 +34,7 @@ Some general options include:
 
 * **`RECONVERSE_ENABLE_CPU_AFFINITY`** (`ON` by default if HWLOC is found)
   Enables CPU affinity support via [hwloc](https://www.open-mpi.org/projects/hwloc/). Requires HWLOC to be installed.
+  If CMake does not find it on its own, set the environment variable `HWLOC`, or pass `-DHWLOC_ROOT_DIR=<prefix>`, to the hwloc install prefix (the directory that holds `include/` and `lib/`); only that directory is then searched. `-DHWLOC_ROOT=<prefix>` adds the prefix to the normal search instead. On Windows, `libhwloc-15.dll` from the prefix's `bin\` must also be on `PATH` at run time.
 
 * **`RECONVERSE_ENABLE_XPMEM`** (`OFF` by default)
   Builds the XPMEM backend for shared-memory IPC in addition to the POSIX
@@ -304,7 +305,8 @@ A `GLIBC_TUNABLES` setting containing `glibc.malloc.` takes precedence: the
 
 ### CPU affinity (`+setcpuaffinity`, `+pemap`)
 
-Binding needs a build with hwloc (`RECONVERSE_ENABLE_CPU_AFFINITY`), on Linux.
+Binding needs a build with hwloc (`RECONVERSE_ENABLE_CPU_AFFINITY`), on Linux
+or Windows.
 `+pemap <list>` binds PE k to the k-th CPU of the list, in the format the
 Charm++ manual describes, and implies `+setcpuaffinity`. `+showcpuaffinity`
 prints the CPU each PE was bound to.

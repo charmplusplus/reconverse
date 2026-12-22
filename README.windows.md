@@ -33,7 +33,8 @@ Charm++ on Windows, follow `README.windows.md` in Charm++ instead (target
   yet been run on ARM64 hardware.
 - **Git**, for example Git for Windows.
 
-You do not need Cygwin, MPI, libfabric or hwloc.
+You do not need Cygwin, MPI or libfabric. hwloc is optional: it turns on CPU
+affinity (see [CPU affinity](#cpu-affinity)).
 
 ## Open a build shell
 
@@ -88,8 +89,9 @@ Notes:
   builds Debug.
 - **Generator.** Use Ninja, which is what CI uses. The Visual Studio
   generators have not been tested.
-- **hwloc warning.** Configure warns that hwloc was not found and CPU affinity
-  is disabled. This is expected on Windows (see [Limitations](#limitations)).
+- **hwloc warning.** Without hwloc, configure warns that hwloc was not found
+  and CPU affinity is disabled. The build works without it; to add it, see
+  [CPU affinity](#cpu-affinity).
 - **Library type.** Reconverse is built as a static library. The build also
   produces one executable per test under `build\tests\`.
 
@@ -131,6 +133,48 @@ One test, `reduction_many-overflow`, runs through `sh`. GitHub's runner has
 Git for Windows' `sh` on `PATH`, but a default Git for Windows install puts
 only `Git\cmd` there, so on a desktop the filter usually skips that test too
 (66 run, 55 skipped). To run it, add `C:\Program Files\Git\bin` to `PATH`.
+
+## CPU affinity
+
+In a build with [hwloc](https://www.open-mpi.org/projects/hwloc/),
+`+setcpuaffinity`, `+pemap` and `+showcpuaffinity` work as on Linux. They are
+described under
+[CPU affinity](README.md#cpu-affinity-setcpuaffinity-pemap) in README.md.
+Without hwloc, the build has no affinity (see [Limitations](#limitations)).
+
+To build with hwloc on x64:
+
+1. Download hwloc's Windows build, for example
+   `https://download.open-mpi.org/release/hwloc/v2.13/hwloc-win64-build-2.13.0.zip`
+   (the version CI uses), and unpack it. The unpacked directory,
+   `hwloc-win64-build-2.13.0`, holds `include\`, `lib\libhwloc.lib` and
+   `bin\libhwloc-15.dll`. It is the hwloc install prefix.
+2. Point the build at the prefix: set the environment variable `HWLOC` to it,
+   or pass `-DHWLOC_ROOT_DIR=<prefix>`. Only that directory is then searched.
+   `-DHWLOC_ROOT=<prefix>` adds it to the normal search instead.
+3. Configure as under [Build](#build), with
+   `-DRECONVERSE_ENABLE_CPU_AFFINITY=ON` added. With that option, configure
+   stops with an error if it does not find hwloc, instead of building without
+   affinity. When it finds hwloc, it reports that CPU affinity is enabled.
+4. Put the prefix's `bin\` on `PATH` before running anything: the programs
+   load `libhwloc-15.dll` and do not start without it.
+
+```bat
+set HWLOC=C:\hwloc-win64-build-2.13.0
+set PATH=%HWLOC%\bin;%PATH%
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+      -DRECONVERSE_ENABLE_CPU_AFFINITY=ON ^
+      -DRECONVERSE_TRY_ENABLE_COMM_LCI2=OFF ^
+      -DRECONVERSE_TRY_ENABLE_COMM_LCW=OFF
+cmake --build build
+ctest --test-dir build --output-on-failure --timeout 120 -R cpuaffinity
+```
+
+CI builds x64 this way, in a second build, and runs the `cpuaffinity` tests.
+
+hwloc publishes no ARM64 Windows build, and an x64 `libhwloc.lib` cannot be
+linked into an ARM64 program. For affinity on ARM64, build hwloc for ARM64
+from source and point `HWLOC` at its install prefix. This has not been tested.
 
 ## Use Reconverse from your own CMake project
 
@@ -189,11 +233,14 @@ and `/OPT:ICF` are added back, because `/DEBUG` would otherwise turn them off.
 - **No shared-memory IPC pool.** `+ipc` has no effect, because the job is
   always a single process. `CmiMakeIpcManager` aborts with a message saying
   so, which is what Charm++ built with `--enable-shmem` calls.
-- **No CPU affinity.**
-  - hwloc is not used on Windows.
-  - `+setcpuaffinity`, `+pemap` and `+showcpuaffinity` are accepted but do
-    nothing.
+- **CPU affinity needs hwloc.** In a build without hwloc:
+  - `+setcpuaffinity` and `+pemap` abort at startup, with a message that the
+    build has no hwloc.
+  - `+showcpuaffinity` prints that it is disabled.
   - `CmiSetCPUAffinity` returns -1, meaning not supported.
+- **More than 64 logical processors.** Windows divides such a host into
+  processor groups. CPU affinity has not been run on a host with more than one
+  group; see [issue #419](https://github.com/charmplusplus/reconverse/issues/419).
 - **CCS.** CCS (`++server`) is left out of Windows test runs, because of the
   firewall prompt described under [Test](#test). Its `ccs` test passed the
   one time it was run by hand.
