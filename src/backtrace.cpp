@@ -181,6 +181,50 @@ static const char *exceptionName(DWORD code, const char **signame) {
 // The filter SetUnhandledExceptionFilter replaced (the CRT's), or null.
 static LPTOP_LEVEL_EXCEPTION_FILTER g_previousFilter = nullptr;
 
+// The frames of the faulting thread, walked by DbgHelp from the context the
+// exception recorded: the faulting instruction first, then return addresses.
+// Returns 0 when this CPU has no walk here.
+static int walkFaultStack(const CONTEXT *faultCtx, void **frames, int max) {
+#if defined(_M_ARM64) || defined(_M_X64)
+  CONTEXT ctx = *faultCtx;  // StackWalk64 updates the context as it goes
+  STACKFRAME64 sf;
+  memset(&sf, 0, sizeof sf);
+#if defined(_M_ARM64)
+  const DWORD machine = IMAGE_FILE_MACHINE_ARM64;
+  sf.AddrPC.Offset = ctx.Pc;
+  sf.AddrStack.Offset = ctx.Sp;
+  sf.AddrFrame.Offset = ctx.Fp;
+#else
+  const DWORD machine = IMAGE_FILE_MACHINE_AMD64;
+  sf.AddrPC.Offset = ctx.Rip;
+  sf.AddrStack.Offset = ctx.Rsp;
+  sf.AddrFrame.Offset = ctx.Rbp;
+#endif
+  sf.AddrPC.Mode = sf.AddrStack.Mode = sf.AddrFrame.Mode = AddrModeFlat;
+  HANDLE proc = GetCurrentProcess();
+  HANDLE thread = GetCurrentThread();
+  int n = 0;
+  AcquireSRWLockExclusive(&symLock);
+  if (!symReady) {
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+    symReady = SymInitialize(proc, NULL, TRUE) != FALSE;
+  }
+  if (symReady) {
+    while (n < max && StackWalk64(machine, proc, thread, &sf, &ctx, NULL,
+                                  SymFunctionTableAccess64, SymGetModuleBase64,
+                                  NULL)) {
+      if (sf.AddrPC.Offset == 0) break;
+      frames[n++] = (void *)(uintptr_t)sf.AddrPC.Offset;
+    }
+  }
+  ReleaseSRWLockExclusive(&symLock);
+  return n;
+#else
+  (void)faultCtx; (void)frames; (void)max;
+  return 0;
+#endif
+}
+
 static LONG WINAPI fatalExceptionFilter(EXCEPTION_POINTERS *ep) {
   const EXCEPTION_RECORD *rec = ep->ExceptionRecord;
   // An uncaught C++ exception: the CRT's filter calls std::terminate
@@ -202,20 +246,28 @@ static LONG WINAPI fatalExceptionFilter(EXCEPTION_POINTERS *ep) {
   // A stack overflow leaves too little stack to walk safely.
   if (rec->ExceptionCode != EXCEPTION_STACK_OVERFLOW) {
     void *frames[kMaxFrames];
-    // The filter runs on the faulting thread, so this is its stack, beneath
-    // the exception dispatcher's own frames. Start at the faulting
-    // instruction when it can be found.
-    const int n = CaptureStackBackTrace(0, kMaxFrames, frames, NULL);
-    int first = 0;
-    bool found = false;
-    for (int i = 0; i < n; i++)
-      if (frames[i] == rec->ExceptionAddress) {
-        first = i;
-        found = true;
-        break;
-      }
     fprintf(stderr, "[%d] Stack trace (most recent call first):\n", CmiMyPe());
-    printFrames(frames + first, n - first, found ? 1 : 0);
+    // Walk the faulting thread's stack from the CPU context the exception
+    // recorded, so the first frame is the faulting instruction itself. This
+    // avoids unwinding through the exception dispatcher's own frames, which
+    // CaptureStackBackTrace cannot do on ARM64 from inside the filter.
+    const int n = walkFaultStack(ep->ContextRecord, frames, kMaxFrames);
+    if (n > 0) {
+      printFrames(frames, n, 1);
+    } else {
+      // No context walk (unknown CPU): fall back to the current stack,
+      // starting at the faulting instruction when it can be found.
+      const int m = CaptureStackBackTrace(0, kMaxFrames, frames, NULL);
+      int first = 0;
+      bool found = false;
+      for (int i = 0; i < m; i++)
+        if (frames[i] == rec->ExceptionAddress) {
+          first = i;
+          found = true;
+          break;
+        }
+      printFrames(frames + first, m - first, found ? 1 : 0);
+    }
   }
   fflush(stderr);
   // End the process with the exception code, as the default handling would,

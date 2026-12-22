@@ -90,6 +90,11 @@ static void finishSetup_(CmiIpcManager* meta) {
   meta->ready.store(true, std::memory_order_release);
 }
 
+#ifndef _WIN32
+// The manager this process registered under key (1-based).
+static CmiIpcManager* registeredManager_(std::size_t key);
+#endif
+
 // No backend on Windows: reconverse runs a single process there, so the pool
 // would never have a peer. +ipc stops in CmiIpcStartup for a single-process
 // job, and CmiMakeIpcManager refuses below.
@@ -447,6 +452,112 @@ static int chooseIpcMode_(const char* requested) {
   return CMI_IPC_MODE_OFF;
 }
 
+#ifndef _WIN32
+// ---------------------------------------------------------------------------
+// Host-level start of setup (doc/internals/shared-memory-ipc.md, "Start-up"):
+// the host's first process starts the bootstrap of manager k in every process
+// on the host once each of them has registered manager k.
+// ---------------------------------------------------------------------------
+
+struct ipc_gate_msg_ {
+  char core[CmiMsgHeaderSizeBytes];
+  std::size_t key;
+  pid_t pid;  // "start": the pid of the host's first process (shm names)
+};
+
+CpvStaticDeclare(int, handle_registered_);
+CpvStaticDeclare(int, handle_start_);
+// On the host's first PE: for each key, how many other processes on this host
+// have registered that manager.
+using ipc_registered_map_ = std::map<std::size_t, int>;
+CsvStaticDeclare(ipc_registered_map_, ipcRegistered_);
+
+// Processes on this host, and this process's index among them (0 = first).
+static int hostProcs_(int* index) {
+  int* pes;
+  int nPes;
+  CmiGetPesOnPhysicalNode(CmiPhysicalNodeID(CmiMyPe()), &pes, &nPes);
+  const int nSize = CmiMyNodeSize();
+  if (index != nullptr) *index = CmiPhysicalRank(CmiMyPe()) / nSize;
+  return nPes / nSize;
+}
+
+// Every setup message for key k follows "start k", which is sent only after
+// every process on the host has registered k.
+static CmiIpcManager* registeredManager_(std::size_t key) {
+  auto& managers = CsvAccess(managers_);
+  CmiAssert(key >= 1 && key <= managers.size());
+  return managers[key - 1].get();
+}
+
+static void bootstrapManager_(CmiIpcManager* manager, pid_t leaderPid) {
+  switch (CsvAccess(ipcMode_)) {
+#if CMK_HAS_XPMEM
+    case CMI_IPC_MODE_XPMEM:
+      ipcBootstrapXpmem_(manager);
+      break;
+#endif
+    default:
+      ipcBootstrapShm_(manager, leaderPid);
+      break;
+  }
+}
+
+// Runs on the host's first PE: starts setup of manager k on every process of
+// the host once this process and all the others have registered it.
+static void startIfAllRegistered_(std::size_t key) {
+  int nProcs = hostProcs_(nullptr);
+  auto& registered = CsvAccess(ipcRegistered_);
+  if (CsvAccess(managers_).size() < key) return;
+  if (registered[key] < nProcs - 1) return;
+  registered.erase(key);
+
+  int* pes;
+  int nPes;
+  CmiGetPesOnPhysicalNode(CmiPhysicalNodeID(CmiMyPe()), &pes, &nPes);
+  const int nSize = CmiMyNodeSize();
+  for (int i = 1; i < nProcs; i++) {
+    auto* msg = (ipc_gate_msg_*)CmiAlloc(sizeof(ipc_gate_msg_));
+    CmiSetHandler(msg, CpvAccess(handle_start_));
+    msg->key = key;
+    msg->pid = getpid();
+    CmiSyncSendAndFree(pes[i * nSize], sizeof(ipc_gate_msg_), (char*)msg);
+  }
+  bootstrapManager_(registeredManager_(key), getpid());
+}
+
+static void registeredHandler_(void* msg) {
+  auto key = ((ipc_gate_msg_*)msg)->key;
+  CmiFree(msg);
+  CsvAccess(ipcRegistered_)[key]++;
+  startIfAllRegistered_(key);
+}
+
+static void startHandler_(void* msg) {
+  auto* start = (ipc_gate_msg_*)msg;
+  auto key = start->key;
+  auto pid = start->pid;
+  CmiFree(msg);
+  bootstrapManager_(registeredManager_(key), pid);
+}
+
+// Called by rank 0 after it registers manager k.
+static void announceRegistered_(std::size_t key) {
+  int index;
+  hostProcs_(&index);
+  if (index == 0) {
+    startIfAllRegistered_(key);
+    return;
+  }
+  auto* msg = (ipc_gate_msg_*)CmiAlloc(sizeof(ipc_gate_msg_));
+  CmiSetHandler(msg, CpvAccess(handle_registered_));
+  msg->key = key;
+  CmiSyncSendAndFree(CmiGetFirstPeOnPhysicalNode(CmiPhysicalNodeID(CmiMyPe())),
+                     sizeof(ipc_gate_msg_), (char*)msg);
+}
+
+#endif  // _WIN32
+
 void CmiIpcInit(char** argv) {
   // Charm++ calls this too; whoever gets here first sets the run up.
   if (CpvInitialized(ipcInitDone_) && CpvAccess(ipcInitDone_)) return;
@@ -465,11 +576,15 @@ void CmiIpcInit(char** argv) {
   // Register every backend's handlers whichever one is in use: handler ids
   // are assigned in call order and have to match across processes, and two
   // hosts in one job can disagree about whether xpmem is available.
-#ifndef _WIN32
-  ipcInitShm_(argv);
-#endif
 #if CMK_HAS_XPMEM
   ipcInitXpmem_(argv);
+#endif
+#ifndef _WIN32
+  CsvInitialize(ipc_registered_map_, ipcRegistered_);
+  CpvInitialize(int, handle_registered_);
+  CpvAccess(handle_registered_) = CmiRegisterHandler(registeredHandler_);
+  CpvInitialize(int, handle_start_);
+  CpvAccess(handle_start_) = CmiRegisterHandler(startHandler_);
 #endif
 
   // The backend a pool would use if one is built. Charm++ drives its own
@@ -707,18 +822,10 @@ CmiIpcManager* CmiMakeIpcManager(CthThread th) {
         manager = ipcMakeManagerShm_(key);
         break;
     }
-    // register before bootstrapping: a peer's reply is looked up by key
+    // a peer's setup message is looked up by key; the bootstrap starts when
+    // every process on this host has registered this key
     CsvAccess(managers_).emplace_back(manager);
-    switch (CsvAccess(ipcMode_)) {
-#if CMK_HAS_XPMEM
-      case CMI_IPC_MODE_XPMEM:
-        ipcBootstrapXpmem_(manager);
-        break;
-#endif
-      default:
-        ipcBootstrapShm_(manager);
-        break;
-    }
+    announceRegistered_(key);
     // signal the metadata is ready
     CmiNodeAllBarrier();
     return manager;

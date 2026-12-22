@@ -18,22 +18,40 @@ Charm++ on Windows, follow `README.windows.md` in Charm++ instead (target
   **Desktop development with C++** workload. This workload provides
   everything the build needs:
   - `cl` and `link`, the compiler and linker
-  - `ml64`, the assembler (Boost.Context's context-switch code is MASM)
+  - `ml64`, the assembler (Boost.Context's context-switch code is MASM), or
+    on ARM64 `armasm64`
   - the Windows SDK
   - CMake and Ninja
 
+  For ARM64, also select the **MSVC v143 - VS 2022 C++ ARM64/ARM64EC build
+  tools** individual component (it is not part of the workload's defaults).
+  On an ARM64 machine the Visual Studio installer offers it as the native
+  toolset.
+
   Tested with Visual Studio 2022 17.12 (MSVC 19.42) and on GitHub's
-  `windows-latest` runner.
+  `windows-latest` runner. ARM64 is described below as designed; it has not
+  yet been run on ARM64 hardware.
 - **Git**, for example Git for Windows.
 
 You do not need Cygwin, MPI, libfabric or hwloc.
 
 ## Open a build shell
 
-From the Start menu, open **x64 Native Tools Command Prompt for VS 2022**.
-That prompt puts the 64-bit compiler, `ml64`, CMake and Ninja on `PATH`.
-Don't use the plain "Developer Command Prompt": by default it targets 32-bit
-x86, and Reconverse supports only x64 on Windows.
+Reconverse supports two Windows targets, x64 and ARM64. Open the prompt for
+the one you build for:
+
+| Target | Machine | Prompt (Start menu) | or run | `where cl` ends in |
+|---|---|---|---|---|
+| x64 | x64 | **x64 Native Tools Command Prompt for VS 2022** | `vcvarsall.bat x64` | `\Hostx64\x64\cl.exe` |
+| ARM64 | ARM64 | **ARM64 Native Tools Command Prompt for VS 2022** | `vcvarsall.bat arm64` | `\Hostarm64\arm64\cl.exe` |
+| ARM64 | x64 (cross) | **x64_arm64 Cross Tools Command Prompt for VS 2022** | `vcvarsall.bat x64_arm64` | `\Hostx64\arm64\cl.exe` |
+
+(`vcvarsall.bat` is in `VC\Auxiliary\Build` under the Visual Studio
+installation.) Each prompt puts the compiler, the assembler (`ml64` or
+`armasm64`), CMake and Ninja on `PATH`, and points `LIB` at the target's
+libraries (`um\x64` or `um\arm64` in the Windows SDK). Don't use the plain
+"Developer Command Prompt": by default it targets 32-bit x86, which
+Reconverse does not support. ARM64EC is not supported either.
 
 Check that the right compiler is on `PATH`:
 
@@ -41,25 +59,26 @@ Check that the right compiler is on `PATH`:
 where cl
 ```
 
-The path should end in `\Hostx64\x64\cl.exe`.
+A cross build compiles and links, but its programs (the tests included) run
+only on an ARM64 machine.
 
 ## Build
-
-Until charmplusplus/reconverse#304 is merged, Windows support is only on its
-branch, `windows-support`; `main` fails with `Cannot open include file:
-'pthread.h'`. Check the branch out before configuring:
 
 ```bat
 git clone https://github.com/charmplusplus/reconverse.git
 cd reconverse
-git checkout windows-support
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
       -DRECONVERSE_TRY_ENABLE_COMM_LCI2=OFF ^
       -DRECONVERSE_TRY_ENABLE_COMM_LCW=OFF
 cmake --build build
 ```
 
-If you already configured on another branch, delete `build` first.
+If you already configured on another branch, or for the other target,
+delete `build` first. The target comes from the prompt: CMake reads it from
+the compiler (`CMAKE_CXX_COMPILER_ARCHITECTURE_ID`), so the same command
+builds x64 in the x64 prompt and ARM64 in either ARM64 prompt. An ARM64
+build needs CMake 3.26 or later, the first to know `armasm64`; Visual Studio
+2022's CMake is.
 
 Notes:
 
@@ -95,7 +114,7 @@ leave them out. CI also leaves out the CCS tests: their server opens a TCP
 listening port, and on a desktop Windows Defender Firewall then asks for
 administrator approval.
 
-In PowerShell (run `powershell` inside the x64 Native Tools prompt), this
+In PowerShell (run `powershell` inside the Native Tools prompt), this
 runs every remaining test. It is the same filter CI uses:
 
 ```powershell
@@ -178,6 +197,9 @@ and `/OPT:ICF` are added back, because `/DEBUG` would otherwise turn them off.
 - **CCS.** CCS (`++server`) is left out of Windows test runs, because of the
   firewall prompt described under [Test](#test). Its `ccs` test passed the
   one time it was run by hand.
-- **Compiler.** Only MSVC targeting x64 is supported. clang-cl has not been
-  tested; the MSVC-specific code paths are keyed to `cl`, not clang-cl.
+- **Compiler.** Only MSVC targeting x64 or ARM64 is supported. clang-cl has
+  not been tested; the MSVC-specific code paths are keyed to `cl`, not
+  clang-cl, and on ARM64 the context-switch sources are in armasm syntax,
+  which only Microsoft's `armasm64` assembles. ARM64EC and ARM64X are not
+  supported.
 - **Toolchain.** MinGW and MSYS2 are not supported.

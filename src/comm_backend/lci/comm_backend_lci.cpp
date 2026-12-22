@@ -4,7 +4,13 @@
 #include "comm_backend/lci/comm_backend_lci.h"
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <strings.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -350,16 +356,70 @@ void CommBackendLCI::free(void *msg)
   }
 }
 
-void CommBackendLCI::init(char **argv) {
-  int num_devices = 1;
-  CmiGetArgInt(argv, "+lci_ndevices", (int *)&num_devices);
-  CmiAssert(num_devices >= 1);
+static Args g_args;
+static bool g_args_parsed = false;
+
+// The total packet number is kept at least twice the total preposted
+// receives, with at least 1024 preposted receives per device; the number of
+// packets grows if needed.
+static void adjustPacketCounts(int num_devices, size_t &npackets,
+                               size_t &net_max_recvs) {
+  if (net_max_recvs * num_devices > npackets / 2) {
+    net_max_recvs = npackets / 2 / num_devices;
+    if (net_max_recvs < 1024) {
+      net_max_recvs = 1024;
+      npackets = 1024 * num_devices * 2;
+    }
+  }
+}
+
+void parseArgs(char **argv) {
+  if (g_args_parsed) return;
+  g_args_parsed = true;
+  Args &a = g_args;
+  CmiGetArgInt(argv, "+lci_ndevices", &a.ndevices);
   // On unless +nomempool_remote_free; +mempool_remote_free is still accepted,
   // from launch lines written before it was the default.
   CmiGetArgFlagDesc(argv, "+mempool_remote_free",
       "free blocks of another PE's message pool through a lock-free list it drains, not under its lock (default)");
-  m_remote_free = !CmiGetArgFlagDesc(argv, "+nomempool_remote_free",
+  a.remote_free = !CmiGetArgFlagDesc(argv, "+nomempool_remote_free",
       "free blocks of another PE's message pool under its lock");
+  if (CmiGetArgFlagDesc(argv, "+lci_poll_yields_to_mr",
+                        "leave a device unpolled while memory is registered "
+                        "on it, except for one poll per ms (default on macOS "
+                        "with OFI)"))
+    a.poll_yields_to_mr = 1;
+  if (CmiGetArgFlagDesc(argv, "+nolci_poll_yields_to_mr",
+                        "poll a device while memory is registered on it"))
+    a.poll_yields_to_mr = 0;
+  a.no_put_signal = CmiGetArgFlagDesc(argv, "+lci_no_put_signal",
+                                      "do not use LCI put with remote "
+                                      "completion for a put with signal");
+  a.put_signal_emulate = CmiGetArgFlagDesc(
+      argv, "+lci_put_signal_emulate",
+      "carry the signal of a put with signal in a zero-length message after "
+      "the put completes, as LCI does on networks without write with "
+      "immediate data");
+  a.put_signal_verbose = CmiGetArgFlagDesc(
+      argv, "+lci_put_signal_verbose", "report how a put's signal travels");
+  a.have_max_rdv_sends = CmiGetArgIntDesc(
+      argv, "+lci_max_rdv_sends", &a.max_rdv_sends,
+      "rendezvous-size sends a process keeps in flight; the rest wait their "
+      "turn (default: half the LCI packets that are not preposted receives)");
+  CmiGetArgIntDesc(argv, "+lci_post_tries", &a.post_tries,
+                   "attempts to hand LCI a send, with progress in between, "
+                   "before it is queued and the PE goes on (default: 4)");
+  a.send_stats = CmiGetArgFlagDesc(argv, "+lci_send_stats",
+      "each process that queued sends prints how many: at exit, and every 10 "
+      "seconds while any are queued");
+}
+
+void CommBackendLCI::init(char **argv) {
+  parseArgs(argv);
+  const Args &args = g_args;
+  int num_devices = args.ndevices;
+  CmiAssert(num_devices >= 1);
+  m_remote_free = args.remote_free;
 
   // Slingshot (cxi): hardware RX matching aborts once NIC list entries run out
   // ("LE resources not recovered"); hybrid falls back to software matching.
@@ -401,15 +461,7 @@ void CommBackendLCI::init(char **argv) {
   if (g_attr.backend == lci::attr_backend_t::ofi && g_attr.use_reg_cache &&
       getenv("LCI_ATTR_USE_REG_CACHE") == nullptr)
     g_attr.use_reg_cache = false;
-  // We will make sure the total packet number is always at least twice as large as the total preposted receives.
-  // We also set a minimum of 1024 preposted receives per device and increase the total number of packets if needed.
-  if (g_attr.net_max_recvs * num_devices > g_attr.npackets / 2) {
-    g_attr.net_max_recvs = g_attr.npackets / 2 / num_devices;
-    if (g_attr.net_max_recvs < 1024) {
-      g_attr.net_max_recvs = 1024;
-      g_attr.npackets = 1024 * num_devices * 2;
-    }
-  }
+  adjustPacketCounts(num_devices, g_attr.npackets, g_attr.net_max_recvs);
   // SMP mode has multiple PE threads per node sharing one device. The CXI
   // provider is not thread-safe without FI_THREAD_SAFE, so enable LCI's
   // built-in per-device trylock for all OFI operations.
@@ -425,14 +477,8 @@ void CommBackendLCI::init(char **argv) {
 #ifdef __APPLE__
   m_poll_yields_to_mr = g_attr.backend == lci::attr_backend_t::ofi;
 #endif
-  if (CmiGetArgFlagDesc(argv, "+lci_poll_yields_to_mr",
-                        "leave a device unpolled while memory is registered "
-                        "on it, except for one poll per ms (default on macOS "
-                        "with OFI)"))
-    m_poll_yields_to_mr = true;
-  if (CmiGetArgFlagDesc(argv, "+nolci_poll_yields_to_mr",
-                        "poll a device while memory is registered on it"))
-    m_poll_yields_to_mr = false;
+  if (args.poll_yields_to_mr >= 0)
+    m_poll_yields_to_mr = args.poll_yields_to_mr == 1;
   for (int i = 0; i < num_devices; i++) {
     m_devices[i] = lci::alloc_device();
     m_progress_locks[i].v.store(false, std::memory_order_relaxed);
@@ -447,16 +493,9 @@ void CommBackendLCI::init(char **argv) {
   // put cannot carry). The rcomps are checked as each kind registers them.
   // Every process decides alike: same provider, attributes and arguments.
   {
-    bool off = CmiGetArgFlagDesc(argv, "+lci_no_put_signal",
-                                 "do not use LCI put with remote completion "
-                                 "for a put with signal");
-    m_put_signal_emulate = CmiGetArgFlagDesc(
-        argv, "+lci_put_signal_emulate",
-        "carry the signal of a put with signal in a zero-length message after "
-        "the put completes, as LCI does on networks without write with "
-        "immediate data");
-    bool verbose = CmiGetArgFlagDesc(argv, "+lci_put_signal_verbose",
-                                     "report how a put's signal travels");
+    bool off = args.no_put_signal;
+    m_put_signal_emulate = args.put_signal_emulate;
+    bool verbose = args.put_signal_verbose;
     bool native = lci::get_default_net_context().get_attr_support_putimm();
     m_put_signal_native = native;
     m_put_signal_capable =
@@ -479,20 +518,11 @@ void CommBackendLCI::init(char **argv) {
   m_maxEager = lci::get_max_bcopy_size();
   m_rdvMax = ((long)g_attr.npackets -
               (long)g_attr.net_max_recvs * num_devices) / 2;
-  int rdvMax = 0;
-  if (CmiGetArgIntDesc(argv, "+lci_max_rdv_sends", &rdvMax,
-                       "rendezvous-size sends a process keeps in flight; the "
-                       "rest wait their turn (default: half the LCI packets "
-                       "that are not preposted receives)"))
-    m_rdvMax = rdvMax;
+  if (args.have_max_rdv_sends) m_rdvMax = args.max_rdv_sends;
   if (m_rdvMax < 1) m_rdvMax = 1;
-  CmiGetArgIntDesc(argv, "+lci_post_tries", &m_postTries,
-                   "attempts to hand LCI a send, with progress in between, "
-                   "before it is queued and the PE goes on (default: 4)");
+  m_postTries = args.post_tries;
   if (m_postTries < 1) m_postTries = 1;
-  m_sendStats = CmiGetArgFlagDesc(argv, "+lci_send_stats",
-      "each process that queued sends prints how many: at exit, and every 10 "
-      "seconds while any are queued");
+  m_sendStats = args.send_stats;
 #ifndef _WIN32
   // With +lci_send_stats, SIGUSR2 asks for the queue line, unless the program
   // uses the signal. exit() puts the default action back.
@@ -660,6 +690,7 @@ void CommBackendLCI::exit() {
   m_num_put_signal_kinds.store(0);
   lci::g_runtime_fina();
   lci::global_finalize();
+  closeBootstrap();
 
   // Only now, with no network progress left anywhere, release every PE's
   // mempool. Until this point any thread's progress() may still complete a
@@ -705,6 +736,134 @@ void CommBackendLCI::exitThread() {
 int CommBackendLCI::getMyNodeId() { return lci::get_rank_me(); }
 
 int CommBackendLCI::getNumNodes() { return lci::get_rank_n(); }
+
+static bool g_bootstrap_open = false;
+
+int bootstrapNumProcesses() {
+  if (!g_bootstrap_open) {
+    LCT_init();
+    LCT_pmi_initialize();
+    g_bootstrap_open = true;
+  }
+  return LCT_pmi_get_size();
+}
+
+void closeBootstrap() {
+  if (!g_bootstrap_open) return;
+  g_bootstrap_open = false;
+  LCT_pmi_finalize();
+  LCT_fina();
+}
+
+// True if the host has an RDMA device (InfiniBand or RoCE).
+static bool hostHasRdmaDevice() {
+  DIR *d = opendir("/sys/class/infiniband");
+  if (d == nullptr) return false;
+  bool found = false;
+  for (struct dirent *e; !found && (e = readdir(d)) != nullptr;)
+    found = e->d_name[0] != '.';
+  closedir(d);
+  return found;
+}
+
+// An LCI attribute from the environment, as LCI reads it, or def.
+static size_t lciAttrFromEnv(const char *name, size_t def) {
+  const char *v = getenv(name);
+  return v != nullptr ? (size_t)atoi(v) : def;
+}
+
+// The memory LCI registers for its packets: the packet pool, on every device.
+static unsigned long long packetMemoryBytes() {
+  size_t npackets = lciAttrFromEnv("LCI_ATTR_NPACKETS", LCI_PACKET_NUM_DEFAULT);
+  size_t max_recvs =
+      lciAttrFromEnv("LCI_ATTR_NET_MAX_RECVS", LCI_BACKEND_MAX_RECVS_DEFAULT);
+  size_t packet_size =
+      lciAttrFromEnv("LCI_ATTR_PACKET_SIZE", LCI_PACKET_SIZE_DEFAULT);
+  adjustPacketCounts(g_args.ndevices, npackets, max_recvs);
+  return (unsigned long long)npackets * packet_size * g_args.ndevices;
+}
+
+bool prepareLockedMemory() {
+  struct rlimit rl;
+  bool have = getrlimit(RLIMIT_MEMLOCK, &rl) == 0;
+  if (have && rl.rlim_cur != rl.rlim_max) {
+    rl.rlim_cur = rl.rlim_max;
+    setrlimit(RLIMIT_MEMLOCK, &rl);
+  }
+  const unsigned long long needed = packetMemoryBytes();
+  bool low = have && rl.rlim_max != RLIM_INFINITY && rl.rlim_max < needed &&
+             hostHasRdmaDevice();
+  // Every process publishes "-", or "<hard limit in KB>:<host name>", and
+  // reads every other's.
+  int rank = LCT_pmi_get_rank(), size = LCT_pmi_get_size();
+  char key[LCT_PMI_STRING_LIMIT + 1], value[LCT_PMI_STRING_LIMIT + 1];
+  char host[64] = "?";
+  gethostname(host, sizeof(host) - 1);
+  snprintf(key, sizeof(key), "reconverse_memlock_%d", rank);
+  if (low)
+    snprintf(value, sizeof(value), "%lu:%s",
+             (unsigned long)(rl.rlim_max / 1024), host);
+  else
+    snprintf(value, sizeof(value), "-");
+  LCT_pmi_publish(key, value);
+  LCT_pmi_barrier();
+  int nlow = 0;
+  char first[LCT_PMI_STRING_LIMIT + 1] = "";
+  for (int r = 0; r < size; r++) {
+    snprintf(key, sizeof(key), "reconverse_memlock_%d", r);
+    LCT_pmi_getname(r, key, value);
+    if (strcmp(value, "-") == 0) continue;
+    if (nlow++ == 0) snprintf(first, sizeof(first), "%s", value);
+  }
+  if (nlow == 0) return true;
+  unsigned long kb = 0;
+  char where[LCT_PMI_STRING_LIMIT + 1] = "?";
+  sscanf(first, "%lu:%255s", &kb, where);
+  const char *backend = getenv("LCI_ATTR_BACKEND");
+#ifdef LCI_BACKEND_ENABLE_OFI
+  bool ofi = backend == nullptr || strcasecmp(backend, "ofi") == 0;
+#else
+  bool ofi = false;
+#endif
+  if (!ofi) {
+    if (rank == 0)
+      CmiError(
+          "Reconverse> Error: %d of %d processes may lock at most %lu KB of "
+          "memory (ulimit -l; first on %s), and LCI registers %llu KB for its "
+          "packets over InfiniBand or RoCE. %s, so there is no TCP to fall "
+          "back to. Raise the hard limit, e.g. to unlimited by memlock in "
+          "/etc/security/limits.d for processes started over ssh.\n",
+          nlow, size, kb, where, needed / 1024,
+          backend != nullptr ? "LCI_ATTR_BACKEND selects LCI's ibv backend"
+                             : "This build's LCI has no ofi backend");
+    return false;
+  }
+  // Every process uses LCI's ofi backend; a set FI_PROVIDER is the user's
+  // choice of provider.
+  if (backend == nullptr) setenv("LCI_ATTR_BACKEND", "ofi", 1);
+  const char *provider = getenv("FI_PROVIDER");
+  if (provider == nullptr) setenv("FI_PROVIDER", "tcp", 1);
+  if (rank == 0 && provider != nullptr)
+    fprintf(stderr,
+            "Reconverse> Warning: %d of %d processes may lock at most %lu KB "
+            "of memory (ulimit -l; first on %s), less than the %llu KB LCI "
+            "registers for its packets over InfiniBand or RoCE. LCI runs over "
+            "libfabric (LCI_ATTR_BACKEND=ofi) with the provider FI_PROVIDER=%s "
+            "names; one that registers memory will fail.\n",
+            nlow, size, kb, where, needed / 1024, provider);
+  else if (rank == 0)
+    fprintf(stderr,
+            "Reconverse> Warning: %d of %d processes may lock at most %lu KB "
+            "of memory (ulimit -l; first on %s), less than the %llu KB LCI "
+            "registers for its packets over InfiniBand or RoCE, so LCI runs "
+            "over libfabric's tcp provider (LCI_ATTR_BACKEND=ofi, "
+            "FI_PROVIDER=tcp). For InfiniBand, raise the hard limit, e.g. to "
+            "unlimited by memlock in /etc/security/limits.d for processes "
+            "started over ssh. Set FI_PROVIDER to choose the provider "
+            "yourself.\n",
+            nlow, size, kb, where, needed / 1024);
+  return true;
+}
 
 AmHandler CommBackendLCI::registerAmHandler(CompHandler handler) {
   g_handlers.push_back(handler);
