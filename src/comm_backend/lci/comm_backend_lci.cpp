@@ -12,6 +12,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #if CMK_CUDA
@@ -172,10 +173,11 @@ void emulatedSignalPutDone(lci::status_t status) {
 
 // What an mr_t from registerMemory() points to: the buffer, and one LCI
 // registration per device, each made the first time a transfer asks for that
-// device (getDeviceMR; none for a region of 0 bytes). A transfer reads one
+// device (getDeviceMR); none for a region of 0 bytes. A transfer reads one
 // device's registration on each side, the device the buffer's owner exported
 // (see WireRMR), so registering on every device up front cost +lci_ndevices
-// registrations per buffer where one or two were used.
+// registrations per buffer where one or two were used. A device whose
+// registration LCI refused stays null, and the next request tries again.
 struct LazyMR {
   void *addr;
   size_t size;
@@ -188,6 +190,17 @@ struct LazyMR {
       slots[i].store(nullptr, std::memory_order_relaxed);
   }
 };
+
+// LCI threw from a post: it could not register a buffer that came without a
+// registration (a refused registration of host memory).
+// A get or put (rdma) can run without one-sided transfers: +nordma.
+[[noreturn]] void abortPostFailed(const char *what, const void *buf,
+                                  size_t size, int rank,
+                                  const std::runtime_error &e, bool rdma) {
+  CmiAbort("LCI backend: posting %s of %zu bytes at %p to process %d "
+           "failed: %s%s\n", what, size, buf, rank, e.what(),
+           rdma ? "; run with +nordma, which carries it in messages" : "");
+}
 
 // The longest stretch progressDevice leaves a device unpolled for
 // registrations, so that a run of overlapping ones cannot keep it unpolled.
@@ -894,11 +907,15 @@ CommBackendLCI::PostResult CommBackendLCI::postOp(PendingOp &op) {
   MRCallScope scope(mrCallsFor(op.dev, op.kind != PendingOp::AM &&
                                            op.mr == MR_NULL &&
                                            op.size > m_maxEager));
+  static const char *const kKind[] = {"an active message", "a get", "a put"};
+  lci::mr_t mr =
+      transferMR(op.mr, op.dev, kKind[op.kind], op.kind == PendingOp::AM);
+  try {
   switch (op.kind) {
   case PendingOp::AM:
     // the LCI tag carries remoteComp
     status = lci::post_am_x(op.rank, buf, op.size, m_local_comp, m_rcomp)
-                 .mr(getDeviceMR(op.mr, op.dev))
+                 .mr(mr)
                  .device(m_devices[op.dev])
                  .tag(op.remoteComp)
                  .user_context(args)();
@@ -906,17 +923,21 @@ CommBackendLCI::PostResult CommBackendLCI::postOp(PendingOp &op) {
   case PendingOp::GET:
     status = lci::post_get_x(op.rank, buf, op.size, m_local_comp,
                              op.remote_disp, op.rmr)
-                 .mr(getDeviceMR(op.mr, op.dev))
+                 .mr(mr)
                  .device(m_devices[op.dev])
                  .user_context(args)();
     break;
   case PendingOp::PUT:
     status = lci::post_put_x(op.rank, buf, op.size, m_local_comp,
                              op.remote_disp, op.rmr)
-                 .mr(getDeviceMR(op.mr, op.dev))
+                 .mr(mr)
                  .device(m_devices[op.dev])
                  .user_context(args)();
     break;
+  }
+  } catch (const std::runtime_error &e) {
+    abortPostFailed(kKind[op.kind], buf, op.size, op.rank, e,
+                    op.kind != PendingOp::AM);
   }
   if (status.is_posted()) return PostResult::posted;  // the callback frees args
   if (rdv) detail::rdvInflightSub(op.rank);
@@ -1139,6 +1160,7 @@ void CommBackendLCI::issueRget(int rank, const void *local_buf, size_t size,
                                 CompHandler localComp, void *user_context) {
   WireRMR remote = readWireRMR(rmr);
   int dev = checkedDeviceIndex(remote.device_idx);
+  transferMR(local_mr, dev, "a get's destination", false); // requesting PE
   uintptr_t remote_disp = (uintptr_t)remote_buf - remote.rmr.base;
   submit(PendingOp{PendingOp::GET, rank, dev, local_buf, size, local_mr,
                    localComp, 0, user_context, remote_disp, remote.rmr});
@@ -1149,6 +1171,7 @@ void CommBackendLCI::issueRput(int rank, const void *local_buf, size_t size,
                                 CompHandler localComp, void *user_context) {
   WireRMR remote = readWireRMR(rmr);
   int dev = checkedDeviceIndex(remote.device_idx);
+  transferMR(local_mr, dev, "a put's source", false); // requesting PE
   submit(PendingOp{PendingOp::PUT, rank, dev, local_buf, size, local_mr,
                    localComp, 0, user_context, remote_disp, remote.rmr});
 }
@@ -1225,22 +1248,26 @@ void CommBackendLCI::issueRputSignal(int rank, const void *local_buf,
   DeviceMRCalls *mrCalls = mrCallsFor(
       dev, local_mr == MR_NULL &&
                size + sizeof(lci::tag_t) + sizeof(lci::rcomp_t) > m_maxEager);
+  lci::mr_t mr =
+      transferMR(local_mr, dev, "a put with signal's source", false);
   if (m_put_signal_emulate) {
     // A plain write, reported when the network has completed it (not merely
     // when the source is free, as a buffer-copied put is), then the message.
     auto args = new EmulatedSignalArgs{localComp, user_context, rank, dev,
                                        rcomp, signal};
     do {
-      {
+      try {
         MRCallScope scope(mrCalls);
         status = lci::post_put_x(rank, const_cast<void *>(local_buf), size,
                                  m_emulated_signal_comp, remote_disp,
                                  remote.rmr)
-                     .mr(getDeviceMR(local_mr, dev))
+                     .mr(mr)
                      .device(m_devices[dev])
                      .comp_semantic(lci::comp_semantic_t::network)
                      .user_context(args)
                      .allow_retry(allow_retry)();
+      } catch (const std::runtime_error &e) {
+        abortPostFailed("a put with signal", local_buf, size, rank, e, true);
       }
       if (allow_retry) progressForPost(dev);
     } while (status.is_retry());
@@ -1253,11 +1280,11 @@ void CommBackendLCI::issueRputSignal(int rank, const void *local_buf,
   }
   auto args = new localCallbackArgs{localComp, user_context};
   do {
-    {
+    try {
       MRCallScope scope(mrCalls);
       status = lci::post_put_x(rank, const_cast<void *>(local_buf), size,
                                m_local_comp, remote_disp, remote.rmr)
-                   .mr(getDeviceMR(local_mr, dev))
+                   .mr(mr)
                    .device(m_devices[dev])
                    .remote_comp(rcomp)
                    .tag(signal)
@@ -1266,6 +1293,8 @@ void CommBackendLCI::issueRputSignal(int rank, const void *local_buf,
                                       : lci::comp_semantic_t::network)
                    .user_context(args)
                    .allow_retry(allow_retry)();
+    } catch (const std::runtime_error &e) {
+      abortPostFailed("a put with signal", local_buf, size, rank, e, true);
     }
     if (allow_retry) progressForPost(dev);
   } while (status.is_retry());
@@ -1420,23 +1449,84 @@ mr_t CommBackendLCI::registerMemory(void *addr, size_t size) {
 // not on the send path the first time a device sends from it.
 mr_t CommBackendLCI::registerMemoryAllDevices(void *addr, size_t size) {
   mr_t mr = registerMemory(addr, size);
-  for (int i = 0; i < (int)m_devices.size(); i++)
-    getDeviceMR(mr, i);
+  for (int i = 0; i < (int)m_devices.size(); i++) {
+    char why[kRegistrationErrorBytes];
+    why[0] = '\0';
+    if (getDeviceMR(mr, i, why, sizeof(why)).is_empty())
+      CmiAbort("LCI backend: the network refused to register a message pool "
+               "block of %zu bytes at %p on network device %d: %s\n", size,
+               addr, i, why);
+  }
   return mr;
 }
 
-size_t CommBackendLCI::getRMR(mr_t mr, const void *base, void *addr,
-                              size_t size) {
+// Whether mr is a buffer that a transfer needs registered (not MR_NULL, not
+// 0 bytes).
+static bool needsRegistration(mr_t mr) {
+  return mr != MR_NULL && static_cast<LazyMR *>(mr)->size > 0;
+}
+
+// Whether mr's buffer has a registration on dev, or needs none.
+bool CommBackendLCI::registeredOn(mr_t mr, int dev, char *why,
+                                  size_t whyBytes) {
+  return !needsRegistration(mr) ||
+         !getDeviceMR(mr, dev, why, whyBytes).is_empty();
+}
+
+bool CommBackendLCI::ensureRegisteredFor(mr_t mr, const void *rkey,
+                                         char *why, size_t whyBytes) {
+  WireRMR remote = readWireRMR(const_cast<void *>(rkey));
+  return registeredOn(mr, checkedDeviceIndex(remote.device_idx), why,
+                      whyBytes);
+}
+
+// The abort of a transfer of a buffer whose registration on device dev LCI
+// refused (doc/internals/persistent-family.md, "A registration the NIC
+// refuses"): a message's buffer is the runtime's host memory, and a get's or
+// put's is a zero-copy buffer, which +nordma carries in messages instead.
+[[noreturn]] void CommBackendLCI::abortRefused(mr_t mr, int dev,
+                                               const char *what, bool message,
+                                               const char *why) {
+  auto region = static_cast<LazyMR *>(mr);
+  if (message)
+    CmiAbort("LCI backend: %s: the network refused to register message "
+             "memory (host) at %p (%zu bytes) on network device %d: %s\n",
+             what, region->addr, region->size, dev, why);
+  CmiAbort("LCI backend: %s: the network refused to register %p (%zu bytes) "
+           "on network device %d: %s. A zero-copy buffer has no path through "
+           "host memory here [combo P52]; run with +nordma, which carries "
+           "zero-copy transfers in messages\n",
+           what, region->addr, region->size, dev, why);
+}
+
+lci::mr_t CommBackendLCI::transferMR(mr_t mr, int dev, const char *what,
+                                     bool message) {
+  lci::mr_t m = getDeviceMR(mr, dev);
+  if (m.is_empty() && needsRegistration(mr)) {
+    char why[kRegistrationErrorBytes];
+    why[0] = '\0';
+    m = getDeviceMR(mr, dev, why, sizeof(why)); // again, for LCI's message
+    if (m.is_empty()) abortRefused(mr, dev, what, message, why);
+  }
+  return m;
+}
+
+// The owner's own device, so one-sided traffic spreads over the devices the
+// way the buffers' owners do. A thread that is not a PE uses device 0.
+static int exportDevice() {
+  int dev = detail::g_thread_context.device_idx;
+  return dev < 0 ? 0 : dev;
+}
+
+bool CommBackendLCI::tryGetRMR(mr_t mr, const void *base, void *addr,
+                               size_t size, char *why, size_t whyBytes) {
   if (addr && size >= sizeof(WireRMR)) {
-    // The owner's own device, so one-sided traffic spreads over the devices
-    // the way the buffers' owners do. A thread that is not a PE uses device 0.
-    int dev = detail::g_thread_context.device_idx;
-    if (dev < 0)
-      dev = 0;
+    int dev = exportDevice();
     WireRMR w{};
     w.device_idx = dev;
     // A region of 0 bytes has no registration, and its rmr stays zero.
-    lci::mr_t local = getDeviceMR(mr, dev);
+    lci::mr_t local = getDeviceMR(mr, dev, why, whyBytes);
+    if (local.is_empty() && needsRegistration(mr)) return false;
     if (!local.is_empty()) {
       w.rmr = lci::get_rmr(local);
       // Remote addresses are rmr.base plus the displacement; mr_base, the
@@ -1450,6 +1540,17 @@ size_t CommBackendLCI::getRMR(mr_t mr, const void *base, void *addr,
     }
     std::memcpy(addr, &w, sizeof(w));
   }
+  return true;
+}
+
+size_t CommBackendLCI::getRMR(mr_t mr, const void *base, void *addr,
+                              size_t size) {
+  char why[kRegistrationErrorBytes];
+  why[0] = '\0';
+  if (!tryGetRMR(mr, base, addr, size, why, sizeof(why)))
+    abortRefused(mr, exportDevice(),
+                 "a buffer exported for one-sided transfers (CmiSetRdmaBufferInfo, a "
+                 "persistent channel)", false, why);
   return sizeof(WireRMR);
 }
 
@@ -1594,7 +1695,10 @@ public:
 // A region of 0 bytes is registered on no device and gets the empty mr_t:
 // libfabric's efa provider refuses a registration of 0 bytes, and no transfer
 // reaches the backend with 0 bytes (CmiIssueRget, CmiIssueRput).
-lci::mr_t CommBackendLCI::getDeviceMR(mr_t mr, int device_idx) {
+// A registration LCI refuses (it throws std::runtime_error) returns the empty
+// mr_t, with LCI's message in why if not null, and leaves the slot empty.
+lci::mr_t CommBackendLCI::getDeviceMR(mr_t mr, int device_idx, char *why,
+                                      size_t whyBytes) {
   if (mr == MR_NULL) {
     return lci::mr_t();
   }
@@ -1611,9 +1715,23 @@ lci::mr_t CommBackendLCI::getDeviceMR(mr_t mr, int device_idx) {
     // BufferDeviceScope)
     BufferDeviceScope onBufferDevice(region->addr);
 #endif
-    lci::mr_impl_t *mine = lci::register_memory_x(region->addr, region->size)
-                               .device(m_devices[device_idx])()
-                               .get_impl();
+    lci::mr_impl_t *mine = nullptr;
+    try {
+      RegistrationRefuser refuses =
+          g_testRefuser.load(std::memory_order_acquire);
+      if (refuses != nullptr &&
+          refuses(region->addr, region->size, device_idx))
+        // as long as LCI's message, and with the cause at its end too
+        throw std::runtime_error(std::string(300, '-') +
+                                 " refused for a test "
+                                 "(setTestRegistrationRefuser)");
+      mine = lci::register_memory_x(region->addr, region->size)
+                 .device(m_devices[device_idx])()
+                 .get_impl();
+    } catch (const std::runtime_error &e) {
+      if (why != nullptr && whyBytes > 0) snprintf(why, whyBytes, "%s", e.what());
+    }
+    if (mine == nullptr) return lci::mr_t();
     if (slot.compare_exchange_strong(impl, mine, std::memory_order_acq_rel,
                                      std::memory_order_acquire)) {
       impl = mine;

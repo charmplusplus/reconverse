@@ -753,16 +753,14 @@ void CmiRegionSetQdHook(CmiRegionQdFn fn);
    device region with the network (GPUDirect), whichever path its transfers
    take; +nordma, or a network without put with signal (+lci_no_put_signal),
    avoids that, since no device transfer then uses the registration. The
-   NIC must be able to register device memory (GPUDirect RDMA: the peermem
-   kernel module, or DMA-BUF): a region's memory, and a device source or
-   get destination through the network. If a registration fails, LCI
-   aborts inside it (at CmiRegionCreate for a region, when the transfer is
-   issued otherwise); it is not staged. The remedy is +nordma, which also
-   turns off one-sided transfers for host regions, or +lci_no_put_signal;
-   device transfers to another process are then staged. A fallback that
-   stages a transfer whose registration fails is tracked in reconverse#395
-   (https://github.com/charmplusplus/reconverse/issues/395; it depends on
-   uiuc-hpc/lci#248). The network path needs allocationBase and allocationId in
+   NIC registers device memory through GPUDirect RDMA (the peermem kernel
+   module, or DMA-BUF): a region's memory, and a device source or get
+   destination through the network. Where it refuses (LCI throws, unless
+   LCT_ABORT_ON_ASSERT=1), the transfers are staged instead: a region
+   refused at CmiRegionCreate is reached from other processes through
+   staging (host memory: messages), and a source or destination refused at
+   a transfer stages that transfer and later ones from or into its
+   allocation, with one notice per process for each. The network path needs allocationBase and allocationId in
    the origin's table: the source (get: destination), when it is device memory, is registered once per allocation and kept
    (+region_device_reg_cache, default 1024), checked against the
    allocation's id at every later transfer (staging registers nothing). Device memory for which no

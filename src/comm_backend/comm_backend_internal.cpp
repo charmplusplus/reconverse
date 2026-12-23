@@ -344,6 +344,28 @@ size_t getRMR(mr_t mr, const void *base, void *addr, size_t size) {
   return gCommBackend->getRMR(mr, base, addr, size);
 }
 
+bool ensureRegisteredFor(mr_t mr, const void *rkey, char *why,
+                         size_t whyBytes) {
+  if (gCommBackend == nullptr) {
+    return true;
+  }
+  return gCommBackend->ensureRegisteredFor(mr, rkey, why, whyBytes);
+}
+
+bool tryGetRMR(mr_t mr, const void *base, void *addr, size_t size, char *why,
+               size_t whyBytes) {
+  if (gCommBackend == nullptr) {
+    return true;
+  }
+  return gCommBackend->tryGetRMR(mr, base, addr, size, why, whyBytes);
+}
+
+std::atomic<RegistrationRefuser> g_testRefuser{nullptr};
+
+void setTestRegistrationRefuser(RegistrationRefuser refuses) {
+  g_testRefuser.store(refuses, std::memory_order_release);
+}
+
 void deregisterMemory(mr_t mr) {
   if (gCommBackend == nullptr) {
     return;

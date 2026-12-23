@@ -7,9 +7,10 @@
  * The fatal-signal handler (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT) uses
  * only backtrace_symbols_fd, which allocates nothing, then re-raises the
  * signal with its default disposition restored, so the exit status and any
- * core dump are those of the original fault. +truecrash leaves the handlers
- * uninstalled, for a debugger or a core dump that should see the fault
- * first-hand.
+ * core dump are those of the original fault. A std::terminate handler turns
+ * an uncaught C++ exception into a CmiAbort with the exception's text.
+ * +truecrash leaves the handlers uninstalled, for a debugger or a core dump
+ * that should see the fault first-hand.
  *
  * Symbols inside the executable itself resolve on Linux only when it is
  * linked with -rdynamic (reconverse's CMake interface adds it to consumers);
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 
 static const int kMaxFrames = 64;
 
@@ -48,6 +50,46 @@ CMI_NOINLINE void CmiPrintStackTrace(int nSkip) {
   const int n = CmiCaptureStack(frames, kMaxFrames, nSkip + 1);
   fprintf(stderr, "[%d] Stack trace (most recent call first):\n", CmiMyPe());
   CmiPrintStack(frames, n);
+}
+
+// std::terminate: an exception no code caught (inside LCI's progress, for
+// example) ends the run through CmiAbort, so its text is printed and the
+// launcher ends every process.
+static void uncaughtExceptionHandler() {
+  std::exception_ptr e = std::current_exception();
+  if (e) {
+    try {
+      std::rethrow_exception(e);
+    } catch (const std::exception &x) {
+      CmiAbort("uncaught C++ exception: %s\n", x.what());
+    } catch (...) {
+      CmiAbort("uncaught C++ exception, not a std::exception\n");
+    }
+  }
+  CmiAbort("std::terminate called without an exception\n");
+}
+
+// The handler std::set_terminate replaced, for CmiRestoreTerminateHandler;
+// null until CmiInitCrashHandlers installs ours.
+static std::terminate_handler g_previousTerminate = nullptr;
+static bool g_terminateInstalled = false;
+
+static void installTerminateHandler() {
+  g_previousTerminate = std::set_terminate(uncaughtExceptionHandler);
+  g_terminateInstalled = true;
+}
+
+void CmiInstallThreadTerminateHandler() {
+  if (g_terminateInstalled) std::set_terminate(uncaughtExceptionHandler);
+}
+
+void CmiAbortCaughtException() {
+  if (!g_terminateInstalled) std::terminate(); // +truecrash
+  uncaughtExceptionHandler();
+}
+
+void CmiRestoreTerminateHandler() {
+  if (g_terminateInstalled) std::set_terminate(g_previousTerminate);
 }
 
 #ifdef _WIN32
@@ -141,6 +183,9 @@ static const char *exceptionName(DWORD code, const char **signame) {
   }
 }
 
+// The filter SetUnhandledExceptionFilter replaced (the CRT's), or null.
+static LPTOP_LEVEL_EXCEPTION_FILTER g_previousFilter = nullptr;
+
 // The frames of the faulting thread, walked by DbgHelp from the context the
 // exception recorded: the faulting instruction first, then return addresses.
 // Returns 0 when this CPU has no walk here.
@@ -187,6 +232,9 @@ static int walkFaultStack(const CONTEXT *faultCtx, void **frames, int max) {
 
 static LONG WINAPI fatalExceptionFilter(EXCEPTION_POINTERS *ep) {
   const EXCEPTION_RECORD *rec = ep->ExceptionRecord;
+  // An uncaught C++ exception: the CRT's filter calls std::terminate
+  if (rec->ExceptionCode == 0xE06D7363 && g_previousFilter != nullptr)
+    return g_previousFilter(ep);
   const char *signame;
   const char *what = exceptionName(rec->ExceptionCode, &signame);
   fprintf(stderr, "[%d] Fatal signal (%s): %s, exception 0x%08lx at %p",
@@ -246,11 +294,12 @@ void CmiInitCrashHandlers(char **argv) {
                         "Leave fatal signals uncaught: no stack trace, the "
                         "original fault reaches the debugger or core dump"))
     return;
+  installTerminateHandler();
   // No "abort() has been called" or fault-reporting dialog box: a crashed
   // run on a desktop must still exit by itself.
   _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
   SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-  SetUnhandledExceptionFilter(fatalExceptionFilter);
+  g_previousFilter = SetUnhandledExceptionFilter(fatalExceptionFilter);
   signal(SIGABRT, abortSignalHandler);
 }
 
@@ -366,6 +415,7 @@ void CmiInitCrashHandlers(char **argv) {
                         "Leave fatal signals uncaught: no stack trace, the "
                         "original fault reaches the debugger or core dump"))
     return;
+  installTerminateHandler();
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = fatalSignalHandler;

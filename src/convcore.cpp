@@ -606,6 +606,7 @@ void ConverseExit(int exitcode)
 // down and the other PE threads are joined; the process keeps running.
 void ConverseInteropFinalize() {
   CmiNodeTeardown("ConverseInteropFinalize");
+  CmiRestoreTerminateHandler();
 }
 
 void StartInteropScheduler();
@@ -643,7 +644,14 @@ static void *converseRunPeThread(void *arg) {
 
 #ifdef _WIN32
 static unsigned __stdcall converseRunPeThreadWin(void *arg) {
-  converseRunPeThread(arg);
+  CmiInstallThreadTerminateHandler(); // per thread under MSVC
+  // An exception leaving this function reaches the CRT's noexcept thread
+  // start, which calls std::terminate with no current exception.
+  try {
+    converseRunPeThread(arg);
+  } catch (...) {
+    CmiAbortCaughtException();
+  }
   return 0;
 }
 #endif

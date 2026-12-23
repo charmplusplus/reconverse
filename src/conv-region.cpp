@@ -61,11 +61,27 @@ enum Path {
   kNumPaths
 };
 std::atomic<bool> g_pathShown[kNumPaths] = {};
+// regions whose registration the network refused, and their notice
+std::atomic<int> g_regionRefusals{0};
+std::atomic<bool> g_regionRefusedWarned{false};
 #if CMI_REGION_CHECKS
 int g_completionDelayUs = 0;   // +region_test_completion_delay
 int g_registrationDelayMs = 0; // +region_test_registration_delay
 bool g_noticeFirst = false;    // +region_test_notice_first
 int g_takeDelayMs = 0;         // +region_test_take_delay
+// +region_test_refuse_device_reg: the backend refuses device memory, on
+// every LCI device or on +region_test_refuse_lci_device's
+int g_refuseLciDevice = -1;
+bool refuseDeviceMemory(const void *p, size_t, int dev) {
+  const CmiDeviceOps *ops = deviceOps();
+  return (g_refuseLciDevice < 0 || dev == g_refuseLciDevice) &&
+         ops != nullptr && ops->pointerDevice(p) >= 0;
+}
+// +region_test_refuse_region_reg: the backend refuses whatever is registered
+// while g_refusingRegion is set, around CmiRegionCreate's registration
+bool g_refuseRegions = false;
+thread_local bool g_refusingRegion = false;
+bool refuseRegionMemory(const void *, size_t, int) { return g_refusingRegion; }
 #endif
 
 // Flag bits and device numbers not defined yet are refused, so that they
@@ -1164,6 +1180,29 @@ void CmiRegionNodeInit(char **argv) {
                    "completed) untaken from when it first finds it not "
                    "empty, so that the owner can act while an index is on "
                    "it");
+  int refuseNode = -2;
+  CmiGetArgIntDesc(argv, "+region_test_refuse_lci_device", &g_refuseLciDevice,
+                   "error-checking builds, for tests: with "
+                   "+region_test_refuse_device_reg, refuse device memory "
+                   "only on this LCI device");
+  if (CmiGetArgIntDesc(argv, "+region_test_refuse_device_reg", &refuseNode,
+                       "error-checking builds, for tests: the network "
+                       "refuses to register device memory in process N, or "
+                       "in every process for -1 (not combined with "
+                       "+region_test_refuse_region_reg)") &&
+      (refuseNode == -1 || refuseNode == comm_backend::getMyNodeId()))
+    comm_backend::setTestRegistrationRefuser(refuseDeviceMemory);
+  refuseNode = -2;
+  if (CmiGetArgIntDesc(argv, "+region_test_refuse_region_reg", &refuseNode,
+                       "error-checking builds, for tests: the network "
+                       "refuses to register the memory of regions created in "
+                       "process N (CmiRegionCreate), or in every process for "
+                       "-1; replaces +region_test_refuse_device_reg, the two "
+                       "do not combine") &&
+      (refuseNode == -1 || refuseNode == comm_backend::getMyNodeId())) {
+    g_refuseRegions = true;
+    comm_backend::setTestRegistrationRefuser(refuseRegionMemory);
+  }
 #endif
   deviceNodeInit(argv);
   shmNodeInit(argv, g_counterLimit, g_verbose);
@@ -1550,10 +1589,37 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
   // through host memory (deviceVia) and no transfer uses the rkey.
   if (g_useRma && CmiNumNodes() > 1 &&
       (kind != CMI_MEM_DEVICE || g_usePutSignal)) {
-    // registered once, on this PE's network device (design 6); the backend
-    // registers device memory by the pointer's kind (GPUDirect)
+    // registered once, on the network device of this PE that the rkey
+    // names (design 6; GPUDirect for device memory). Refused, the region has
+    // no rkey: other processes send puts and gets as messages, or stage
+    // device ones (putRemote, CmiGet, deviceVia).
     r->mr = comm_backend::registerMemory(base, bytes);
-    comm_backend::getRMR(r->mr, base, r->rkey, sizeof(r->rkey));
+    char why[comm_backend::kRegistrationErrorBytes];
+    why[0] = '\0';
+#if CMI_REGION_CHECKS
+    g_refusingRegion = g_refuseRegions;
+#endif
+    bool exported = comm_backend::tryGetRMR(
+        r->mr, base, r->rkey, sizeof(r->rkey), why, sizeof(why));
+#if CMI_REGION_CHECKS
+    g_refusingRegion = false;
+#endif
+    if (!exported) {
+      comm_backend::deregisterMemory(r->mr);
+      r->mr = comm_backend::MR_NULL;
+      int k = g_regionRefusals.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (noticeDue(g_regionRefusedWarned))
+        CmiError("Reconverse> regions: CmiRegionCreate on PE %d: the network "
+                 "refused to register %s memory at %p (%zu bytes): %s; %s "
+                 "from other processes to this region %s (region %d refused "
+                 "in this process)\n",
+                 CmiMyPe(), kind == CMI_MEM_DEVICE ? "device" : "host", base,
+                 bytes, why,
+                 kind == CMI_MEM_DEVICE ? "device puts and gets" : "puts and gets",
+                 kind == CMI_MEM_DEVICE ? "are staged through host memory"
+                                        : "travel as messages",
+                 k);
+    }
   }
   r->expectedUncounted = 0;
   r->devHandleState = 0;
@@ -2114,7 +2180,8 @@ void deviceTransfer(CmiAttachmentRec *a, void *dst, const void *src,
 // batch's completion sends the put message from it, which ends the put
 // (putDone). A 0-byte put has nothing to wait for: it is the put message at
 // the call. CMI_REGION_EUNSUPPORTED, with nothing done, for device memory
-// as src whose allocation cannot be found (sourceAcquire).
+// as src whose allocation cannot be found (sourceAcquire); staged for one
+// whose registration the network refused.
 int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
                      size_t bytes, CmiCounter local, void *stream,
                      bool staged) {
@@ -2125,8 +2192,13 @@ int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
     checkPutMessageBytes(bytes);
   } else if (bytes > 0) {
     checkLocalState(a, "CmiPut");
-    if (!sourceAcquire(src, bytes, "CmiPut", &reg, &mr))
+    bool refused = false;
+    if (!sourceAcquire(src, bytes, "CmiPut", t.rkey, &reg, &mr, &refused))
       return CMI_REGION_EUNSUPPORTED;
+    if (refused) {
+      staged = true;
+      checkPutMessageBytes(bytes);
+    }
   }
   CmiAttachRec *rec = beginRemote(a, "CmiPut");
   counted(a);
@@ -2161,7 +2233,8 @@ int putDeviceNetwork(CmiAttachmentRec *a, size_t offset, const void *src,
 // batch's completion sends the get request, and a reply into device memory
 // is copied in on the runtime stream (getReplyHandler). A 0-byte get
 // completes at the call, as a host one does. CMI_REGION_EUNSUPPORTED, with
-// nothing done, for device memory as dst whose allocation cannot be found.
+// nothing done, for device memory as dst whose allocation cannot be found;
+// staged for one whose registration the network refused.
 int getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
                      size_t offset, CmiCounter local, void *stream,
                      bool staged) {
@@ -2174,9 +2247,12 @@ int getDeviceNetwork(void *dst, size_t bytes, CmiAttachmentRec *a,
   }
   comm_backend::mr_t mr = comm_backend::MR_NULL;
   SourceReg *reg = nullptr;
-  if (staged) checkGetMessageBytes(bytes);
-  else if (!sourceAcquire(dst, bytes, "CmiGet", &reg, &mr))
+  bool refused = false;
+  if (!staged &&
+      !sourceAcquire(dst, bytes, "CmiGet", t.rkey, &reg, &mr, &refused))
     return CMI_REGION_EUNSUPPORTED;
+  if (refused) staged = true;
+  if (staged) checkGetMessageBytes(bytes);
   CmiAttachRec *rec = beginRemote(a, "CmiGet");
   showPath(staged ? kPathGetDeviceStaged : kPathGetDeviceRdma, bytes, t);
   qdCount(1, 0); // the get
@@ -2569,13 +2645,15 @@ DeviceVia cmi_region::deviceVia(const CmiTarget &t, const char **why) {
     w = !g_useRma ? "the network has no one-sided transfers"
                   : "the network has no put with signal";
     v = kViaStaged;
+  } else if (!(t.flags & kTargetHasRkey)) {
+    // with put with signal every device region is registered when there is
+    // another process (CmiRegionCreate), unless the network refused it
+    w = "the network refused to register the owner's device memory";
+    v = kViaStaged;
   } else if (ops->allocationBase == nullptr || ops->allocationId == nullptr) {
     w = "this process's device operations have no allocationBase or "
         "allocationId, which register device memory with the network";
   } else {
-    // with put with signal every region is registered when there is another
-    // process (CmiRegionCreate), so its target has an rkey
-    CmiAssert(t.flags & kTargetHasRkey);
     v = kViaNetwork;
   }
   if (why != nullptr) *why = w;

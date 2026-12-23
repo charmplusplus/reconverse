@@ -115,8 +115,13 @@ public:
   bool canAllreduce(void) override { return true; }
   void allreduceSumLong(long *inout, int n) override;
   mr_t registerMemory(void *addr, size_t size) override;
-  // registerMemory, then registered on every device at once
+  // registerMemory, then registered on every device at once; aborts if the
+  // network refuses it
   mr_t registerMemoryAllDevices(void *addr, size_t size);
+  bool ensureRegisteredFor(mr_t mr, const void *rkey, char *why,
+                           size_t whyBytes) override;
+  bool tryGetRMR(mr_t mr, const void *base, void *addr, size_t size, char *why,
+                 size_t whyBytes) override;
   // The registration of a region on one of our devices, for LCI to receive into
   lci::mr_t getMRForDevice(mr_t mr, lci::device_t device);
   size_t getRMR(mr_t mr, const void *base, void *addr, size_t size) override;
@@ -240,7 +245,15 @@ private:
   int getThreadLocalDeviceIndex();
 
   lci::device_t getThreadLocalDevice();
-  lci::mr_t getDeviceMR(mr_t mr, int device_idx);
+  lci::mr_t getDeviceMR(mr_t mr, int device_idx, char *why = nullptr,
+                        size_t whyBytes = 0);
+  bool registeredOn(mr_t mr, int dev, char *why, size_t whyBytes);
+  // getDeviceMR for a transfer (what; message: an active message's buffer)
+  // of mr's buffer on device dev; aborts if the network refused to register
+  // it there
+  lci::mr_t transferMR(mr_t mr, int dev, const char *what, bool message);
+  [[noreturn]] void abortRefused(mr_t mr, int dev, const char *what,
+                                 bool message, const char *why);
   bool progressDevice(int device_idx);
   // Progress the caller's device and, if different, the one it posts on.
   void progressForPost(int device_idx);

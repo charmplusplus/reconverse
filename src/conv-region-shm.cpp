@@ -200,7 +200,7 @@ bool areaName(char *out, size_t n, uint32_t pid, int node, char kind) {
 // that something failed: printed in every build the first time for its
 // flag, and every time under +region_verbose.
 void warn(std::atomic<bool> &once, const char *fmt, ...) {
-  if (once.exchange(true) && !g_verbose) return;
+  if (!noticeDue(once)) return;
   char s[512];
   va_list ap;
   va_start(ap, fmt);
@@ -458,6 +458,10 @@ RegionSlot *peerSlotOf(const PeerArea &pa, int rank, uint32_t slot) {
 std::atomic<char *> CmiRegionFiredHeads{nullptr};
 
 namespace cmi_region {
+
+bool noticeDue(std::atomic<bool> &once) {
+  return !once.exchange(true) || g_verbose;
+}
 
 void shmNodeInit(char **argv, uint32_t linesPerRank, bool verbose) {
   g_lock = CmiCreateLock();

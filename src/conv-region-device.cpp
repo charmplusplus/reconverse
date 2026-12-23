@@ -379,6 +379,7 @@ struct SourceReg {
   comm_backend::mr_t mr;
   int inFlight; // transfers issued and not locally complete
   uint64_t lastUse;
+  bool refused; // the network refused to register it: transfers stage
 };
 
 } // namespace cmi_region
@@ -386,6 +387,9 @@ struct SourceReg {
 namespace {
 
 std::atomic<bool> g_unregWarned{false};
+// device allocations whose registration the network refused, and their notice
+int g_sourceRefusals = 0; // under g_regLock
+std::atomic<bool> g_sourceRefusedWarned{false};
 
 // No registration for [p, p + bytes): true for host memory (the backend
 // registers it for the transfer); false for device memory, with one
@@ -427,9 +431,11 @@ void regRemoveFreed(SourceReg *e, std::vector<SourceReg *> &dead) {
 namespace cmi_region {
 
 bool sourceAcquire(const void *p, size_t bytes, const char *call,
-                   SourceReg **reg, comm_backend::mr_t *mr) {
+                   const void *rkey, SourceReg **reg, comm_backend::mr_t *mr,
+                   bool *refused) {
   *reg = nullptr;
   *mr = comm_backend::MR_NULL;
+  *refused = false;
   const CmiDeviceOps *ops = deviceOps();
   uint64_t id = 0;
   if (ops->allocationId(p, &id) != 0)
@@ -464,7 +470,8 @@ bool sourceAcquire(const void *p, size_t bytes, const char *call,
              o != g_regs.end() && o->first < base + n;)
           regRemoveFreed((o++)->second, dead);
         e = new SourceReg{base, n, id,
-                          comm_backend::registerMemory((void *)base, n), 0, 0};
+                          comm_backend::registerMemory((void *)base, n), 0, 0,
+                          false};
         g_regs[base] = e;
         while (g_regs.size() > g_regMax) {
           SourceReg *lru = nullptr;
@@ -485,7 +492,10 @@ bool sourceAcquire(const void *p, size_t bytes, const char *call,
                               }));
       }
     }
-    if (e != nullptr) {
+    if (e != nullptr && e->refused) {
+      e->lastUse = ++g_regClock;
+      *refused = true;
+    } else if (e != nullptr) {
       e->inFlight++;
       e->lastUse = ++g_regClock;
       *mr = e->mr;
@@ -494,6 +504,40 @@ bool sourceAcquire(const void *p, size_t bytes, const char *call,
   for (SourceReg *d : dead) {
     comm_backend::deregisterMemory(d->mr);
     delete d;
+  }
+  if (*refused) return true;
+  // registered now, on the device the transfer will use, so that a refusal
+  // is known before the transfer chooses its path; one atomic load once done
+  // LCI's message, written only on a refusal
+  char text[comm_backend::kRegistrationErrorBytes];
+  text[0] = '\0';
+  if (e != nullptr &&
+      !comm_backend::ensureRegisteredFor(e->mr, rkey, text, sizeof(text))) {
+    uintptr_t base;
+    size_t n;
+    int k = 0;
+    bool show = false;
+    {
+      std::lock_guard<std::mutex> g(g_regLock);
+      e->inFlight--;
+      if (!e->refused) { // one count and notice per allocation
+        e->refused = true;
+        k = ++g_sourceRefusals;
+        show = noticeDue(g_sourceRefusedWarned);
+      }
+      base = e->base;
+      n = e->bytes;
+    }
+    *refused = true;
+    *mr = comm_backend::MR_NULL;
+    if (show)
+      CmiError("Reconverse> regions: %s from process %d: the network refused "
+               "to register device memory at %p (the allocation at %p, %zu "
+               "bytes): %s; device puts from it and gets into it to other "
+               "processes are staged through host memory (allocation %d "
+               "refused in this process)\n",
+               call, CmiMyNode(), p, (void *)base, n, text, k);
+    return true;
   }
   *reg = e;
   return e != nullptr || unregistered(ops, p, bytes, call, why);

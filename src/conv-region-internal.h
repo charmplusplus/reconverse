@@ -339,10 +339,18 @@ struct SourceReg;
 // allocationBase fails, or the range runs past the allocation): host
 // memory gets *reg null and *mr MR_NULL (the backend registers it for the
 // transfer); device memory returns false, with one notice per process.
-// Aborts if an entry of a freed allocation still has transfers in flight.
-// On the calling PE, never inside a network completion.
+// The registration is made on the network device of the target whose rkey
+// is given; where the network refuses it (now, or earlier while the entry
+// was cached): true, *reg null, *mr MR_NULL and *refused true (the caller
+// stages), with one notice per process. Aborts if an entry of a freed
+// allocation still has transfers in flight. On the calling PE, never inside
+// a network completion.
 bool sourceAcquire(const void *p, size_t bytes, const char *call,
-                   SourceReg **reg, comm_backend::mr_t *mr);
+                   const void *rkey, SourceReg **reg, comm_backend::mr_t *mr,
+                   bool *refused);
+// True the first time for once, and every time under +region_verbose: the
+// rule of the regions' notices.
+bool noticeDue(std::atomic<bool> &once);
 // Lowers its in-flight count; any thread. Null is allowed.
 void sourceRelease(SourceReg *e);
 // +region_device_ipc and +region_device_reg_cache

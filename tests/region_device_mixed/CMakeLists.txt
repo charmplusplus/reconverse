@@ -191,6 +191,119 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
   region_device_notice_test(noreg_notice_2proc noreg
     "CmiPut from process 1: device memory at [0-9a-fx]+ \\(4096 bytes\\) cannot be registered with the network: the device operations' allocationId failed for it"
     network)
+
+  # The network refuses to register device memory (error-checking builds,
+  # +region_test_refuse_device_reg): device puts and gets stage through host
+  # memory instead, with one notice per process for each site. Refused in process 1, its sources and
+  # get destinations stage (regcache: five allocations, one used twice; with
+  # a cache of 2, refused entries are evicted and probed again, still one
+  # notice); refused in process 0, its device regions publish no remote key
+  # (mixed creates two: one notice) and process 1 stages; refused in process
+  # 2 of 3, process 2 stages while process 1 takes the network.
+  # refused_rdma: a zero-copy buffer has no path through host memory, so its
+  # registration's refusal aborts, naming +nordma; refused_real does the same
+  # with a page no provider can pin, where the provider refuses it (not tcp).
+  if(RECONVERSE_REGION_CHECKS)
+    set(_refused_src "the network refused to register device memory at [0-9a-fx]+ \\(the allocation at [0-9a-fx]+, [0-9]+ bytes\\): -+ refused for a test \\(setTestRegistrationRefuser\\). device puts from it and gets into it to other processes are staged through host memory")
+    region_device_notice_test(mixed_refuse_origins_2proc mixed
+      "CmiPut from process 1: ${_refused_src}" staged
+      +region_test_refuse_device_reg 1)
+    region_device_notice_test(get_refuse_origins_2proc get
+      "CmiGet from process 1: ${_refused_src}" staged
+      +region_test_refuse_device_reg 1)
+    region_device_notice_test(get_refuse_all_2proc get
+      "${_staged}\\(the network refused to register the owner's device memory\\): this process runs without \\+ipc"
+      staged +region_test_refuse_device_reg -1)
+    list(JOIN RECONVERSE_TEST_LAUNCHER " " _rdm_launcher3)
+    # the run's output, then how many lines matched the notice
+    function(region_device_count_test name case pattern)
+      set(_out ${CMAKE_CURRENT_BINARY_DIR}/${name}.out)
+      list(JOIN ARGN " " _args)
+      add_test(NAME region_device_mixed_${name}
+        COMMAND sh -c "${_rdm_launcher3} -n 2 $<TARGET_FILE:region_device_mixed> ${case} +pe 4 expect=staged ${_args} > ${_out} 2>&1; cat ${_out}; echo \"notices: $(grep -c '${pattern}' ${_out})\"")
+    endfunction()
+    set(_src_notice "CmiPut from process 1: the network refused to register device memory")
+    region_device_count_test(regcache_refuse_origins_2proc regcache
+      "${_src_notice}" +region_test_refuse_device_reg 1)
+    region_device_count_test(regcache_refuse_evict_2proc regcache
+      "${_src_notice}" +region_test_refuse_device_reg 1
+      +region_device_reg_cache 2)
+    set_tests_properties(region_device_mixed_regcache_refuse_origins_2proc
+      region_device_mixed_regcache_refuse_evict_2proc
+      PROPERTIES TIMEOUT 120
+      PASS_REGULAR_EXPRESSION "regcache PASS.*notices: 1\n")
+    # +region_verbose: every refused allocation, once each (B's second put
+    # finds its entry refused and asks nothing)
+    region_device_count_test(regcache_refuse_verbose_2proc regcache
+      "${_src_notice}" +region_test_refuse_device_reg 1 +region_verbose)
+    set_tests_properties(region_device_mixed_regcache_refuse_verbose_2proc
+      PROPERTIES TIMEOUT 120
+      PASS_REGULAR_EXPRESSION "regcache PASS.*notices: 5\n")
+    # both PEs of the refused process put from one allocation, at once: one
+    # count and one notice for it, even under +region_verbose
+    region_device_count_test(mixed_refuse_shared_2proc mixed
+      "${_src_notice}" +region_test_refuse_device_reg 1 +region_verbose
+      shared_src)
+    set_tests_properties(region_device_mixed_mixed_refuse_shared_2proc
+      PROPERTIES TIMEOUT 120
+      PASS_REGULAR_EXPRESSION "allocation 1 refused in this process.*mixed PASS.*notices: 1\n")
+    # +lci_ndevices 2: PE 0 (the owner) exports device 0, and process 1's
+    # origins post on it whatever their own thread's device (PE 3: device
+    # 1). Refused on device 1 only, nothing is refused: the network; on
+    # device 0 only, the sources stage.
+    if(NOT WIN32)
+      add_test(NAME region_device_mixed_mixed_refuse_dev1_2proc
+        COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+                $<TARGET_FILE:region_device_mixed> mixed +pe 4 expect=network
+                +lci_ndevices 2 +region_test_refuse_device_reg 1
+                +region_test_refuse_lci_device 1)
+      set_tests_properties(region_device_mixed_mixed_refuse_dev1_2proc
+        PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "mixed PASS"
+        FAIL_REGULAR_EXPRESSION "the network refused to register")
+      region_device_notice_test(mixed_refuse_dev0_2proc mixed
+        "CmiPut from process 1: ${_refused_src}" staged
+        +lci_ndevices 2 +region_test_refuse_device_reg 1
+        +region_test_refuse_lci_device 0)
+    endif()
+    region_device_count_test(mixed_refuse_owner_2proc mixed
+      "CmiRegionCreate on PE 0: the network refused to register device memory"
+      +region_test_refuse_device_reg 0)
+    region_any_order(_owner_pass
+      "${_staged}\\(the network refused to register the owner's device memory\\): this process runs without \\+ipc"
+      "mixed PASS")
+    set_tests_properties(region_device_mixed_mixed_refuse_owner_2proc
+      PROPERTIES TIMEOUT 120
+      PASS_REGULAR_EXPRESSION "${_owner_pass}.*notices: 1\n")
+    if(NOT WIN32)
+      add_test(NAME region_device_mixed_mixed_refuse_one_3proc
+        COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
+                $<TARGET_FILE:region_device_mixed> mixed +pe 6
+                +region_test_refuse_device_reg 2)
+      region_any_order(_one_pass "CmiPut from process 2: ${_refused_src}"
+                       "mixed PASS")
+      set_tests_properties(region_device_mixed_mixed_refuse_one_3proc
+        PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_one_pass}")
+    endif()
+    set(_uncaught "region_device_mixed [a-z_]+ FAIL|uncaught C\\+\\+ exception|terminat(e called|ing due to)")
+    add_test(NAME region_device_mixed_refused_rdma_2proc
+      COMMAND sh -c "${_rdm_launcher3} -n 2 $<TARGET_FILE:region_device_mixed> refused_rdma +pe 2 +region_test_refuse_device_reg 0 2>&1; true")
+    set_tests_properties(region_device_mixed_refused_rdma_2proc PROPERTIES
+      PASS_REGULAR_EXPRESSION "LCI backend: a buffer exported for one-sided transfers \\(CmiSetRdmaBufferInfo, a persistent channel\\): the network refused to register [0-9a-fx]+ \\(4096 bytes\\) on network device 0: -+ refused for a test \\(setTestRegistrationRefuser\\). A zero-copy buffer has no path through host memory here \\[combo P52\\]. run with \\+nordma"
+      FAIL_REGULAR_EXPRESSION "${_uncaught}"
+      TIMEOUT 60)
+  endif()
+  # Without the test hook (any build): a page with no access, which a
+  # provider that pins memory (ibv) refuses; skipped where it is registered
+  # (tcp)
+  list(JOIN RECONVERSE_TEST_LAUNCHER " " _rdm_launcher4)
+  set(_uncaught4 "region_device_mixed [a-z_]+ FAIL|uncaught C\\+\\+ exception|terminat(e called|ing due to)")
+  add_test(NAME region_device_mixed_refused_real_2proc
+    COMMAND sh -c "${_rdm_launcher4} -n 2 $<TARGET_FILE:region_device_mixed> refused_real +pe 2 2>&1; true")
+  set_tests_properties(region_device_mixed_refused_real_2proc PROPERTIES
+    PASS_REGULAR_EXPRESSION "LCI backend: a buffer exported for one-sided transfers \\(CmiSetRdmaBufferInfo, a persistent channel\\): the network refused to register [0-9a-fx]+ \\(4096 bytes\\) on network device 0: .*\\[combo P52\\]. run with \\+nordma"
+    SKIP_REGULAR_EXPRESSION "refused_real skipped"
+    FAIL_REGULAR_EXPRESSION "${_uncaught4}"
+    TIMEOUT 60)
 endif()
 # Under +nordma no transfer between processes uses the network's one-sided
 # transfers, on every backend: device puts and gets to the other process are

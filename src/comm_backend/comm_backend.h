@@ -176,6 +176,35 @@ void allreduceSumLong(long *inout, int n);
  * @brief Register a memory region
  */
 mr_t registerMemory(void *addr, size_t size);
+// Room for the network's message about a refused registration (why below).
+// LCI's has at most 1023 characters and ends with the cause.
+constexpr size_t kRegistrationErrorBytes = 1024;
+/**
+ * @brief Register mr now on the network device a transfer to the remote
+ * buffer described by rkey (another process's getRMR) would use. False if
+ * the network refused (some memory, e.g. some kinds of device memory, is
+ * refused), with LCI's message in why if not null; a transfer of mr's buffer
+ * to that buffer then aborts. True for MR_NULL, a region of 0 bytes, and a
+ * backend that does not register memory. Costs one atomic load once
+ * registered. On the calling thread; never inside a backend completion.
+ */
+bool ensureRegisteredFor(mr_t mr, const void *rkey, char *why = nullptr,
+                         size_t whyBytes = 0);
+/**
+ * @brief getRMR, returning false instead of aborting where the network
+ * refused to register mr on the device it exports (with LCI's message in
+ * why if not null); addr is then not written. True for a backend that does
+ * not register memory.
+ */
+bool tryGetRMR(mr_t mr, const void *base, void *addr, size_t size,
+               char *why = nullptr, size_t whyBytes = 0);
+/**
+ * @brief For tests: a registration of memory on network device dev for which
+ * refuses(addr, size, dev) returns true fails as a refused one does. Null
+ * turns it off.
+ */
+using RegistrationRefuser = bool (*)(const void *addr, size_t size, int dev);
+void setTestRegistrationRefuser(RegistrationRefuser refuses);
 /**
  * @brief Serialize (the remote handle of) the memory region into memory buffer
  * @param mr Memory region to serialize
