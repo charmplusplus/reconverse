@@ -44,7 +44,7 @@ option(RECONVERSE_TRY_ENABLE_COMM_LCI2 "whether to enable the LCIv2 backend" ON)
 option(RECONVERSE_AUTOFETCH_LCI2
         "fetch the pinned LCIv2 when no installed LCI is named" ON)
 set(RECONVERSE_AUTOFETCH_LCI2_TAG
-    "dd0d9e801937e1e2f0ed1e50bbaa592c1486fad7"
+    "92c1b70c8f61856f21ad8e5670af6d1cb4a328af"
     CACHE STRING "The LCIv2 commit that reconverse pins and fetches")
 # A fetched LCI that runs on machines other than the build host (README.md,
 # "Portable LCI build").
