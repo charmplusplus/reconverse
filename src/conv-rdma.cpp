@@ -204,8 +204,10 @@ DeviceRegKey deviceRegCursor{0, 0};   // the last entry checked for a free
 int deviceRegMax = 1024; // +nocopy_device_reg_cache
 std::atomic<long> deviceRegsMade{0};
 std::atomic<long> deviceRegsLive{0}; // entries not yet deregistered
-// Listed entries a miss checks for a freed allocation.
-constexpr int kDeviceRegChecks = 4;
+// Listed entries a miss checks for a freed allocation, whose memory stays in
+// use until its entry goes. Up to this many entries, every miss checks them
+// all (tests/rdma_device_reg_cache_freed knows the number).
+constexpr int kDeviceRegChecks = 128;
 
 DeviceRegKey deviceRegKey(const DeviceReg *e) {
   return {(uintptr_t)e->ptr, e->size};
@@ -284,7 +286,7 @@ comm_backend::mr_t deviceRegAcquire(const void *ptr, int size) {
   }
   if (mr == comm_backend::MR_NULL) {
     // A miss. A registration can keep the memory of a freed allocation in
-    // use, so it checks a few other entries, without the lock.
+    // use, so it checks up to kDeviceRegChecks entries, without the lock.
     int nfreed = 0;
     for (int i = 0; i < nchecks; i++) {
       uint64_t now = 0;

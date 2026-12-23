@@ -31,16 +31,24 @@ freed.
 - **A use** asks for the pointer's allocation id and compares it with the
   entry's. If they differ, the entry is taken off the list and the buffer is
   registered as a new one.
-- **A miss** also asks for the allocation ids of up to four other entries,
-  taking them in turn, and takes those of freed allocations off the list.
-  A registration may keep the memory it covers in use (see the limits
-  below), and this shortens the time a freed allocation's entry stays. It
-  does not close the case of memory freed and then allocated before any
-  further miss: a `cudaMalloc` right after a `cudaFree` can still find the
-  freed memory held, and fail near capacity. The queries run outside the cache's
-  lock; a hit takes the lock once and makes one id query. Checking every
-  entry would cost a driver query per entry (about 1.2 us for a freed
-  pointer on an A100).
+- **A miss** also asks for the allocation ids of up to 128 other entries
+  (`kDeviceRegChecks`), taking them in turn, and takes those of freed
+  allocations off the list. A registration can keep the memory it covers in
+  use (see the limits below), so a freed allocation's memory returns to the
+  device only when its entry goes: at the next miss with up to 128 entries,
+  and within 8 misses with 1024. The number is a compromise, measured on a
+  GB200 with InfiniBand and one allocation replaced per step:
+  - With 4 checks, a program with 170 allocations of 1 GiB, on a device with
+    183 GiB, ran out of memory at step 17, with 13 GiB of freed memory in
+    use. With 128 it held at most 1 GiB.
+  - A miss takes about 12 us longer than with 4 checks (99 us against 88 us
+    with 1000 entries). Checking all 1000 under the lock, as this cache first
+    did, took 166 us.
+
+  The queries run outside the cache's lock; a hit takes the lock once and
+  makes one id query. The case of memory freed and then allocated before any
+  further miss remains: a `cudaMalloc` right after a `cudaFree` can still find
+  the freed memory held, and fail near capacity.
 - **An entry off the list** is deregistered at once if it has no users, and
   otherwise by the last of them. A program may free a source once it knows
   that the data arrived, before the release reaches this process.
@@ -69,9 +77,10 @@ Limits:
   bypasses it for CUDA device memory only, so with HIP on InfiniBand (ibv) a
   new registration of a reallocated buffer still relies on LCI's cache having
   seen the `hipFree`. libfabric's own cache, on OFI, has not been checked.
-- That a registration keeps freed memory allocated is a premise, not a
-  measurement: it would apply where a registration pins the memory, as an
-  InfiniBand DMA-BUF registration may.
+- A registration keeps freed memory in use on InfiniBand with DMA-BUF:
+  measured on a GB200 (CUDA 13.5 driver), 2 GiB stayed in use after its
+  `cudaFree`, until `ibv_dereg_mr`. Registering a part of an allocation holds
+  all of it. Other networks and HIP have not been measured.
 
 The lookup uses the installed device operations, or the native ones if none
 are installed. A buffer that is not device memory, or has no allocation id,
