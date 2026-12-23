@@ -2,7 +2,7 @@
 // (doc/internals/rdma.md), with more entries than one miss checks, through a
 // device table whose allocations the test places itself (the mock's
 // operations otherwise), so addresses and overlaps are chosen:
-//   kept >= 64: every listed entry is checked within two misses (round
+//   kept > 200: every listed entry is checked within two misses (round
 //               robin), and a miss removes the entries over its
 //               allocation's range: one at the same base, one below it that
 //               runs into it, one inside it; in an allocation over the
@@ -24,7 +24,9 @@
 #include <string.h>
 
 static const size_t kSlot = 65536;
-static const int kEntries = 8; // more than the 4 others a use checks, plus 1
+// More than one miss checks (kDeviceRegChecks in src/conv-rdma.cpp, 128), and
+// fewer than two do.
+static const int kEntries = 200;
 static char *pool; // 2 * kEntries slots, then the probe's and the large one's
 static char *probe;
 struct Alloc {
@@ -90,7 +92,7 @@ static void expect(const char *what, int j, long got, long want) {
 
 static char *e[kEntries];
 
-// Entries at slots 0, 2, ..., 14; the odd slots stay free for overlaps.
+// Entries at slots 0, 2, ..., 398; the odd slots stay free for overlaps.
 static void roundRobin() {
   for (int i = 0; i < kEntries; i++) {
     e[i] = place(2 * i * kSlot, kSlot);
@@ -100,8 +102,8 @@ static void roundRobin() {
   for (int j = 0; j < kEntries; j++) {
     long r = released();
     unplace(e[j]); // freed, not allocated again
-    // each miss checks the next 4 entries after the last one checked, so
-    // two reach all 8
+    // each miss checks the next 128 entries after the last one checked, so
+    // two reach all 200
     use(probe);
     use(probe);
     expect("registrations released by two misses", j, released() - r, 1);
@@ -207,14 +209,14 @@ static void mymain(int argc, char **argv) {
   CmiRegionSetDeviceOps(&table);
   pool = (char *)malloc((2 * kEntries + 2) * kSlot);
   probe = place(2 * kEntries * kSlot, 512); // a use of 1024 bytes runs past
-  if (kept >= 64) {
+  if (kept > kEntries) {
     roundRobin();
     overlap();
     bufferEntries();
   } else if (kept == 3) {
     leastRecentlyUsed();
   } else {
-    CmiAbort("rdma_device_reg_cache_many: kept is 3 or at least 64\n");
+    CmiAbort("rdma_device_reg_cache_many: kept is 3 or over 200\n");
   }
   CmiBarrier();
   if (CmiMyPe() == 0) {
