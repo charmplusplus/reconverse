@@ -1518,8 +1518,8 @@ static int exportDevice() {
   return dev < 0 ? 0 : dev;
 }
 
-bool CommBackendLCI::tryGetRMR(mr_t mr, void *addr, size_t size, char *why,
-                               size_t whyBytes) {
+bool CommBackendLCI::tryGetRMR(mr_t mr, const void *base, void *addr,
+                               size_t size, char *why, size_t whyBytes) {
   if (addr && size >= sizeof(WireRMR)) {
     int dev = exportDevice();
     WireRMR w{};
@@ -1527,17 +1527,27 @@ bool CommBackendLCI::tryGetRMR(mr_t mr, void *addr, size_t size, char *why,
     // A region of 0 bytes has no registration, and its rmr stays zero.
     lci::mr_t local = getDeviceMR(mr, dev, why, whyBytes);
     if (local.is_empty() && needsRegistration(mr)) return false;
-    if (!local.is_empty())
+    if (!local.is_empty()) {
       w.rmr = lci::get_rmr(local);
+      // Remote addresses are rmr.base plus the displacement; mr_base, the
+      // registration's start, stays (ofi computes base - mr_base).
+      auto *region = static_cast<LazyMR *>(mr);
+      uintptr_t b = (uintptr_t)base, start = (uintptr_t)region->addr;
+      if (b < start || b - start > region->size)
+        CmiAbort("getRMR: base %p is outside the region [%p, +%zu)\n", base,
+                 region->addr, region->size);
+      w.rmr.base = b;
+    }
     std::memcpy(addr, &w, sizeof(w));
   }
   return true;
 }
 
-size_t CommBackendLCI::getRMR(mr_t mr, void *addr, size_t size) {
+size_t CommBackendLCI::getRMR(mr_t mr, const void *base, void *addr,
+                              size_t size) {
   char why[kRegistrationErrorBytes];
   why[0] = '\0';
-  if (!tryGetRMR(mr, addr, size, why, sizeof(why)))
+  if (!tryGetRMR(mr, base, addr, size, why, sizeof(why)))
     abortRefused(mr, exportDevice(),
                  "a buffer exported for one-sided transfers (CmiSetRdmaBufferInfo, a "
                  "persistent channel)", false, why);

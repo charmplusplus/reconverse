@@ -73,12 +73,14 @@ public:
                                    size_t whyBytes) {
     return true;
   }
-  virtual bool tryGetRMR(mr_t mr, void *addr, size_t size, char *why,
-                         size_t whyBytes) {
-    getRMR(mr, addr, size);
+  virtual bool tryGetRMR(mr_t mr, const void *base, void *addr, size_t size,
+                         char *why, size_t whyBytes) {
+    getRMR(mr, base, addr, size);
     return true;
   }
-  virtual size_t getRMR(mr_t mr, void *addr, size_t size) { return 0; }
+  virtual size_t getRMR(mr_t mr, const void *base, void *addr, size_t size) {
+    return 0;
+  }
   virtual void deregisterMemory(mr_t mr) {}
   // As comm_backend::malloc; nullptr for the fallback allocator
   virtual void *malloc(int nbytes) { return nullptr; };

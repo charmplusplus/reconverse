@@ -832,7 +832,9 @@ typedef struct CmiDeviceOps {
      allocationBase and allocationId too). Each leaves no error pending in
      the device runtime when it fails. */
   /* *base and *bytes receive the first address and the size of the
-     allocation holding p; 0 on success */
+     allocation holding p; 0 on success. It names the same allocation that
+     allocationId numbers: the range of an id, never a larger or smaller
+     unit (a pool, a page). */
   int (*allocationBase)(const void *p, uintptr_t *base, size_t *bytes);
   /* writes the IPC handle (at most 64 bytes) of the allocation at
      allocBase, which is always an allocation's base; 0 on success. Every

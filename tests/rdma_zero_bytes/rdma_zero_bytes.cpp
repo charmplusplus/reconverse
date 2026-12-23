@@ -282,9 +282,11 @@ static void finalHandler(void *msg) {
 
 // Whether a registered handle's backend info names its buffer. The LCI
 // backend writes the 8-byte mr_t and then a WireRMR {device, reserved, rmr},
-// whose rmr.base is the registered address; a region it did not register with
-// LCI leaves the rmr zero. Scans words 1-4 of the 40 bytes; layerInfo follows
-// a bool and is unaligned, so each word is copied out.
+// whose rmr.base is the buffer's address (getRMR's base): the registered
+// address for a host buffer, and inside the registration where the device
+// registrations kept cover a whole allocation; a region it did not register
+// with LCI leaves the rmr zero. Scans words 1-4 of the 40 bytes; layerInfo
+// follows a bool and is unaligned, so each word is copied out.
 static bool exportsAddress(const CmiNcpyBuffer &h) {
   const char *info = h.layerInfo + CmiGetRdmaCommonInfoSize();
   uintptr_t want = (uintptr_t)h.ptr;

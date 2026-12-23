@@ -1128,11 +1128,11 @@ void CmiRegionNodeInit(char **argv) {
         comm_backend::registerPutSignalKind(regionSignalHandler, nullptr, nranks);
   }
   if (g_useRma &&
-      comm_backend::getRMR(comm_backend::MR_NULL, nullptr, 0) >
+      comm_backend::getRMR(comm_backend::MR_NULL, nullptr, nullptr, 0) >
           CMI_TARGET_RKEY_BYTES)
     CmiAbort("regions: the backend's remote key takes %zu bytes, more than a "
              "target's %d\n",
-             comm_backend::getRMR(comm_backend::MR_NULL, nullptr, 0),
+             comm_backend::getRMR(comm_backend::MR_NULL, nullptr, nullptr, 0),
              CMI_TARGET_RKEY_BYTES);
   // Where the backend emulates the put with signal (the write, its delivery
   // completion, then a message), a put whose message, header included, fits
@@ -1599,8 +1599,8 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
 #if CMI_REGION_CHECKS
     g_refusingRegion = g_refuseRegions;
 #endif
-    bool exported = comm_backend::tryGetRMR(r->mr, r->rkey, sizeof(r->rkey),
-                                            why, sizeof(why));
+    bool exported = comm_backend::tryGetRMR(
+        r->mr, base, r->rkey, sizeof(r->rkey), why, sizeof(why));
 #if CMI_REGION_CHECKS
     g_refusingRegion = false;
 #endif
