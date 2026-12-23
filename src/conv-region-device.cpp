@@ -508,7 +508,8 @@ bool sourceAcquire(const void *p, size_t bytes, const char *call,
   if (*refused) return true;
   // registered now, on the device the transfer will use, so that a refusal
   // is known before the transfer chooses its path; one atomic load once done
-  char text[256]; // LCI's message, written only on a refusal
+  // LCI's message, written only on a refusal
+  char text[comm_backend::kRegistrationErrorBytes];
   text[0] = '\0';
   if (e != nullptr &&
       !comm_backend::ensureRegisteredFor(e->mr, rkey, text, sizeof(text))) {

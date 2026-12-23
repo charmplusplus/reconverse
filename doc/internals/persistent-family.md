@@ -834,10 +834,14 @@ the cluster runs.
 **A registration the NIC refuses.** Where the network has put with signal,
 a device region's memory, and a device source or get destination through
 the network, must be registrable with the NIC (GPUDirect RDMA: the peermem
-kernel module, or DMA-BUF). Some are refused: Vista's GH200 with ibv
-refuses one kind of device buffer with EFAULT (charm#4347), Delta's A40
-with cxi with EIO. Such transfers are staged through host memory instead
-(below):
+kernel module, or DMA-BUF). The NIC can refuse one, for example on a node
+without peermem when DMA-BUF cannot be used. The refusals seen so far came
+from software: EIO on Delta's A40 with cxi, where the buffer's GPU was not
+the current one (`BufferDeviceScope` makes it current), and EFAULT on
+Vista's GH200 with ibv (charm#4347), most likely because LCI's registration
+cache asked for a range past the allocation (uiuc-hpc/lci#235 and
+uiuc-hpc/lci#239 change that; not rerun on Vista yet). Transfers whose
+registration is refused are staged through host memory instead (below):
 
 - LCI throws `std::runtime_error` from `register_memory` when it refuses
   (uiuc-hpc/lci#251 makes that safe with LCI's registration cache).
@@ -892,6 +896,14 @@ with cxi with EIO. Such transfers are staged through host memory instead
   catch's, without the frames of the throw.
 - With `LCT_ABORT_ON_ASSERT=1` LCI aborts at the refusal instead of
   throwing, and none of this can run.
+- LCI's ibv backend sets `use_dmabuf` to false for the whole network context
+  when one DMA-BUF registration fails (no descriptor from
+  `cuMemGetHandleForAddressRange`, or `ibv_reg_dmabuf_mr` fails), and uses
+  `ibv_reg_mr` from then on, which needs peermem for device memory. Without
+  peermem, every device registration after that is refused, also of buffers
+  that DMA-BUF could register: regions, sources and destinations that need a
+  new registration stage, and zero-copy device buffers abort. Registrations
+  already made stay valid.
 
 **Issue.** `putDeviceNetwork` (`conv-region.cpp`) first takes the source's
 registration from the cache (`sourceAcquire`; device memory whose
@@ -1205,7 +1217,8 @@ the network), where device transfers to another process are staged through
 host memory. `+region_test_refuse_device_reg N` (error-checking builds)
 makes the LCI backend refuse device memory in process N, or every process
 for -1, through the path a real refusal takes (`getDeviceMR` catches a
-`std::runtime_error`): the `_refuse_origins_` entries refuse the origins'
+`std::runtime_error`, whose text is as long as LCI's and has its cause at the
+end, so the tests' patterns fail if a buffer cuts it): the `_refuse_origins_` entries refuse the origins'
 sources and get destinations (staged; `regcache` counts one notice for its
 five allocations, and `regcache_refuse_evict` one with a cache of 2, whose
 evicted refused entry is asked again), the `_refuse_owner_` and

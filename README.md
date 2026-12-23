@@ -653,8 +653,8 @@ processes where the network has one-sided transfers and put with signal,
 the memory of every device region, the device source of a put and the
 device destination of a get to another process are registered with the
 NIC, which needs GPUDirect RDMA (the peermem kernel module, or DMA-BUF).
-Where the NIC refuses a registration (Vista's GH200 with ibv refuses some
-device buffers with EFAULT, Delta's A40 with cxi with EIO), the transfers
+Where the NIC refuses a registration (for example, on a node without the
+peermem module when DMA-BUF cannot be used), the transfers
 are staged as above instead: a region refused at `CmiRegionCreate` is
 reached by every other process through messages (host memory) or staging
 (device memory), and a device source or get destination refused at a
@@ -669,6 +669,14 @@ avoids registering device memory: device puts and gets to another process
 without the IPC path are then staged from the start. The fallback needs
 LCI to throw on a refused registration, as it does by default: with
 `LCT_ABORT_ON_ASSERT=1` in the environment LCI aborts at the refusal.
+
+One failed registration can make later ones fail. LCI's ibv backend stops
+using DMA-BUF in a process at its first DMA-BUF registration that fails, and
+prints "DMA-BUF registration failed. Fall back to ibv_reg_mr". On a node
+without the peermem module, every device memory registration the process
+makes after that is refused, also of buffers the NIC could register: device
+puts and gets that need one are staged, and a zero-copy device buffer
+aborts.
 
 Each process with `+ipc` and a host peer creates up to two POSIX shared
 memory objects, `/cmi<pid>n<node>c` (its counters) and `/cmi<pid>n<node>r`

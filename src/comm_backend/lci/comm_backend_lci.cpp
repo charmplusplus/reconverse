@@ -1450,7 +1450,7 @@ mr_t CommBackendLCI::registerMemory(void *addr, size_t size) {
 mr_t CommBackendLCI::registerMemoryAllDevices(void *addr, size_t size) {
   mr_t mr = registerMemory(addr, size);
   for (int i = 0; i < (int)m_devices.size(); i++) {
-    char why[256];
+    char why[kRegistrationErrorBytes];
     why[0] = '\0';
     if (getDeviceMR(mr, i, why, sizeof(why)).is_empty())
       CmiAbort("LCI backend: the network refused to register a message pool "
@@ -1503,7 +1503,7 @@ lci::mr_t CommBackendLCI::transferMR(mr_t mr, int dev, const char *what,
                                      bool message) {
   lci::mr_t m = getDeviceMR(mr, dev);
   if (m.is_empty() && needsRegistration(mr)) {
-    char why[256];
+    char why[kRegistrationErrorBytes];
     why[0] = '\0';
     m = getDeviceMR(mr, dev, why, sizeof(why)); // again, for LCI's message
     if (m.is_empty()) abortRefused(mr, dev, what, message, why);
@@ -1535,7 +1535,7 @@ bool CommBackendLCI::tryGetRMR(mr_t mr, void *addr, size_t size, char *why,
 }
 
 size_t CommBackendLCI::getRMR(mr_t mr, void *addr, size_t size) {
-  char why[256];
+  char why[kRegistrationErrorBytes];
   why[0] = '\0';
   if (!tryGetRMR(mr, addr, size, why, sizeof(why)))
     abortRefused(mr, exportDevice(),
@@ -1711,7 +1711,9 @@ lci::mr_t CommBackendLCI::getDeviceMR(mr_t mr, int device_idx, char *why,
           g_testRefuser.load(std::memory_order_acquire);
       if (refuses != nullptr &&
           refuses(region->addr, region->size, device_idx))
-        throw std::runtime_error("refused for a test "
+        // as long as LCI's message, and with the cause at its end too
+        throw std::runtime_error(std::string(300, '-') +
+                                 " refused for a test "
                                  "(setTestRegistrationRefuser)");
       mine = lci::register_memory_x(region->addr, region->size)
                  .device(m_devices[device_idx])()

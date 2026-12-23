@@ -175,6 +175,9 @@ void allreduceSumLong(long *inout, int n);
  * @brief Register a memory region
  */
 mr_t registerMemory(void *addr, size_t size);
+// Room for the network's message about a refused registration (why below).
+// LCI's has at most 1023 characters and ends with the cause.
+constexpr size_t kRegistrationErrorBytes = 1024;
 /**
  * @brief Register mr now on the network device a transfer to the remote
  * buffer described by rkey (another process's getRMR) would use. False if

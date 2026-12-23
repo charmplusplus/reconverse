@@ -193,9 +193,8 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
     network)
 
   # The network refuses to register device memory (error-checking builds,
-  # +region_test_refuse_device_reg, as Vista's ibv and Delta's cxi refuse
-  # some): device puts and gets stage through host memory instead, with one
-  # notice per process for each site. Refused in process 1, its sources and
+  # +region_test_refuse_device_reg): device puts and gets stage through host
+  # memory instead, with one notice per process for each site. Refused in process 1, its sources and
   # get destinations stage (regcache: five allocations, one used twice; with
   # a cache of 2, refused entries are evicted and probed again, still one
   # notice); refused in process 0, its device regions publish no remote key
@@ -205,7 +204,7 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
   # registration's refusal aborts, naming +nordma; refused_real does the same
   # with a page no provider can pin, where the provider refuses it (not tcp).
   if(RECONVERSE_REGION_CHECKS)
-    set(_refused_src "the network refused to register device memory at [0-9a-fx]+ \\(the allocation at [0-9a-fx]+, [0-9]+ bytes\\): refused for a test \\(setTestRegistrationRefuser\\). device puts from it and gets into it to other processes are staged through host memory")
+    set(_refused_src "the network refused to register device memory at [0-9a-fx]+ \\(the allocation at [0-9a-fx]+, [0-9]+ bytes\\): -+ refused for a test \\(setTestRegistrationRefuser\\). device puts from it and gets into it to other processes are staged through host memory")
     region_device_notice_test(mixed_refuse_origins_2proc mixed
       "CmiPut from process 1: ${_refused_src}" staged
       +region_test_refuse_device_reg 1)
@@ -289,7 +288,7 @@ if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
     add_test(NAME region_device_mixed_refused_rdma_2proc
       COMMAND sh -c "${_rdm_launcher3} -n 2 $<TARGET_FILE:region_device_mixed> refused_rdma +pe 2 +region_test_refuse_device_reg 0 2>&1; true")
     set_tests_properties(region_device_mixed_refused_rdma_2proc PROPERTIES
-      PASS_REGULAR_EXPRESSION "LCI backend: a buffer exported for one-sided transfers \\(CmiSetRdmaBufferInfo, a persistent channel\\): the network refused to register [0-9a-fx]+ \\(4096 bytes\\) on network device 0: refused for a test \\(setTestRegistrationRefuser\\). A zero-copy buffer has no path through host memory here \\[combo P52\\]. run with \\+nordma"
+      PASS_REGULAR_EXPRESSION "LCI backend: a buffer exported for one-sided transfers \\(CmiSetRdmaBufferInfo, a persistent channel\\): the network refused to register [0-9a-fx]+ \\(4096 bytes\\) on network device 0: -+ refused for a test \\(setTestRegistrationRefuser\\). A zero-copy buffer has no path through host memory here \\[combo P52\\]. run with \\+nordma"
       FAIL_REGULAR_EXPRESSION "${_uncaught}"
       TIMEOUT 60)
   endif()

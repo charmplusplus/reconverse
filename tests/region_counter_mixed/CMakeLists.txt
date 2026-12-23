@@ -534,7 +534,7 @@ endif()
 # with signal: none is), and gets as requests and replies; one notice per
 # process.
 if(RECONVERSE_REGION_CHECKS AND RECONVERSE_ENABLE_COMM_LCI2)
-  set(_host_refused "CmiRegionCreate on PE [0-9]+: the network refused to register host memory at [0-9a-fx]+ \\([0-9]+ bytes\\): refused for a test \\(setTestRegistrationRefuser\\). puts and gets from other processes to this region travel as messages")
+  set(_host_refused "CmiRegionCreate on PE [0-9]+: the network refused to register host memory at [0-9a-fx]+ \\([0-9]+ bytes\\): -+ refused for a test \\(setTestRegistrationRefuser\\). puts and gets from other processes to this region travel as messages")
   add_test(NAME region_counter_mixed_mixed_refuse_region_2proc
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
             mixed +pe 4 +region_verbose +region_test_refuse_region_reg 0)

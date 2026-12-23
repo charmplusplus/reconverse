@@ -1594,7 +1594,7 @@ CmiRegion CmiRegionCreate(void *base, size_t bytes, CmiMemKind kind, int devId,
     // no rkey: other processes send puts and gets as messages, or stage
     // device ones (putRemote, CmiGet, deviceVia).
     r->mr = comm_backend::registerMemory(base, bytes);
-    char why[256];
+    char why[comm_backend::kRegistrationErrorBytes];
     why[0] = '\0';
 #if CMI_REGION_CHECKS
     g_refusingRegion = g_refuseRegions;
