@@ -119,7 +119,7 @@ public:
   mr_t registerMemoryAllDevices(void *addr, size_t size);
   // The registration of a region on one of our devices, for LCI to receive into
   lci::mr_t getMRForDevice(mr_t mr, lci::device_t device);
-  size_t getRMR(mr_t mr, void *addr, size_t size) override;
+  size_t getRMR(mr_t mr, const void *base, void *addr, size_t size) override;
   void deregisterMemory(mr_t mr) override;
 
   void *malloc(int n_bytes) override;

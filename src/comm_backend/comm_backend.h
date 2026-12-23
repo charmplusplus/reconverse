@@ -96,7 +96,8 @@ void issueAm(int rank, const void *local_buf, size_t size, mr_t mr,
 void issueRget(int rank, const void *local_buf, size_t size, mr_t local_mr,
                void* remote_buf, void *rmr, CompHandler localComp, void *user_context);
 /**
- * @brief Issue a remote put operation. Thread-safe.
+ * @brief Issue a remote put operation, to remote_disp bytes past the base
+ * the owner gave getRMR. Thread-safe.
  */
 void issueRput(int rank, const void *local_buf, size_t size, mr_t local_mr,
                uintptr_t remote_disp, void *rmr, CompHandler localComp, void *user_context);
@@ -178,12 +179,14 @@ mr_t registerMemory(void *addr, size_t size);
 /**
  * @brief Serialize (the remote handle of) the memory region into memory buffer
  * @param mr Memory region to serialize
+ * @param base The address a peer's remote_disp counts from (issueRput,
+ * issueRputSignal); it lies in the region, and need not be its start
  * @param addr Address to write the serialized data
  * @param size Maximum size of the buffer
  * @return The number of bytes written to the buffer, or will be written to the
  * buffer if the size is not enough
  */
-size_t getRMR(mr_t mr, void *addr, size_t size);
+size_t getRMR(mr_t mr, const void *base, void *addr, size_t size);
 /**
  * @brief Deregister a memory region
  */

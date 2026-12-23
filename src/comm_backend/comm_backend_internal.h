@@ -68,7 +68,9 @@ public:
              "allreduce, which a rescale needs; use the LCI backend");
   }
   virtual mr_t registerMemory(void *addr, size_t size) { return MR_NULL; }
-  virtual size_t getRMR(mr_t mr, void *addr, size_t size) { return 0; }
+  virtual size_t getRMR(mr_t mr, const void *base, void *addr, size_t size) {
+    return 0;
+  }
   virtual void deregisterMemory(mr_t mr) {}
   // As comm_backend::malloc; nullptr for the fallback allocator
   virtual void *malloc(int nbytes) { return nullptr; };

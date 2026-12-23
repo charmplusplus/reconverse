@@ -126,7 +126,7 @@ int CmiIsPutSignalCapable(void);
 /* CmiIssueRput, then the handler of `kind` with (destPe, signal) in the
  * process of ncpyOpInfo->destPe once the data has landed. destPe must be in
  * that process, and the destination buffer must be registered (the put goes
- * to the start of its registration, as CmiIssueRput's does). The initiator's
+ * to the buffer's own address, as CmiIssueRput's does). The initiator's
  * acknowledgement is CmiIssueRput's: the Direct API ack handler on local
  * completion. Within a process the data is copied and the handler is called
  * from inside this call. A put of 0 bytes between processes is Converse's
@@ -159,8 +159,9 @@ void CmiDeregisterMem(const void *ptr, void *info, int pe,
 long CmiRegisteredBuffers(void);
 
 // Registrations of device buffers this process has made to keep between
-// transfers (+nocopy_device_reg_cache): one per buffer, and again when its
-// memory was freed and allocated anew. For tests and diagnostics.
+// transfers (+nocopy_device_reg_cache): one per allocation, covering every
+// buffer inside it, and again when its memory was freed and allocated anew.
+// For tests and diagnostics.
 long CmiDeviceRegistrationsMade(void);
 
 // Of those, the ones not yet deregistered. For tests and diagnostics.
