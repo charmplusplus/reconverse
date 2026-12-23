@@ -884,7 +884,12 @@ with cxi with EIO. Such transfers are staged through host memory instead
   that `CmiInitCrashHandlers` installs (`backtrace.cpp`; on each PE thread
   under MSVC, which keeps one per thread; the previous handler comes back
   at `ConverseInteropFinalize`) turns it into a `CmiAbort` with its text
-  (tests/backtrace, `backtrace-throw*`).
+  (tests/backtrace, `backtrace-throw*`). Under MSVC an exception leaving a
+  worker PE's thread function reaches the CRT's thread start, which is
+  `noexcept` and calls `std::terminate` with no current exception, so the
+  text would be lost; the thread function (`converseRunPeThreadWin`)
+  catches it and makes the same `CmiAbort`. Its stack trace is then the
+  catch's, without the frames of the throw.
 - With `LCT_ABORT_ON_ASSERT=1` LCI aborts at the refusal instead of
   throwing, and none of this can run.
 

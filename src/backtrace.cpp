@@ -83,6 +83,11 @@ void CmiInstallThreadTerminateHandler() {
   if (g_terminateInstalled) std::set_terminate(uncaughtExceptionHandler);
 }
 
+void CmiAbortCaughtException() {
+  if (!g_terminateInstalled) std::terminate(); // +truecrash
+  uncaughtExceptionHandler();
+}
+
 void CmiRestoreTerminateHandler() {
   if (g_terminateInstalled) std::set_terminate(g_previousTerminate);
 }

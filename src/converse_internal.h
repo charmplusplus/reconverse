@@ -35,6 +35,9 @@ void CmiInitCrashHandlers(char **argv);
 // The std::terminate handler CmiInitCrashHandlers installs, on the calling
 // thread too (MSVC keeps one per thread); nothing under +truecrash.
 void CmiInstallThreadTerminateHandler();
+// Called in a catch block: the terminate handler's CmiAbort with the caught
+// exception's text, or std::terminate under +truecrash.
+void CmiAbortCaughtException();
 // Gives back the std::terminate handler that was there before Converse's
 // (an interop program's, at ConverseInteropFinalize).
 void CmiRestoreTerminateHandler();
