@@ -943,6 +943,20 @@ void CsdExitScheduler();
    keeps polling until it has seen it. */
 int CsdScheduler(int maxmsgs);
 
+/* Adds a source of work kept outside Converse, such as the task queue of a
+   language runtime, to every PE's scheduler. The scheduler calls ready() on the
+   PE and, if that returns nonzero, run(). ready() is called on every sweep of
+   an idle PE, so it must be cheap. weight is the sources' share of the slot
+   table (the PE's own message queue has 16). Like that queue, a source waits
+   while Converse messages are pending. Call it before ConverseInit, at most 8
+   times; returns 1, or 0 if the source was not added. +old-scheduler and
+   +randomized_msgq do not poll sources: CsdPollSourcesActive() returns, once
+   the PEs run, whether they are polled. */
+typedef int (*CsdSourceReadyFn)(void);
+typedef void (*CsdSourceRunFn)(void);
+CLINKAGE int CsdAddPollSource(CsdSourceReadyFn ready, CsdSourceRunFn run, int weight);
+CLINKAGE int CsdPollSourcesActive(void);
+
 /* The scheduler queue: messages ordered by priority value (smaller first,
  * negative before zero before positive), FIFO within one priority value, or
  * LIFO for messages pushed with QueuePushFront. One deque per live priority
