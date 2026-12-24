@@ -953,10 +953,10 @@ int CsdScheduler(int maxmsgs);
      must be cheap and must not block.
    - A ready source gets a turn after one or two messages of the PE's own queue.
      It waits while messages from other PEs keep arriving.
-   - run() is not an entry method or handler: quiescence detection does not see
-     work waiting in a source. CsdSchedulePoll does not return while the source
-     is ready. If run() or a handler calls the scheduler, run() can be entered
-     again.
+   - Only the PE's outermost CsdScheduler loop polls the source. A scheduler
+     call inside a handler or run(), and CsdSchedulePoll anywhere, do not, so
+     run() is never entered while a handler or another run() is on the stack.
+   - Quiescence detection does not see work waiting in a source.
    - Another thread may make the source ready without waking the PE, because an
      idle PE's scheduler keeps polling. */
 typedef int (*CsdSourceReadyFn)(void *arg);

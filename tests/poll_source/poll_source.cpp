@@ -32,6 +32,7 @@ struct State {
   int ran = 0;
   bool idle = false;
   int waited = 0; // spin messages since the source became ready
+  bool nested = false; // in pollNested
 };
 static State states[MAXPES];
 static std::atomic<int> wanted[MAXPES]; // batches the PE has asked for
@@ -52,6 +53,15 @@ static Message *newMessage(int handler) {
   m->rank = CmiMyRank();
   m->left = 0;
   return m;
+}
+
+// Only the PE's outermost scheduler loop may run items: neither a poll before
+// that loop starts nor one inside a handler or run().
+static void pollNested() {
+  State &st = states[CmiMyRank()];
+  st.nested = true;
+  CsdSchedulePoll();
+  st.nested = false;
 }
 
 static int ready(void *arg) { return ((Source *)arg)->size.load() > 0; }
@@ -87,11 +97,13 @@ static void run(void *arg) {
     s.items.pop_front();
     s.size--;
   }
+  if (st.nested) CmiAbort("poll_source: an item ran in a nested scheduler loop");
   if (s.rank != r) CmiAbort("poll_source: an item ran on another PE");
   if (s.arg != (st.phase == 3)) CmiAbort("poll_source: wrong argument");
   if (item != st.ran) CmiAbort("poll_source: an item ran out of order");
   if (st.idle) CmiAbort("poll_source: the PE is still marked idle");
   st.waited = 0;
+  if (st.phase == 0) pollNested();
   if (++st.ran < ITEMS) return;
   st.ran = 0;
   st.phase++;
@@ -107,6 +119,7 @@ static void spin(void *vmsg) {
   if (st.phase == 1) {
     if (sources[0][r].size.load() == 0) st.waited = 0;
     else if (++st.waited > MAX_WAIT) CmiAbort("poll_source: a ready source waited too long");
+    else pollNested(); // m is not queued now, so this returns
   } else if (st.phase < PHASES || (sources[1][r].size.load() == ITEMS && ++m->left > 1000)) {
     const bool last = st.phase == PHASES;
     CmiFree(m);
@@ -178,6 +191,8 @@ static void start(int argc, char **argv) {
       }
     }
   }).detach();
+  while (sources[0][r].size.load() == 0) std::this_thread::yield();
+  pollNested();
 }
 
 int main(int argc, char **argv) {

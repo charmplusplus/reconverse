@@ -76,10 +76,20 @@ struct PollSource {
 };
 static thread_local PollSource t_source = {nullptr, nullptr, nullptr};
 
+// 1 while the scheduler loop that runs is the PE's outermost CsdScheduler
+// loop; CsdSchedulePoll adds 2. The source is polled only at 1: work of
+// another runtime must not start in the middle of a handler that waits in a
+// nested loop, nor in the polls of start-up.
+static thread_local int t_loopDepth = 0;
+
+static bool sourceReady() {
+  return t_source.ready && t_loopDepth == 1 && t_source.ready(t_source.arg);
+}
+
 static bool pollNodeQueuesFirst() {
   if (t_nodeStreak >= node_queue_max &&
       (!QueueEmpty(CpvAccess(CsdSchedQueue)) ||
-       (t_source.ready && t_source.ready(t_source.arg)))) {
+       sourceReady())) {
     t_nodeStreak = 0; // local work's turn
     return false;
   }
@@ -143,7 +153,7 @@ bool pollTaskQueue() { return runTaken(CmiTakeTaskQueue()); }
 
 //poll this PE's source set by CsdSetPollSource
 static bool pollSource() {
-  if (!t_source.ready(t_source.arg)) return false;
+  if (!sourceReady()) return false;
   CmiSchedulerReleaseIdle();
   t_source.run(t_source.arg);
   return true;
@@ -208,6 +218,7 @@ void CmiQueueRegisterInit() {
 void CsdSchedulerRegistered() {
 
   uint64_t loop_counter = 0;
+  t_loopDepth++;
 
   while (CmiStopFlag() == 0) {
 
@@ -231,6 +242,7 @@ void CsdSchedulerRegistered() {
     loop_counter++;
 
   }
+  t_loopDepth--;
 }
 
 /**
@@ -239,6 +251,7 @@ void CsdSchedulerRegistered() {
  */
 void CsdSchedulePollRegistered() {
   uint64_t loop_counter = 0;
+  t_loopDepth += 2;
 
   while(1){
 
@@ -257,6 +270,7 @@ void CsdSchedulePollRegistered() {
     if(!workDone && !ipcDone) {
       //swept the whole table and every slot was empty: done
       CmiSchedulerSetIdle();
+      t_loopDepth -= 2;
       return;
     }
     CsdPeriodic();
