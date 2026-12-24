@@ -38,7 +38,6 @@
 // the randomized loop in scheduler_randomized.cpp (+randomized_msgq).
 
 #include "scheduler_take.h"
-#include <atomic>
 
 extern std::vector<QueuePollHandler> g_handlers; //list of handlers
 extern Groups g_groups; //groups of handlers by index
@@ -68,9 +67,19 @@ bool pollThreadPrioQueue() { return runTaken(CmiTakeThreadPrioQueue()); }
 // node-level work before the PE's own (see top); runs ahead of the slot table
 // node messages taken in a row, per PE
 static thread_local int t_nodeStreak = 0;
+
+// this PE's source outside Converse (CsdSetPollSource); ready is null if none
+struct PollSource {
+  CsdSourceReadyFn ready;
+  CsdSourceRunFn run;
+  void *arg;
+};
+static thread_local PollSource t_source = {nullptr, nullptr, nullptr};
+
 static bool pollNodeQueuesFirst() {
   if (t_nodeStreak >= node_queue_max &&
-      !QueueEmpty(CpvAccess(CsdSchedQueue))) {
+      (!QueueEmpty(CpvAccess(CsdSchedQueue)) ||
+       (t_source.ready && t_source.ready(t_source.arg)))) {
     t_nodeStreak = 0; // local work's turn
     return false;
   }
@@ -132,60 +141,51 @@ bool pollProgress()
 bool pollTaskQueue() { return runTaken(CmiTakeTaskQueue()); }
 #endif
 
-// Sources added by CsdAddPollSource. Written before the PE threads start, only
-// read afterwards; constant-initialized, so a static constructor may add one.
-struct PollSource {
-  CsdSourceReadyFn ready;
-  CsdSourceRunFn run;
-};
-constexpr int MAX_POLL_SOURCES = 8;
-static PollSource s_sources[MAX_POLL_SOURCES];
-static int s_numSources = 0;
-static unsigned int s_sourcesWeight = 0;
-static std::atomic<bool> s_tablesBuilt{false};
-
-//poll the added sources, starting after the one that ran last
-static bool pollSources() {
-  static thread_local int next = 0;
-  for (int i = 0; i < s_numSources; i++) {
-    const int k = (next + i) % s_numSources;
-    if (!s_sources[k].ready()) continue;
-    next = k + 1;
-    CmiSchedulerReleaseIdle();
-    s_sources[k].run();
-    return true;
-  }
-  return false;
+//poll this PE's source set by CsdSetPollSource
+static bool pollSource() {
+  if (!t_source.ready(t_source.arg)) return false;
+  CmiSchedulerReleaseIdle();
+  t_source.run(t_source.arg);
+  return true;
 }
 
-int CsdAddPollSource(CsdSourceReadyFn ready, CsdSourceRunFn run, int weight) {
-  if (s_tablesBuilt.load() || s_numSources == MAX_POLL_SOURCES) return 0;
-  if (!ready || !run || weight < 1) return 0;
-  s_sources[s_numSources++] = {ready, run};
-  s_sourcesWeight += weight;
+// The source's share of the slot table. It bounds how many messages of the
+// PE's own queue run before a ready source: with 16, as many as that queue's
+// own weight, a slot of the source precedes each of the queue's, so 1. With 8
+// it is 7, and a source on a PE that runs 1 ms handlers waits longer than for
+// a 1 ms timer.
+static const unsigned int SOURCE_WEIGHT = 16;
+
+//fills this PE's slot table
+static void buildSlotTable() {
+  std::vector<std::pair<QueuePollHandlerFn, unsigned int>> handlers;
+  handlers.push_back(std::make_pair(pollConverseThreadQueue, 16));
+  handlers.push_back(std::make_pair(pollNodePrioQueue, 1));
+  // before the handlers with many slots, which would push it to the table's end
+  if (t_source.ready)
+    handlers.push_back(std::make_pair(pollSource, SOURCE_WEIGHT));
+  handlers.push_back(std::make_pair(pollThreadPrioQueue, 16));
+  handlers.push_back(std::make_pair(pollProgress, backend_poll_freq));
+#if CMK_TASKQUEUE
+  handlers.push_back(std::make_pair(pollTaskQueue, 1));
+#endif
+  add_list_of_handlers(handlers);
+}
+
+int CsdSetPollSource(CsdSourceReadyFn ready, CsdSourceRunFn run, void *arg) {
+  if (CmiSchedulerIsOld() || CmiSchedulerIsRandomized()) return 0;
+  if (ready && !run) CmiAbort("CsdSetPollSource: ready without run");
+  t_source = {ready, run, arg};
+  buildSlotTable();
   return 1;
-}
-
-int CsdPollSourcesActive(void) {
-  return s_tablesBuilt.load() && s_numSources > 0;
 }
 
 //called per PE, builds that PE's slot table
 void CmiQueueRegisterInitThread() {
   //+old-scheduler and +randomized_msgq poll queues directly
   if (CmiSchedulerIsOld() || CmiSchedulerIsRandomized()) return;
-  std::vector<std::pair<QueuePollHandlerFn, unsigned int>> handlers;
-  handlers.push_back(std::make_pair(pollConverseThreadQueue, 16));
-  handlers.push_back(std::make_pair(pollNodePrioQueue, 1));
-  handlers.push_back(std::make_pair(pollThreadPrioQueue, 16));
-  handlers.push_back(std::make_pair(pollProgress, backend_poll_freq));
-#if CMK_TASKQUEUE
-  handlers.push_back(std::make_pair(pollTaskQueue, 1));
-#endif
-  if (s_numSources > 0)
-    handlers.push_back(std::make_pair(pollSources, s_sourcesWeight));
-  s_tablesBuilt.store(true);
-  add_list_of_handlers(handlers);
+  init_slot_table();
+  buildSlotTable();
 }
 
 //will add queue polling functions

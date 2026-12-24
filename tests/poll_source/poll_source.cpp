@@ -1,90 +1,129 @@
-// CsdAddPollSource: two sources, each a queue per PE that a thread outside
-// Converse fills. Every PE runs ITEMS items of each source while it is idle, then
-// ITEMS more of each while it always has a message of its own in its queue. An
-// item must run on its PE, once and in order. The first argument says whether
-// the scheduler in use polls sources ("polled") or not ("ignored").
+// CsdSetPollSource: a queue per PE that a thread outside Converse fills. Every
+// PE runs its items in four phases of ITEMS items:
+//   0 the PE is idle;
+//   1 the PE's own queue always has a message (it enqueues itself), and a ready
+//     source waits for at most MAX_WAIT of them;
+//   2 the node queue always has a message;
+//   3 the source is replaced by one with another argument.
+// Then the source is removed and a last batch must not run. The first program
+// argument says whether the scheduler in use polls sources ("polled") or not.
 #include "converse.h"
 #include <atomic>
-#include <deque>
 #include <mutex>
+#include <deque>
 #include <stdio.h>
 #include <string.h>
 #include <thread>
 
-static const int ITEMS = 200, SOURCES = 2, MAXPES = 64;
+static const int ITEMS = 200, PHASES = 4, MAXPES = 64;
+static const int MAX_WAIT = 4; // the slot table gives 1 or 2
 
-struct Item { int rank, seq; };
-struct ItemQueue {
+struct Source {
   std::mutex lock;
-  std::deque<Item> items;
+  std::deque<int> items;
   std::atomic<int> size{0};
-  int ran = 0; // used by the PE only
+  int rank, arg;
 };
-static ItemQueue queues[SOURCES][MAXPES];
-static std::atomic<bool> busy[MAXPES];
-static std::atomic<int> calls{0};
+static Source sources[2][MAXPES]; // [1]: the replacement
+
+// A PE's own state
+struct State {
+  std::atomic<int> phase{0}; // other PEs read it in nodeSpin
+  int ran = 0;
+  bool idle = false;
+  int waited = 0; // spin messages since the source became ready
+};
+static State states[MAXPES];
+static std::atomic<int> wanted[MAXPES]; // batches the PE has asked for
 static bool polled;
 
 CpvStaticDeclare(int, spinHandler);
+CpvStaticDeclare(int, nodeSpinHandler);
 CpvStaticDeclare(int, doneHandler);
 CpvStaticDeclare(int, exitHandler);
 CpvStaticDeclare(int, donePes);
 
-struct Message { CmiMessageHeader header; };
+struct Message { CmiMessageHeader header; int rank; int left; };
 
 static Message *newMessage(int handler) {
   Message *m = (Message *)CmiAlloc(sizeof(Message));
   m->header.handlerId = handler;
   m->header.messageSize = sizeof(Message);
+  m->rank = CmiMyRank();
+  m->left = 0;
   return m;
 }
 
-static void fill(int rank) {
-  for (int i = 0; i < ITEMS; i++)
-    for (auto &source : queues) {
-      ItemQueue &q = source[rank];
-      std::lock_guard<std::mutex> g(q.lock);
-      q.items.push_back({rank, i});
-      q.size++;
-    }
-}
+static int ready(void *arg) { return ((Source *)arg)->size.load() > 0; }
 
-template <int S> int ready() {
-  calls++;
-  return queues[S][CmiMyRank()].size.load() > 0;
-}
-
-template <int S> void run() {
-  ItemQueue &q = queues[S][CmiMyRank()];
-  Item it;
-  {
-    std::lock_guard<std::mutex> g(q.lock);
-    it = q.items.front();
-    q.items.pop_front();
-    q.size--;
-  }
-  if (it.rank != CmiMyRank()) CmiAbort("poll_source: an item ran on another PE");
-  if (it.seq != q.ran % ITEMS) CmiAbort("poll_source: an item ran out of order");
-  q.ran++;
-  // the idle phase ends when both queues have run their first ITEMS
-  if (q.ran == ITEMS && queues[1 - S][CmiMyRank()].ran >= ITEMS)
-    CsdEnqueue(newMessage(CpvAccess(spinHandler)));
-}
+static void run(void *arg);
 
 static void sendDone() {
   CmiSyncSendAndFree(0, sizeof(Message), newMessage(CpvAccess(doneHandler)));
 }
 
-// Keeps one message in the PE's queue until all items have run.
-static void spin(void *msg) {
-  const int r = CmiMyRank();
-  busy[r] = true;
-  if (queues[0][r].ran == 2 * ITEMS && queues[1][r].ran == 2 * ITEMS) {
-    CmiFree(msg);
-    sendDone();
-  } else {
-    CsdEnqueue(msg);
+static void startPhase(int r) {
+  State &st = states[r];
+  if (st.phase == 1) CsdEnqueue(newMessage(CpvAccess(spinHandler)));
+  if (st.phase == 2)
+    CmiSyncNodeSendAndFree(CmiMyNode(), sizeof(Message), newMessage(CpvAccess(nodeSpinHandler)));
+  if (st.phase == 3 && !CsdSetPollSource(ready, run, &sources[1][r]))
+    CmiAbort("poll_source: the second source was refused");
+  if (st.phase == PHASES) {
+    CsdSetPollSource(nullptr, nullptr, nullptr);
+    CsdEnqueue(newMessage(CpvAccess(spinHandler)));
   }
+  wanted[r]++;
+}
+
+static void run(void *arg) {
+  Source &s = *(Source *)arg;
+  const int r = CmiMyRank();
+  State &st = states[r];
+  int item;
+  {
+    std::lock_guard<std::mutex> g(s.lock);
+    item = s.items.front();
+    s.items.pop_front();
+    s.size--;
+  }
+  if (s.rank != r) CmiAbort("poll_source: an item ran on another PE");
+  if (s.arg != (st.phase == 3)) CmiAbort("poll_source: wrong argument");
+  if (item != st.ran) CmiAbort("poll_source: an item ran out of order");
+  if (st.idle) CmiAbort("poll_source: the PE is still marked idle");
+  st.waited = 0;
+  if (++st.ran < ITEMS) return;
+  st.ran = 0;
+  st.phase++;
+  startPhase(r);
+}
+
+// Phase 1: keeps one message in the PE's queue. After the last phase: 1000
+// turns in which the removed source must not run.
+static void spin(void *vmsg) {
+  Message *m = (Message *)vmsg;
+  const int r = CmiMyRank();
+  State &st = states[r];
+  if (st.phase == 1) {
+    if (sources[0][r].size.load() == 0) st.waited = 0;
+    else if (++st.waited > MAX_WAIT) CmiAbort("poll_source: a ready source waited too long");
+  } else if (st.phase < PHASES || (sources[1][r].size.load() == ITEMS && ++m->left > 1000)) {
+    const bool last = st.phase == PHASES;
+    CmiFree(m);
+    if (last) sendDone();
+    return;
+  }
+  CsdEnqueue(m);
+}
+
+// Phase 2: one message per PE stays in the node queue while any PE of the
+// process is in the phase; any PE may run it.
+static void nodeSpin(void *vmsg) {
+  Message *m = (Message *)vmsg;
+  if (states[m->rank].phase == 2 || m->left++ < 100)
+    CmiSyncNodeSendAndFree(CmiMyNode(), sizeof(Message), m);
+  else
+    CmiFree(m);
 }
 
 static void done(void *msg) {
@@ -96,46 +135,53 @@ static void done(void *msg) {
 
 static void stop(void *msg) {
   CmiFree(msg);
-  if (!polled && calls != 0) CmiAbort("poll_source: a source was polled");
   CsdExitScheduler();
 }
 
+static void beginIdle(void *) { states[CmiMyRank()].idle = true; }
+static void endIdle(void *) { states[CmiMyRank()].idle = false; }
+
 static void start(int argc, char **argv) {
   CpvInitialize(int, spinHandler);
+  CpvInitialize(int, nodeSpinHandler);
   CpvInitialize(int, doneHandler);
   CpvInitialize(int, exitHandler);
   CpvInitialize(int, donePes);
   CpvAccess(donePes) = 0;
   CpvAccess(spinHandler) = CmiRegisterHandler(spin);
+  CpvAccess(nodeSpinHandler) = CmiRegisterHandler(nodeSpin);
   CpvAccess(doneHandler) = CmiRegisterHandler(done);
   CpvAccess(exitHandler) = CmiRegisterHandler(stop);
-  if (CmiMyNodeSize() > MAXPES) CmiAbort("poll_source: too many PEs");
-  if ((CsdPollSourcesActive() != 0) != polled)
-    CmiAbort("poll_source: CsdPollSourcesActive is wrong");
+  const int r = CmiMyRank();
+  if (r >= MAXPES) CmiAbort("poll_source: too many PEs");
+  CcdCallOnConditionKeep(CcdPROCESSOR_BEGIN_IDLE, beginIdle, nullptr);
+  CcdCallOnConditionKeep(CcdPROCESSOR_END_IDLE, endIdle, nullptr);
+  for (int k = 0; k < 2; k++) {
+    sources[k][r].rank = r;
+    sources[k][r].arg = k;
+  }
+  if ((CsdSetPollSource(ready, run, &sources[0][r]) != 0) != polled)
+    CmiAbort("poll_source: CsdSetPollSource returned the wrong answer");
   if (!polled) {
     sendDone();
     return;
   }
-  if (CsdAddPollSource(ready<0>, run<0>, 1))
-    CmiAbort("poll_source: a source was added after start-up");
-  const int r = CmiMyRank();
+  startPhase(r);
   std::thread([r] {
-    fill(r);
-    while (!busy[r]) std::this_thread::yield();
-    fill(r);
+    for (int batch = 0; batch <= PHASES; batch++) {
+      while (wanted[r].load() <= batch) std::this_thread::yield();
+      Source &s = sources[batch >= 3][r];
+      for (int i = 0; i < ITEMS; i++) {
+        std::lock_guard<std::mutex> g(s.lock);
+        s.items.push_back(i);
+        s.size++;
+      }
+    }
   }).detach();
 }
 
 int main(int argc, char **argv) {
   polled = argc > 1 && strcmp(argv[1], "polled") == 0;
-  if (CsdAddPollSource(nullptr, run<0>, 1) || CsdAddPollSource(ready<0>, run<0>, 0)) {
-    printf("poll_source: a wrong source was accepted\n");
-    return 1;
-  }
-  if (!CsdAddPollSource(ready<0>, run<0>, 1) || !CsdAddPollSource(ready<1>, run<1>, 1)) {
-    printf("poll_source: a source was refused\n");
-    return 1;
-  }
   ConverseInit(argc, argv, start);
   return 0;
 }
