@@ -61,8 +61,14 @@ bool pollConverseThreadQueue() { return runTaken(CmiTakeThreadQueue()); }
 //poll node priority queue
 bool pollNodePrioQueue() { return runTaken(CmiTakeNodePrioQueue()); }
 
+// the source ran since the PE's own queue was last polled
+static thread_local bool t_sourceRan = false;
+
 //poll thread priority queue
-bool pollThreadPrioQueue() { return runTaken(CmiTakeThreadPrioQueue()); }
+bool pollThreadPrioQueue() {
+  t_sourceRan = false;
+  return runTaken(CmiTakeThreadPrioQueue());
+}
 
 // node-level work before the PE's own (see top); runs ahead of the slot table
 // node messages taken in a row, per PE
@@ -76,14 +82,18 @@ struct PollSource {
 };
 static thread_local PollSource t_source = {nullptr, nullptr, nullptr};
 
-// 1 while the scheduler loop that runs is the PE's outermost CsdScheduler
-// loop; CsdSchedulePoll adds 2. The source is polled only at 1: work of
-// another runtime must not start in the middle of a handler that waits in a
-// nested loop, nor in the polls of start-up.
-static thread_local int t_loopDepth = 0;
+// The source is polled only by the PE's outermost CsdScheduler loop, once the
+// start function has returned: work of another runtime must not start in the
+// middle of a handler that waits in a nested loop, nor during start-up. Every
+// loop sets t_loopPollsSource at the top of each iteration. That needs no
+// cleanup when a loop is left by a longjmp (a rescale), or parked for good
+// after the main thread suspended (CthStandinCode).
+static thread_local bool t_started = false;
+static thread_local bool t_outermostRuns = false;
+static thread_local bool t_loopPollsSource = false;
 
-static bool sourceReady() {
-  return t_source.ready && t_loopDepth == 1 && t_source.ready(t_source.arg);
+static inline bool sourceReady() {
+  return t_source.ready && t_loopPollsSource && t_source.ready(t_source.arg);
 }
 
 static bool pollNodeQueuesFirst() {
@@ -153,9 +163,13 @@ bool pollTaskQueue() { return runTaken(CmiTakeTaskQueue()); }
 
 //poll this PE's source set by CsdSetPollSource
 static bool pollSource() {
+  // a source that stays ready takes turns with the PE's own queue
+  if (t_sourceRan && !QueueEmpty(CpvAccess(CsdSchedQueue))) return false;
+  const PollSource source = t_source; // ready() may replace it
   if (!sourceReady()) return false;
+  t_sourceRan = true;
   CmiSchedulerReleaseIdle();
-  t_source.run(t_source.arg);
+  source.run(source.arg);
   return true;
 }
 
@@ -184,10 +198,18 @@ static void buildSlotTable() {
 
 int CsdSetPollSource(CsdSourceReadyFn ready, CsdSourceRunFn run, void *arg) {
   if (CmiSchedulerIsOld() || CmiSchedulerIsRandomized()) return 0;
+  if (!CpvInitialized(poll_handlers))
+    CmiAbort("CsdSetPollSource: call it on a PE, from the start function on");
   if (ready && !run) CmiAbort("CsdSetPollSource: ready without run");
   t_source = {ready, run, arg};
   buildSlotTable();
   return 1;
+}
+
+void CmiPollSourceStart(bool started) {
+  t_started = started;
+  t_outermostRuns = t_loopPollsSource = false;
+  if (!started && t_source.ready) CsdSetPollSource(nullptr, nullptr, nullptr);
 }
 
 //called per PE, builds that PE's slot table
@@ -218,10 +240,12 @@ void CmiQueueRegisterInit() {
 void CsdSchedulerRegistered() {
 
   uint64_t loop_counter = 0;
-  t_loopDepth++;
+  const bool outermost = t_started && !t_outermostRuns;
+  if (outermost) t_outermostRuns = true;
 
   while (CmiStopFlag() == 0) {
 
+    t_loopPollsSource = outermost;
     CcdRaiseCondition(CcdSCHEDLOOP);
     t_progressFoundNothing = false; //a new sweep may poll progress again
     //always deliver shmem messages (+ipc) first, every iteration rather
@@ -242,7 +266,8 @@ void CsdSchedulerRegistered() {
     loop_counter++;
 
   }
-  t_loopDepth--;
+  t_loopPollsSource = false;
+  if (outermost) t_outermostRuns = false;
 }
 
 /**
@@ -251,10 +276,10 @@ void CsdSchedulerRegistered() {
  */
 void CsdSchedulePollRegistered() {
   uint64_t loop_counter = 0;
-  t_loopDepth += 2;
 
   while(1){
 
+    t_loopPollsSource = false;
     CcdRaiseCondition(CcdSCHEDLOOP);
     t_progressFoundNothing = false; //a new sweep may poll progress again
     //same shmem drain as CsdSchedulerRegistered; a block handed to a
@@ -270,7 +295,6 @@ void CsdSchedulePollRegistered() {
     if(!workDone && !ipcDone) {
       //swept the whole table and every slot was empty: done
       CmiSchedulerSetIdle();
-      t_loopDepth -= 2;
       return;
     }
     CsdPeriodic();

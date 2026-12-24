@@ -437,6 +437,7 @@ void converseRunPe(int rank, int everReturn) {
       CmiHandlerCheckStartupReplay();
     }
 #endif
+    CmiPollSourceStart(true);
     if (Cmi_usched == 0) {
       CsdScheduler();
     }
@@ -445,7 +446,10 @@ void converseRunPe(int rank, int everReturn) {
     CmiFreeArgs(CmiMyArgv);
     ConverseExit();
   }
-  else CmiFreeArgs(CmiMyArgv);
+  else {
+    CmiPollSourceStart(true);
+    CmiFreeArgs(CmiMyArgv);
+  }
 
   /*
   // Wait for all PEs on this node to finish
@@ -1153,11 +1157,13 @@ static void converseResumePe(int rank) {
   char **argv = CmiCopyArgs(Cmi_startArgv[rank]);
   Cmi_passArgv[rank] = argv;
   _Cmi_startFnReturned = false;
+  CmiPollSourceStart(false);
   CmiNodeBarrier();
 
   Cmi_startfn(CmiGetArgc(argv), argv);
   _Cmi_startFnReturned = true;
   CmiHandlerCheckStartupReplay();
+  CmiPollSourceStart(true);
   CsdScheduler();
   // as converseRunPe does before ConverseExit
   CmiFreeArgs(argv);

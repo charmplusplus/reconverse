@@ -2,11 +2,13 @@
 // PE runs its items in four phases of ITEMS items:
 //   0 the PE is idle;
 //   1 the PE's own queue always has a message (it enqueues itself), and a ready
-//     source waits for at most MAX_WAIT of them;
+//     source waits for at most MAX_WAIT of them and takes turns with them;
 //   2 the node queue always has a message;
 //   3 the source is replaced by one with another argument.
 // Then the source is removed and a last batch must not run. The first program
-// argument says whether the scheduler in use polls sources ("polled") or not.
+// argument says whether the scheduler in use polls sources ("polled") or not;
+// with "start" the start function itself runs the scheduler, with a ready
+// source, and nothing else is tested.
 #include "converse.h"
 #include <atomic>
 #include <mutex>
@@ -32,16 +34,18 @@ struct State {
   int ran = 0;
   bool idle = false;
   int waited = 0; // spin messages since the source became ready
+  bool spun = false; // a spin message ran since the last item
   bool nested = false; // in pollNested
 };
 static State states[MAXPES];
 static std::atomic<int> wanted[MAXPES]; // batches the PE has asked for
-static bool polled;
+static bool polled, inStart;
 
 CpvStaticDeclare(int, spinHandler);
 CpvStaticDeclare(int, nodeSpinHandler);
 CpvStaticDeclare(int, doneHandler);
 CpvStaticDeclare(int, exitHandler);
+CpvStaticDeclare(int, lastHandler);
 CpvStaticDeclare(int, donePes);
 
 struct Message { CmiMessageHeader header; int rank; int left; };
@@ -61,6 +65,15 @@ static void pollNested() {
   State &st = states[CmiMyRank()];
   st.nested = true;
   CsdSchedulePoll();
+  st.nested = false;
+}
+
+// Suspends the PE's main thread: a stand-in thread runs a scheduler loop until
+// this one is resumed, and never finishes that loop.
+static void suspendMain() {
+  State &st = states[CmiMyRank()];
+  st.nested = true;
+  CthYield();
   st.nested = false;
 }
 
@@ -102,8 +115,11 @@ static void run(void *arg) {
   if (s.arg != (st.phase == 3)) CmiAbort("poll_source: wrong argument");
   if (item != st.ran) CmiAbort("poll_source: an item ran out of order");
   if (st.idle) CmiAbort("poll_source: the PE is still marked idle");
+  if (st.phase == 1 && !st.spun) CmiAbort("poll_source: two items ran before the PE's own message");
+  st.spun = false;
   st.waited = 0;
   if (st.phase == 0) pollNested();
+  if (st.phase == 0 && st.ran % 50 == 0) suspendMain();
   if (++st.ran < ITEMS) return;
   st.ran = 0;
   st.phase++;
@@ -116,10 +132,12 @@ static void spin(void *vmsg) {
   Message *m = (Message *)vmsg;
   const int r = CmiMyRank();
   State &st = states[r];
+  st.spun = true;
   if (st.phase == 1) {
     if (sources[0][r].size.load() == 0) st.waited = 0;
     else if (++st.waited > MAX_WAIT) CmiAbort("poll_source: a ready source waited too long");
     else pollNested(); // m is not queued now, so this returns
+    if (sources[0][r].size.load() % 50 == 1) suspendMain();
   } else if (st.phase < PHASES || (sources[1][r].size.load() == ITEMS && ++m->left > 1000)) {
     const bool last = st.phase == PHASES;
     CmiFree(m);
@@ -143,12 +161,30 @@ static void done(void *msg) {
   CmiFree(msg);
   if (++CpvAccess(donePes) < CmiNumPes()) return;
   printf("poll_source: all PEs done\n");
-  CmiSyncBroadcastAllAndFree(sizeof(Message), newMessage(CpvAccess(exitHandler)));
+  CmiSyncBroadcastAllAndFree(sizeof(Message),
+      newMessage(polled ? CpvAccess(lastHandler) : CpvAccess(exitHandler)));
 }
 
 static void stop(void *msg) {
   CmiFree(msg);
   CsdExitScheduler();
+}
+
+// CsdScheduler(-1) with a ready source, from a handler or the start function,
+// as an exit call makes it. It ends the PE's scheduler, so it comes last.
+static void nestedForever() {
+  const int r = CmiMyRank();
+  Source &s = sources[1][r];
+  while (s.size.load() == 0) { s.items.push_back(0); s.size++; }
+  CsdSetPollSource(ready, run, &s);
+  states[r].nested = true;
+  CsdEnqueue(newMessage(CpvAccess(exitHandler)));
+  CsdScheduler(-1);
+}
+
+static void lastNested(void *msg) {
+  CmiFree(msg);
+  nestedForever();
 }
 
 static void beginIdle(void *) { states[CmiMyRank()].idle = true; }
@@ -159,12 +195,14 @@ static void start(int argc, char **argv) {
   CpvInitialize(int, nodeSpinHandler);
   CpvInitialize(int, doneHandler);
   CpvInitialize(int, exitHandler);
+  CpvInitialize(int, lastHandler);
   CpvInitialize(int, donePes);
   CpvAccess(donePes) = 0;
   CpvAccess(spinHandler) = CmiRegisterHandler(spin);
   CpvAccess(nodeSpinHandler) = CmiRegisterHandler(nodeSpin);
   CpvAccess(doneHandler) = CmiRegisterHandler(done);
   CpvAccess(exitHandler) = CmiRegisterHandler(stop);
+  CpvAccess(lastHandler) = CmiRegisterHandler(lastNested);
   const int r = CmiMyRank();
   if (r >= MAXPES) CmiAbort("poll_source: too many PEs");
   CcdCallOnConditionKeep(CcdPROCESSOR_BEGIN_IDLE, beginIdle, nullptr);
@@ -172,6 +210,11 @@ static void start(int argc, char **argv) {
   for (int k = 0; k < 2; k++) {
     sources[k][r].rank = r;
     sources[k][r].arg = k;
+  }
+  if (inStart) {
+    nestedForever();
+    printf("poll_source: PE %d done\n", CmiMyPe());
+    return;
   }
   if ((CsdSetPollSource(ready, run, &sources[0][r]) != 0) != polled)
     CmiAbort("poll_source: CsdSetPollSource returned the wrong answer");
@@ -197,6 +240,7 @@ static void start(int argc, char **argv) {
 
 int main(int argc, char **argv) {
   polled = argc > 1 && strcmp(argv[1], "polled") == 0;
+  inStart = argc > 1 && strcmp(argv[1], "start") == 0;
   ConverseInit(argc, argv, start);
   return 0;
 }

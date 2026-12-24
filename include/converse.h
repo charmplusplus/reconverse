@@ -951,11 +951,15 @@ int CsdScheduler(int maxmsgs);
    +randomized_msgq): use a CcdCallFnAfter timer then.
    - ready() is called several times per scheduler iteration on an idle PE: it
      must be cheap and must not block.
-   - A ready source gets a turn after one or two messages of the PE's own queue.
-     It waits while messages from other PEs keep arriving.
-   - Only the PE's outermost CsdScheduler loop polls the source. A scheduler
-     call inside a handler or run(), and CsdSchedulePoll anywhere, do not, so
-     run() is never entered while a handler or another run() is on the stack.
+   - A ready source gets a turn after one or two messages of the PE's own
+     queue, and a source that stays ready takes turns with that queue. It waits
+     while messages from other PEs keep arriving.
+   - Only the PE's outermost CsdScheduler loop polls the source, after the start
+     function has returned. A scheduler call inside a handler, run() or the
+     start function does not, so run() is never entered while one of them is on
+     the stack. CsdSchedulePoll and CsdScheduler(n >= 0) never do: a program
+     that drives the PE with them runs its own work itself.
+   - A rescale removes the source.
    - Quiescence detection does not see work waiting in a source.
    - Another thread may make the source ready without waking the PE, because an
      idle PE's scheduler keeps polling. */
