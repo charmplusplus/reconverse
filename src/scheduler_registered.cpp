@@ -42,6 +42,7 @@
 extern std::vector<QueuePollHandler> g_handlers; //list of handlers
 extern Groups g_groups; //groups of handlers by index
 CpvExtern(QueuePollHandlerFn *, poll_handlers);
+CpvExtern(std::vector<QueuePollHandlerFn> *, poll_each);
 
 // Each handler is the source's take (scheduler_take.h) followed by running
 // the message.
@@ -184,7 +185,6 @@ static const unsigned int SOURCE_WEIGHT = 16;
 static void buildSlotTable() {
   std::vector<std::pair<QueuePollHandlerFn, unsigned int>> handlers;
   handlers.push_back(std::make_pair(pollConverseThreadQueue, 16));
-  handlers.push_back(std::make_pair(pollNodePrioQueue, 1));
   // before the handlers with many slots, which would push it to the table's end
   if (t_source.ready)
     handlers.push_back(std::make_pair(pollSource, SOURCE_WEIGHT));
@@ -193,6 +193,8 @@ static void buildSlotTable() {
 #if CMK_TASKQUEUE
   handlers.push_back(std::make_pair(pollTaskQueue, 1));
 #endif
+  // last: a node message that is not ahead of the PE's own yields to them
+  handlers.push_back(std::make_pair(pollNodePrioQueue, 1));
   add_list_of_handlers(handlers);
 }
 
@@ -234,6 +236,20 @@ void CmiQueueRegisterInit() {
 #endif
 }
 
+// The slot table picks the handler that goes first in this iteration, by weight.
+// If it finds nothing, every other handler is called once, in registration
+// order. A handler with k slots goes first in k of 64 iterations.
+static inline bool pollSlotThenEach(uint64_t loop_counter) {
+  const QueuePollHandlerFn first =
+      CpvAccess(poll_handlers)[loop_counter & SCHED_TABLE_MASK];
+  if (first()) return true;
+  // by index: a handler can rebuild the list (CsdSetPollSource)
+  const std::vector<QueuePollHandlerFn> &each = *CpvAccess(poll_each);
+  for (size_t i = 0; i < each.size(); ++i)
+    if (each[i] != first && each[i]()) return true;
+  return false;
+}
+
 /**
  * The main scheduler loop for the Charm++ runtime.
  */
@@ -255,10 +271,7 @@ void CsdSchedulerRegistered() {
     bool workDone = pollUrgentQueue() || pollConverseThreadQueue();
     //then node-level work, ahead of the PE's own (see top)
     if (!workDone) workDone = pollNodeQueuesFirst();
-    for (unsigned t = 0; t < SCHED_TABLE_SIZE && !workDone; ++t) {
-      unsigned idx = static_cast<unsigned>((loop_counter + t) & SCHED_TABLE_MASK);
-      workDone = CpvAccess(poll_handlers)[idx]();
-    }
+    if (!workDone) workDone = pollSlotThenEach(loop_counter);
     if(!workDone && !ipcDone) {
       CmiSchedulerSetIdle();
     }
@@ -288,10 +301,7 @@ void CsdSchedulePollRegistered() {
     bool workDone = pollUrgentQueue() || pollConverseThreadQueue();
     //then node-level work, ahead of the PE's own (see top)
     if (!workDone) workDone = pollNodeQueuesFirst();
-    for (unsigned t = 0; t < SCHED_TABLE_SIZE && !workDone; ++t) {
-      unsigned idx = static_cast<unsigned>((loop_counter + t) & SCHED_TABLE_MASK);
-      workDone = CpvAccess(poll_handlers)[idx]();
-    }
+    if (!workDone) workDone = pollSlotThenEach(loop_counter);
     if(!workDone && !ipcDone) {
       //swept the whole table and every slot was empty: done
       CmiSchedulerSetIdle();

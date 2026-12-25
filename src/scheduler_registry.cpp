@@ -5,6 +5,7 @@ std::vector<QueuePollHandler> g_handlers; //list of handlers
 Groups g_groups; //groups of handlers by index
 CpvDeclare(QueuePollHandlerFn *, poll_handlers);
 CpvDeclare(int*, poll_handler_assigned);
+CpvDeclare(std::vector<QueuePollHandlerFn> *, poll_each); // each handler once
 //QueuePollHandlerFn *poll_handlers; // fixed size array
 
 // default handler used to safely occupy any unassigned slot
@@ -72,6 +73,8 @@ void init_slot_table() {
     CpvAccess(poll_handlers) = new QueuePollHandlerFn[SCHED_TABLE_SIZE];
     CpvInitialize(int*, poll_handler_assigned);
     CpvAccess(poll_handler_assigned) = new int[SCHED_TABLE_SIZE];
+    CpvInitialize(std::vector<QueuePollHandlerFn> *, poll_each);
+    CpvAccess(poll_each) = new std::vector<QueuePollHandlerFn>;
 }
 
 void add_list_of_handlers(const std::vector<std::pair<QueuePollHandlerFn, unsigned int>>& handlers){
@@ -131,4 +134,6 @@ void add_list_of_handlers(const std::vector<std::pair<QueuePollHandlerFn, unsign
         current_index = (current_index + 1) % SCHED_TABLE_SIZE;
         handler_index++;
     }
+    CpvAccess(poll_each)->clear();
+    for(const auto& handler : handlers) CpvAccess(poll_each)->push_back(handler.first);
 }
