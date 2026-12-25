@@ -39,6 +39,12 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCW)
       lcw
       GIT_REPOSITORY https://github.com/jiakunyan/lcw.git
       GIT_TAG ${RECONVERSE_AUTOFETCH_LCW_TAG})
+    # The first declaration of lci is the one used: LCW's names another
+    # repository, which does not have the commit pinned here.
+    FetchContent_Declare(
+      lci
+      GIT_REPOSITORY https://github.com/charmplusplus/lci.git
+      GIT_TAG ${LCW_FETCH_LCI_TAG})
     FetchContent_MakeAvailable(lcw)
     set(RECONVERSE_ENABLE_COMM_LCW ON)
   endif()
