@@ -144,6 +144,10 @@ static void CmiRestoreInitThreadMask() {}
 
 CsvDeclare(CmiNodeLock, CsdNodeQueueLock);
 double Cmi_startTime;
+// CmiWallTimer's clock: std::chrono::steady_clock, as in classic Converse
+// (hrctimer.C). A platform with a cheaper or global counter replaces CmiClock.
+using CmiClock = std::chrono::steady_clock;
+static CmiClock::time_point Cmi_startPoint;
 CmiSpanningTreeInfo *_topoTree = NULL;
 int CharmLibInterOperate;
 int CmiInteropReturnOnExit;
@@ -882,7 +886,9 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   Cmi_mynode = comm_backend::getMyNodeId();
   Cmi_numnodes = comm_backend::getNumNodes();
   comm_backend::barrier();
-  Cmi_startTime = getCurrentTime();
+  Cmi_startPoint = CmiClock::now();
+  Cmi_startTime =
+      std::chrono::duration<double>(Cmi_startPoint.time_since_epoch()).count();
   RDMAInit(argv);
   // Validate the run size options. Every process runs the same checks, but only
   // global PE 0 (rank 0 of node 0, which is this thread) reports the failure.
@@ -2158,26 +2164,20 @@ int CmiPrintf(const char *format, ...) {
   return 0;
 }
 
+// Seconds on CmiWallTimer's clock since that clock's own epoch (boot time on
+// Linux and macOS), not since 1970.
 double getCurrentTime() {
-#ifdef _WIN32
-  // Wall-clock time like CLOCK_REALTIME, at the system's full (~100 ns)
-  // resolution; classic Converse's ftime() only had milliseconds.
-  FILETIME ft;
-  GetSystemTimePreciseAsFileTime(&ft);
-  ULARGE_INTEGER t;
-  t.LowPart = ft.dwLowDateTime;
-  t.HighPart = ft.dwHighDateTime;
-  // 100 ns ticks since 1601-01-01; shift to the Unix epoch.
-  return (double)(t.QuadPart - 116444736000000000ULL) / 1e7;
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  return ts.tv_sec + ts.tv_nsec / 1e9;
-#endif
+  return std::chrono::duration<double>(CmiClock::now().time_since_epoch())
+      .count();
 }
 
-// TODO: implement timer
-double CmiWallTimer() { return getCurrentTime() - Cmi_startTime; }
+// Seconds since ConverseInit. The start is subtracted as an integer
+// time_point before the conversion to double, so the result keeps the
+// clock's full resolution.
+double CmiWallTimer() {
+  return std::chrono::duration<double>(CmiClock::now() - Cmi_startPoint)
+      .count();
+}
 
 double CmiStartTimer() { return 0.0; }
 

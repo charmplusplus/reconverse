@@ -989,7 +989,7 @@ CsvExtern(CmiNodeLock, CsdNodeQueueLock);
    The counter is wrapped in a struct of exactly one cache line
    (CMI_CACHE_LINE_SIZE in size and alignment) so that it has the line to
    itself. It is written on every node-queue enqueue and dequeue, and as a
-   bare int it shared its line with read-hot globals (Cmi_startTime, read by
+   bare int it shared its line with read-hot globals (Cmi_startPoint, read by
    every CmiWallTimer call, and the CsdNodeQueue/CsdNodeQueueLock pointers),
    so each write invalidated them on every PE. Both spellings of the
    struct have the atomic at offset 0 and the same size and alignment. */
