@@ -964,7 +964,7 @@ while it runs, without restarting its processes. Every PE leaves the
 scheduler at a moment called the rescale point, and every process then runs
 initialization a second time (the survivor pass). This is the Converse part
 of Charm++'s no-restart shrink/expand. A rescale keeps every process (the
-no-op) or removes some of them; this version cannot add processes. How the
+no-op), removes some, adds some, or both. How the
 rescale point works inside is described in
 [doc/internals/rescale.md](doc/internals/rescale.md).
 
@@ -1049,6 +1049,16 @@ translates them with `CmiRescaleNewNode`.
 A message in a scheduler queue postpones a rescale that removes processes,
 so the program reaches the rescale point when every message has been
 handled.
+
+Processes can also be added. Start the job with `+rescale_contact <file>`,
+and later, on any host that can reach process 0, the same program with the
+same options, `+pe 1` and `+rescale_join <file>`. `CmiRescaleWaiting()` on
+process 0 returns how many wait, and a target of the number that stay plus
+`k` takes in `k` of them; they get the last numbers. In a process that is
+to join, the start function runs once before that, with
+`CmiRescaleJoining()` nonzero: it registers its handlers and starts nothing,
+and it runs again when the process has joined. `CmiRescaleKeptNodes()` is
+the number of processes that were in the job before.
 
 `CmiRescaleMembershipRefusal()` returns `NULL` when the run can remove
 processes, and otherwise the reason: one of `CmiRescaleRefusal()` (below), a
