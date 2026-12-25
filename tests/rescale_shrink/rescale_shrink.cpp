@@ -44,6 +44,7 @@ struct Step {
 std::vector<Step> g_steps;
 int g_startPes = 0;                    // PEs at the start of the job
 int g_killCoord = 0;                   // -killcoord=<pid of the coordinator>
+int g_stopCoord = 0;                   // -stopcoord=<pid>: it answers no more
 int g_killJoin = 0;                    // -killjoin=<pid of the one that waits>
 std::vector<int> g_launchOf;           // current PE -> launch PE
 int g_launchPe = -1;
@@ -162,6 +163,11 @@ void armHandler(void *v) {
     while (kill(g_killCoord, 0) == 0) usleep(1000); // until expand.sh reaps it
     g_killCoord = 0;
   }
+  if (g_stopCoord > 0 && CmiMyPe() == 0) {
+    kill(g_stopCoord, SIGSTOP);
+    CmiRescaleWaiting(); // asks the coordinator
+    g_stopCoord = 0;
+  }
   if (g_killJoin > 0) {
     // The process that waits dies between the request and the rescale point,
     // which must be postponed. The step is then made without it.
@@ -274,6 +280,8 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++)
     if (strncmp(argv[i], "-killcoord=", 11) == 0)
       g_killCoord = atoi(argv[i] + 11);
+    else if (strncmp(argv[i], "-stopcoord=", 11) == 0)
+      g_stopCoord = atoi(argv[i] + 11);
     else if (strncmp(argv[i], "-killjoin=", 10) == 0)
       g_killJoin = atoi(argv[i] + 10);
   ConverseInitRescalable(argc, argv, (CmiStartFn)start);

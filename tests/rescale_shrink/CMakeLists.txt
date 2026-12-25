@@ -55,6 +55,14 @@ if(TARGET rescale_shrink AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-coordgone-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "coordinator has gone.*rescale_shrink: PASS"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # The same when it stops answering and its connection stays open
+  add_test(NAME rescale_expand-coordstopped-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 0 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1 +0"
+                   $<TARGET_FILE:charm_coordinator> stopped)
+  set_tests_properties(rescale_expand-coordstopped-multinode PROPERTIES TIMEOUT 90
+    PASS_REGULAR_EXPRESSION "coordinator has gone.*rescale_shrink: PASS"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # The process that waits dies between the request and the rescale point
   add_test(NAME rescale_expand-gonejoin-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 1 "${_launcher} -n"

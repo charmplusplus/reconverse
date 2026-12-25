@@ -22,6 +22,8 @@ using namespace cmi::coord;
 const uint32_t kMagic = 0x52534a32;
 // How often a newcomer asks whether the job has started.
 const int kStartTriesPerSecond = 10;
+// A coordinator that does not answer the job within this time is lost.
+const int kAnswerSeconds = 30;
 
 struct Header {
   uint32_t magic;
@@ -85,6 +87,7 @@ void registerMember(const std::string &where, int handlers,
              "charm_coordinator's --initial-size, its token and its output\n",
              where.c_str(), CmiMyNode(), CmiNumNodes());
   if (CmiMyNode() != 0) g_view = ClusterView();
+  set_io_timeout(g_fd, kAnswerSeconds);
 }
 
 bool connected() { return g_fd >= 0; }
