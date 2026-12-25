@@ -396,7 +396,9 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
 
 /* availVector: one byte per current process, nonzero for one that stays;
    NULL means every process stays. targetNumNodes: the number of processes
-   afterwards, which must be the number that stay. Call with the same arguments
+   afterwards. If it is larger than the number that stay, processes that wait
+   to join (CmiRescaleWaiting) take the numbers after them; it must not be
+   smaller. Call with the same arguments
    on every process before CmiSetRescalePending. Process 0 must stay. With n
    processes afterwards, one numbered below n keeps its number, and the others
    that stay take, in order, the numbers of those that leave. A process that
@@ -404,7 +406,7 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
    point is also postponed while a scheduler queue holds a message. */
 void CmiRescaleRequest(const char *availVector, int numOldNodes,
                        int targetNumNodes);
-/* NULL when a rescale may remove processes; otherwise why it cannot (not to be
+/* NULL when a rescale may remove or add processes; otherwise why it cannot (not to be
    freed). */
 const char *CmiRescaleMembershipRefusal(void);
 /* On and after a survivor pass: whether the last rescale changed the set of
@@ -412,6 +414,23 @@ const char *CmiRescaleMembershipRefusal(void);
    (-1 if it left). */
 int CmiRescaleMembershipChanged(void);
 int CmiRescaleNewNode(int oldNode);
+/* Processes that join. A job started with +rescale_contact <file> writes to
+   the file how to reach it. A process started on its own, with the same
+   program and options plus +rescale_join <file>, runs the start function as a
+   job of one process, waits until a rescale takes it in, and then runs the
+   survivor pass with the others. If the job ends first, it returns from
+   ConverseInitRescalable.
+   CmiRescaleJoining: 1 on the first pass of such a process, whose start
+   function must not start the program's work.
+   CmiRescaleWaiting: on process 0, the number of processes that wait to join.
+   CmiRescaleFirstPass: the pass on which this process joined; 0 if it was
+   there at the start.
+   CmiRescaleKeptNodes: after a rescale that changed the set of processes, how
+   many stayed; the processes numbered from there on have just joined. */
+int CmiRescaleJoining(void);
+int CmiRescaleWaiting(void);
+int CmiRescaleFirstPass(void);
+int CmiRescaleKeptNodes(void);
 /* NULL when this run can reach a rescale point; otherwise why it cannot (not
    started with ConverseInitRescalable, a build without
    RECONVERSE_SHRINK_EXPAND, or an option that a rescalable run refuses at

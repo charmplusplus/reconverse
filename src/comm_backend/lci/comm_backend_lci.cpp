@@ -1449,40 +1449,68 @@ bool CommBackendLCI::canReconfigure(void) {
 // barrier; those that stay then replace the peer set of every device and meet
 // again under the new ranks. The second barrier is needed because a message
 // from a process with the new ranks must not reach one that has the old ones.
-void CommBackendLCI::reconfigure(const std::vector<int> &survivors,
-                                 int newNodeId) {
-  const int oldN = lci::get_rank_n();
-  lci::device_t mine = getThreadLocalDevice();
-  // addrs[d][i]: the address of device d of the process that becomes rank i
-  std::vector<std::vector<std::vector<char>>> addrs(m_devices.size());
-  for (size_t d = 0; d < m_devices.size(); d++) {
-    std::vector<char> addr = lci::get_endpoint_address(m_devices[d]);
-    const size_t len = addr.size();
-    std::vector<char> all(len * oldN);
-    lci::allgather_x(addr.data(), all.data(), len).device(mine)();
-    for (int r : survivors)
-      addrs[d].emplace_back(all.begin() + r * len, all.begin() + (r + 1) * len);
-  }
+void CommBackendLCI::reconfigure(
+    const std::vector<int> &survivors, int newNodeId,
+    const std::vector<std::vector<char>> &newcomers, QuietFn quiet) {
+  const std::vector<char> addr = networkAddress();
+  const size_t len = addr.size();
+  std::vector<char> old(len * lci::get_rank_n());
+  lci::allgather_x(addr.data(), old.data(), len)
+      .device(getThreadLocalDevice())();
+  std::vector<char> table;
+  for (int r : survivors)
+    table.insert(table.end(), old.begin() + r * len,
+                 old.begin() + (r + 1) * len);
+  for (const std::vector<char> &a : newcomers)
+    table.insert(table.end(), a.begin(), a.end());
   // Nothing may be posted, in LCI or here, when the ranks change.
-  auto drain = [&] {
-    auto drained = [&] {
-      for (auto &d : m_devices)
-        if (lci::test_drained_x().device(d)().is_retry()) return false;
-      return true;
-    };
-    while (!drained() || m_nPending.load(std::memory_order_acquire) > 0)
-      progress();
+  auto drained = [&] {
+    for (auto &d : m_devices)
+      if (lci::test_drained_x().device(d)().is_retry()) return false;
+    return true;
   };
   barrier();
-  drain();
+  while (!drained() || m_nPending.load(std::memory_order_acquire) > 0)
+    progress();
   if (newNodeId < 0) {
     m_left = true;
     return;
   }
-  for (size_t d = 0; d < m_devices.size(); d++)
-    if (!lci::reconfigure_peers(addrs[d], newNodeId, m_devices[d]))
+  if (quiet != nullptr) quiet(table);
+  setPeers(table, (int)(survivors.size() + newcomers.size()), newNodeId);
+}
+
+// The addresses of this process's devices, one after the other.
+std::vector<char> CommBackendLCI::networkAddress(void) {
+  std::vector<char> r;
+  for (auto &d : m_devices) {
+    const std::vector<char> a = lci::get_endpoint_address(d);
+    r.insert(r.end(), a.begin(), a.end());
+  }
+  return r;
+}
+
+void CommBackendLCI::join(const std::vector<char> &table, int numNodes,
+                          int nodeId) {
+  setPeers(table, numNodes, nodeId);
+}
+
+// Makes this process rank nodeId of numNodes, whose networkAddress()es are in
+// table, and meets the others at a barrier.
+void CommBackendLCI::setPeers(const std::vector<char> &table, int numNodes,
+                              int nodeId) {
+  const size_t devices = m_devices.size();
+  const size_t len = table.size() / numNodes / devices;
+  for (size_t d = 0; d < devices; d++) {
+    std::vector<std::vector<char>> addrs;
+    for (int i = 0; i < numNodes; i++) {
+      const auto at = table.begin() + (i * devices + d) * len;
+      addrs.emplace_back(at, at + len);
+    }
+    if (!lci::reconfigure_peers(addrs, nodeId, m_devices[d]))
       CmiAbort("LCI backend: device %d cannot change its set of processes\n",
                (int)d);
+  }
   resetRankTables();
   barrier();
 }

@@ -69,11 +69,23 @@ public:
              "allreduce, which a rescale needs; use the LCI backend");
   }
   virtual bool canReconfigure(void) { return false; }
-  virtual void reconfigure(const std::vector<int> &survivors, int newNodeId) {
+  virtual void reconfigure(const std::vector<int> &survivors, int newNodeId,
+                           const std::vector<std::vector<char>> &newcomers,
+                           QuietFn quiet) {
     (void)survivors;
     (void)newNodeId;
+    (void)newcomers;
+    (void)quiet;
     CmiAbort("reconfigure: this communication backend cannot change the set "
              "of processes");
+  }
+  virtual std::vector<char> networkAddress(void) { return {}; }
+  virtual void join(const std::vector<char> &table, int numNodes, int nodeId) {
+    (void)table;
+    (void)numNodes;
+    (void)nodeId;
+    CmiAbort("join: this communication backend cannot change the set of "
+             "processes");
   }
   virtual mr_t registerMemory(void *addr, size_t size) { return MR_NULL; }
   virtual bool ensureRegisteredFor(mr_t mr, const void *rkey, char *why,

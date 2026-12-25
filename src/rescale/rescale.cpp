@@ -1,6 +1,6 @@
 // No-restart shrink/expand: the entry point ConverseInitRescalable and the
 // rescale point ConverseCleanup, which jumps back to it. A rescale keeps
-// every process or removes some of them. See doc/internals/rescale.md.
+// every process, removes some of them or takes in processes started later. See doc/internals/rescale.md.
 
 #include "converse_internal.h"
 
@@ -11,13 +11,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <unistd.h>
+
 #include <algorithm>
+#include <string>
 #include <vector>
 
 #include "comm_backend/comm_backend.h"
+#include "join.h"
 #include "scheduler.h"
 
 int CthIsMainThread(CthThread t); // threads.cpp
+extern int quietMode, quietModeRequested; // convcore.cpp
 
 bool _Cmi_rescaleMembershipChanged = false;
 
@@ -37,6 +42,7 @@ enum {
   kPlan,          // the requested change (planHash), and its square
   kPlanSq,
   kQueued,        // queues that hold a message, if the membership changes
+  kGone,          // processes that were to join and no longer wait
   kVoteLen
 };
 // The layer above's entries follow (CmiRescaleSetPointCheck). The vote always
@@ -57,14 +63,24 @@ bool g_pending = false;
 bool g_postponeWarned = false;
 
 // The requested membership change. g_survivors[i] is the current node of the
-// process that becomes node i; empty for a no-op rescale.
+// process that becomes node i; empty for a no-op rescale. g_joining processes
+// that wait at process 0 take the numbers after them.
 std::vector<int> g_survivors;
+int g_joining = 0;
 // The last membership change: old node -> new node, -1 for one that left.
 std::vector<int> g_newNodeOf;
+// The number of processes that stayed at the last membership change.
+int g_keptNodes = 0;
 
-// A 20-bit hash of g_survivors, 0 for a no-op.
+// The files of +rescale_contact and +rescale_join; empty without the option.
+std::string g_contactFile, g_joinFile;
+// The survivor pass on which this process joined, 0 if it was there at the
+// start.
+int g_firstPass = 0;
+
+// A 20-bit hash of the requested change, 0 for a no-op.
 long planHash() {
-  unsigned long h = 0;
+  unsigned long h = (unsigned long)g_joining;
   for (int n : g_survivors) h = (h * 31 + (unsigned long)n + 1) % 1000003;
   return (long)h;
 }
@@ -295,8 +311,9 @@ int CmiRescalePass(void) { return _Cmi_rescalePass; }
 const char *CmiRescaleMembershipRefusal(void) {
   const char *why = CmiRescaleRefusal();
   if (why != nullptr) return why;
-  if (CmiNumNodes() == 1)
-    return "a run of one process has no process to remove";
+  if (CmiNumNodes() == 1 && !_Cmi_rescaleKeepNetwork)
+    return "a run of one process has no process to remove, and takes in others "
+           "only with +rescale_contact";
   if (!comm_backend::canReconfigure())
     return "the communication backend cannot change the set of processes: run "
            "with LCI over libfabric (LCI_ATTR_BACKEND=ofi) and a provider "
@@ -312,6 +329,18 @@ int CmiRescaleNewNode(int oldNode) {
 
 int CmiRescaleMembershipChanged(void) { return _Cmi_rescaleMembershipChanged; }
 
+int CmiRescaleKeptNodes(void) {
+  return _Cmi_rescaleMembershipChanged ? g_keptNodes : CmiNumNodes();
+}
+
+int CmiRescaleFirstPass(void) { return g_firstPass; }
+
+int CmiRescaleJoining(void) {
+  return !g_joinFile.empty() && _Cmi_rescalePass == 0;
+}
+
+int CmiRescaleWaiting(void) { return rescale_join::poll(); }
+
 void CmiRescaleRequest(const char *availVector, int numOldNodes,
                        int targetNumNodes) {
   if (numOldNodes != CmiNumNodes())
@@ -321,13 +350,18 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
   int kept = numOldNodes;
   if (availVector != nullptr)
     kept -= (int)std::count(availVector, availVector + numOldNodes, 0);
-  if (targetNumNodes != kept)
+  if (targetNumNodes < kept)
     CmiAbort("CmiRescaleRequest: %d of %d processes stay, but the target is "
-             "%d: adding processes is not implemented yet\n",
+             "%d\n",
              kept, numOldNodes, targetNumNodes);
   g_survivors.clear();
-  if (kept != numOldNodes) {
-    if (!availVector[0])
+  g_joining = targetNumNodes - kept;
+  if (g_joining > 0 && CmiMyNode() == 0 && rescale_join::poll() < g_joining)
+    CmiAbort("CmiRescaleRequest: %d processes are to join, and %d wait to "
+             "(CmiRescaleWaiting)\n",
+             g_joining, rescale_join::poll());
+  if (targetNumNodes != numOldNodes || kept != numOldNodes) {
+    if (availVector != nullptr && !availVector[0])
       CmiAbort("CmiRescaleRequest: process 0 must stay\n");
     const char *why = CmiRescaleMembershipRefusal();
     if (why != nullptr) CmiAbort("CmiRescaleRequest: %s\n", why);
@@ -336,7 +370,7 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
     g_survivors.resize(kept);
     int next = kept;
     for (int i = 0; i < kept; i++) {
-      if (availVector[i]) {
+      if (availVector == nullptr || availVector[i]) {
         g_survivors[i] = i;
         continue;
       }
@@ -377,6 +411,105 @@ void CmiRescaleExitVote(void) {
              "no arm after the exit started, and no exit until the survivor "
              "pass has run.\n",
              v[kAtPoint], CmiNumNodes());
+}
+
+// The network addresses of the processes that join, on every process: process
+// 0 has them, and the allreduce adds zeros from the others.
+static std::vector<std::vector<char>> newcomerAddresses() {
+  std::vector<std::vector<char>> r;
+  if (g_joining == 0) return r;
+  const size_t bytes = comm_backend::networkAddress().size();
+  const size_t longs = (bytes + sizeof(long) - 1) / sizeof(long);
+  std::vector<long> all(longs * g_joining, 0);
+  if (CmiMyNode() == 0)
+    for (int i = 0; i < g_joining; i++)
+      memcpy(&all[i * longs], rescale_join::address(i).data(), bytes);
+  comm_backend::allreduceSumLong(all.data(), (int)all.size());
+  for (int i = 0; i < g_joining; i++) {
+    const char *p = (const char *)&all[i * longs];
+    r.emplace_back(p, p + bytes);
+  }
+  return r;
+}
+
+// Process 0, when no message of the old set of processes is left: tells the
+// processes that join their numbers and the addresses of all.
+static void admitNewcomers(const std::vector<char> &table) {
+  rescale_join::Plan plan;
+  plan.kept = g_keptNodes;
+  plan.numNodes = g_keptNodes + g_joining;
+  plan.pass = _Cmi_rescalePass;
+  long open[2];
+  CmiReductionsPointState(&open[0], &open[1], &plan.counters[0],
+                          &plan.counters[1], &plan.counters[2]);
+  rescale_join::admit(g_joining, plan, table);
+}
+
+// Before the backend starts: reads the options of processes that join.
+void CmiRescaleJoinOptions(char **argv) {
+  if (!_Cmi_rescalable) return;
+  char *file = nullptr;
+  if (CmiGetArgStringDesc(argv, "+rescale_contact", &file,
+                          "write to this file how later processes reach the "
+                          "job, so that it can take them in"))
+    g_contactFile = file;
+  if (CmiGetArgStringDesc(argv, "+rescale_join", &file,
+                          "join the job that wrote this file with "
+                          "+rescale_contact"))
+    g_joinFile = file;
+  _Cmi_rescaleKeepNetwork = !g_contactFile.empty() || !g_joinFile.empty();
+  // it is process 0 of its own job until it joins
+  if (!g_joinFile.empty()) quietMode = 1;
+}
+
+// A process that joins, when its start function has returned: it is a job of
+// one process. It waits for its plan, runs what its own queues hold, and
+// enters the survivor pass with the others.
+static void joinJob() {
+  const char *refusal = CmiRescaleMembershipRefusal();
+  if (refusal != nullptr) CmiAbort("+rescale_join: %s\n", refusal);
+  if (CmiNumNodes() != 1)
+    CmiAbort("+rescale_join: start each process that joins on its own (this "
+             "one is of %d)\n", CmiNumNodes());
+  rescale_join::connect(g_joinFile.c_str(), CmiRescaleStartupHandlerCount(),
+                        comm_backend::networkAddress());
+  rescale_join::Plan plan;
+  std::vector<char> table;
+  std::string why;
+  int got;
+  while ((got = rescale_join::pollPlan(&plan, &table, &why)) == 0) {
+    CsdSchedulePoll();
+    usleep(1000);
+  }
+  quietMode = quietModeRequested;
+  if (got < 0) {
+    CmiPrintf("Reconverse> +rescale_join: this process did not join: %s\n",
+              why.c_str());
+    CmiRescaleLeave();
+    longjmp(g_landing, 2);
+  }
+  while (CmiRescaleNonemptyQueues() != 0) CsdSchedulePoll();
+  comm_backend::join(table, plan.numNodes, plan.node);
+  CmiReductionsSetPointState(plan.counters[0], plan.counters[1],
+                             plan.counters[2]);
+  g_firstPass = _Cmi_rescalePass = plan.pass;
+  _Cmi_rescaleMembershipChanged = true;
+  g_keptNodes = plan.kept;
+  g_newNodeOf.assign(1, -1); // it had no number before
+  CmiRescaleSetNodes(plan.node, plan.numNodes);
+  longjmp(g_landing, 1);
+}
+
+// The first pass's start function has returned on this process.
+void CmiRescaleStarted(void) {
+  if (CmiRescaleJoining()) joinJob();
+  if (g_contactFile.empty()) return;
+  const char *why = CmiRescaleMembershipRefusal();
+  if (why != nullptr) CmiAbort("+rescale_contact: %s\n", why);
+  if (CmiMyNode() == 0)
+    rescale_join::listen(g_contactFile.c_str(),
+                         CmiRescaleStartupHandlerCount(),
+                         comm_backend::networkAddress().size());
 }
 
 int ConverseCleanup(void) {
@@ -429,6 +562,9 @@ int ConverseCleanup(void) {
     v[kPlan] = planHash();
     v[kPlanSq] = v[kPlan] * v[kPlan];
     v[kQueued] = g_survivors.empty() ? 0 : CmiRescaleNonemptyQueues();
+    v[kGone] = 0;
+    if (myNode == 0 && g_joining > 0)
+      v[kGone] = std::max(0, g_joining - rescale_join::poll());
     for (int i = kVoteLen; i < kVoteTotal; i++) v[i] = 0;
     if (g_pointCheck != nullptr) g_pointCheck(&v[kVoteLen]);
     comm_backend::allreduceSumLong(v, kVoteTotal);
@@ -476,6 +612,9 @@ int ConverseCleanup(void) {
   if (why[0] == '\0' && v[kQueued] != 0)
     snprintf(why, sizeof(why), "%ld scheduler queues hold messages, and the "
              "set of processes is to change", v[kQueued]);
+  if (why[0] == '\0' && v[kGone] != 0)
+    snprintf(why, sizeof(why), "%ld of the %d processes that were to join have "
+             "gone", v[kGone], g_joining);
   if (why[0] != '\0') {
     if (myNode == 0 && !g_postponeWarned) {
       g_postponeWarned = true;
@@ -505,11 +644,15 @@ int ConverseCleanup(void) {
   g_newNodeOf.clear();
   if (_Cmi_rescaleMembershipChanged) {
     g_newNodeOf.assign(N, -1);
-    const int newN = (int)g_survivors.size();
-    for (int i = 0; i < newN; i++) g_newNodeOf[g_survivors[i]] = i;
+    g_keptNodes = (int)g_survivors.size();
+    const int newN = g_keptNodes + g_joining;
+    for (int i = 0; i < g_keptNodes; i++) g_newNodeOf[g_survivors[i]] = i;
     const int newNode = g_newNodeOf[myNode];
-    comm_backend::reconfigure(g_survivors, newNode);
+    comm_backend::reconfigure(g_survivors, newNode, newcomerAddresses(),
+                              g_joining > 0 && myNode == 0 ? admitNewcomers
+                                                           : nullptr);
     g_survivors.clear();
+    g_joining = 0;
     if (newNode < 0) {
       CmiRescaleLeave();
       longjmp(g_landing, 2);
@@ -547,6 +690,14 @@ const char *CmiRescaleMembershipRefusal(void) { return CmiRescaleRefusal(); }
 int CmiRescaleNewNode(int oldNode) { return oldNode; }
 
 int CmiRescaleMembershipChanged(void) { return 0; }
+
+int CmiRescaleKeptNodes(void) { return CmiNumNodes(); }
+
+int CmiRescaleFirstPass(void) { return 0; }
+
+int CmiRescaleJoining(void) { return 0; }
+
+int CmiRescaleWaiting(void) { return 0; }
 
 void CmiSetRescalePending(int pending) {
   if (pending) notBuilt("CmiSetRescalePending");

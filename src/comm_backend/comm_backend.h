@@ -185,9 +185,26 @@ bool canReconfigure(void);
  * process's index there, or -1 if it leaves. A process that stays returns when
  * every process that stays has the new set, with getMyNodeId and getNumNodes
  * updated. One that leaves must communicate no more and must call exitThread
- * and exit, which then does not wait for the others.
+ * and exit, which then does not wait for the others. newcomers has the
+ * networkAddress of each process that takes a number after the survivors', the
+ * same on every process. quiet, if not null, is called when nothing of the old
+ * set is in flight here, with the addresses of all processes of the new set in
+ * order; the newcomers then call join.
  */
-void reconfigure(const std::vector<int> &survivors, int newNodeId);
+typedef void (*QuietFn)(const std::vector<char> &table);
+void reconfigure(const std::vector<int> &survivors, int newNodeId,
+                 const std::vector<std::vector<char>> &newcomers,
+                 QuietFn quiet);
+/**
+ * @brief This process's network address, for reconfigure and join in another
+ * job. Its size is the same on every process.
+ */
+std::vector<char> networkAddress(void);
+/**
+ * @brief Make this process, a job of its own, node nodeId of a job of numNodes
+ * processes whose addresses are in table. The others are in reconfigure.
+ */
+void join(const std::vector<char> &table, int numNodes, int nodeId);
 /**
  * @brief Register a memory region
  */

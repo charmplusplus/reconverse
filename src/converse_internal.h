@@ -141,6 +141,9 @@ extern int backend_poll_thread; // every backend_poll_thread threads will call p
 // Ends this process with status 1 during startup: the backend, then the exit
 // hook with 1 (convcore.cpp).
 void CmiStartupExit(void);
+// A job of one process starts the network backend too: others may join it, or
+// it joins another job.
+extern bool _Cmi_rescaleKeepNetwork;
 #if CMK_SHRINK_EXPAND
 // This run may rescale. Set by ConverseInitRescalable.
 extern bool _Cmi_rescalable;
@@ -152,6 +155,14 @@ void CmiRescaleSaveStart(char **argv);
 extern thread_local bool _Cmi_startFnReturned;
 // The last rescale changed the membership.
 extern bool _Cmi_rescaleMembershipChanged;
+// Processes that join (rescale.cpp): their options, read before the backend
+// starts, and what follows the first pass's start function.
+void CmiRescaleJoinOptions(char **argv);
+void CmiRescaleStarted(void);
+// conv-topology.cpp
+void CmiRescaleGatherTopology(void);
+void CmiReductionsSetPointState(long peCounter, long nodeCounter,
+                                long requestCounter);
 // Exit against the rescale point (convcore.cpp, rescale.cpp).
 extern std::atomic<bool> _Cmi_exitStarted;
 void CmiRescaleExitVote(void);

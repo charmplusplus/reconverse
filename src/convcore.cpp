@@ -29,6 +29,7 @@
 #ifdef _WIN32
 #include "win32_compat.h"
 #else
+#include "rescale/join.h"
 #include <pthread.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -191,6 +192,7 @@ int backend_poll_thread;
 extern "C" {
 int _Cmi_rescalePass = 0;
 }
+bool _Cmi_rescaleKeepNetwork = false;
 
 #if CMK_SHRINK_EXPAND
 // This run may rescale. Set by ConverseInitRescalable.
@@ -449,6 +451,7 @@ void converseRunPe(int rank, int everReturn) {
     if (_Cmi_rescalable) {
       _Cmi_startFnReturned = true;
       CmiHandlerCheckStartupReplay();
+      CmiRescaleStarted();
     }
 #endif
     if (Cmi_usched == 0) {
@@ -482,6 +485,9 @@ static void CmiNodeTeardown(const char *caller) {
   static std::atomic<int> arrived{0};
 #if CMI_MSG_FREE_CHECKS
   CmiFreedRingDrain();
+#endif
+#if CMK_SHRINK_EXPAND
+  rescale_join::close();
 #endif
   comm_backend::exitThread();
   int n = std::atomic_fetch_add_explicit(&arrived, 1, std::memory_order_release) + 1;
@@ -898,6 +904,9 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   Cmi_argvcopy = CmiCopyArgs(argv); // init for tracing
 
   CmiSaveInitThreadMask();
+#if CMK_SHRINK_EXPAND
+  CmiRescaleJoinOptions(argv);
+#endif
   comm_backend::init(argv);
   CmiRestoreInitThreadMask();
   Cmi_mynode = comm_backend::getMyNodeId();
@@ -1198,6 +1207,7 @@ static void ConverseInitSurvivor(CmiStartFn fn) {
   _Cmi_numpes_global = Cmi_npes;
   Cmi_nodestartGlobal = _Cmi_mynode_global * Cmi_mynodesize;
   Cmi_startfn = fn;
+  if (_Cmi_rescaleMembershipChanged) CmiRescaleGatherTopology();
   if (Cmi_mynode == 0)
     CmiPrintf("Reconverse> Rescale %d: continuing with %d %s, %d %s\n",
               _Cmi_rescalePass, Cmi_numnodes,

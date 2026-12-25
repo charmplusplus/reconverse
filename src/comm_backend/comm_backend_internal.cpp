@@ -87,8 +87,8 @@ void init(char **argv) {
 #endif
   if (strcmp(backend_str, "lci") == 0) {
 #ifdef RECONVERSE_ENABLE_COMM_LCI2
-    // A job of one process does not start LCI.
-    if (lci_impl::bootstrapNumProcesses() == 1) {
+    // A job of one process does not start LCI, unless others may join it.
+    if (lci_impl::bootstrapNumProcesses() == 1 && !_Cmi_rescaleKeepNetwork) {
       lci_impl::closeBootstrap();
       warnIfLauncherStartedMore(
           "no PMI service reached it; with srun, use srun --mpi=pmi2");
@@ -120,7 +120,7 @@ void init(char **argv) {
   gCommBackend->init(argv);
   gMyNodeID = gCommBackend->getMyNodeId();
   gNumNodes = gCommBackend->getNumNodes();
-  if (gNumNodes == 1) {
+  if (gNumNodes == 1 && !_Cmi_rescaleKeepNetwork) {
     //DEBUGF("Only one node detected, exiting comm backend\n");
     exit();
   }
@@ -334,10 +334,24 @@ bool canReconfigure(void) {
   return gCommBackend != nullptr && gCommBackend->canReconfigure();
 }
 
-void reconfigure(const std::vector<int> &survivors, int newNodeId) {
+std::vector<char> networkAddress(void) {
+  return gCommBackend == nullptr ? std::vector<char>()
+                                 : gCommBackend->networkAddress();
+}
+
+void join(const std::vector<char> &table, int numNodes, int nodeId) {
+  if (gCommBackend == nullptr) CmiAbort("join: no network backend");
+  gCommBackend->join(table, numNodes, nodeId);
+  gMyNodeID = gCommBackend->getMyNodeId();
+  gNumNodes = gCommBackend->getNumNodes();
+}
+
+void reconfigure(const std::vector<int> &survivors, int newNodeId,
+                 const std::vector<std::vector<char>> &newcomers,
+                 QuietFn quiet) {
   if (gCommBackend == nullptr)
     CmiAbort("reconfigure: this run has one process and no network backend");
-  gCommBackend->reconfigure(survivors, newNodeId);
+  gCommBackend->reconfigure(survivors, newNodeId, newcomers, quiet);
   if (newNodeId >= 0) {
     gMyNodeID = gCommBackend->getMyNodeId();
     gNumNodes = gCommBackend->getNumNodes();

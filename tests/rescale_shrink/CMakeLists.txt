@@ -1,4 +1,5 @@
-# Rescales that remove processes (rescale_shrink.cpp), one PE per process.
+# Rescales that remove and add processes (rescale_shrink.cpp), one PE per
+# process.
 if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI2)
   add_reconverse_executable(rescale_shrink rescale_shrink.cpp)
   string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
@@ -18,4 +19,18 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
   rescale_shrink_test(rescale_shrink-interior-multinode 4 "1")
   rescale_shrink_test(rescale_shrink-two-multinode 4 "1,3")
   rescale_shrink_test(rescale_shrink-repeat-multinode 4 "2 1 1")
+  # <joining> more processes, started by expand.sh, join the job
+  function(rescale_expand_test name procs joining steps)
+    add_test(NAME ${name}
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh ${procs} ${joining}
+                     "${_launcher} -n" $<TARGET_FILE:rescale_shrink> "${steps}")
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60
+                         FAIL_REGULAR_EXPRESSION "a process that joined failed"
+                         ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  endfunction()
+  rescale_expand_test(rescale_expand-one-multinode 1 1 "+1")
+  rescale_expand_test(rescale_expand-two-multinode 2 2 "+2")
+  rescale_expand_test(rescale_expand-replace-multinode 3 1 "1+1")
+  rescale_expand_test(rescale_expand-repeat-multinode 1 3 "+1 +2 1,2")
+  rescale_expand_test(rescale_expand-mixed-multinode 3 2 "1,2+2 1 +0")
 endif()
