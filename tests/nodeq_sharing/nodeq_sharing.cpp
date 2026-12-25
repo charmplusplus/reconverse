@@ -2,7 +2,7 @@
 //
 // CsdNodeQueueLen is written on every CsdNodeEnqueueGeneral and every
 // node-queue dequeue. If it shares a cache line with globals that other PEs
-// read on their hot path -- Cmi_startTime, read by every CmiWallTimer() --
+// read on their hot path -- Cmi_startPoint, read by every CmiWallTimer() --
 // each write invalidates that line on every core.
 //
 // Single process. The first -timers PEs (default: half) each run one handler
