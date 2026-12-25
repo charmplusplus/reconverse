@@ -2,9 +2,9 @@ name: Reconverse CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "next" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "next" ]
 
 # The three "Build and Test" jobs run at the same time; each makes its own
 # builds. RECONVERSE_SHRINK_EXPAND is a compile-time option that changes
