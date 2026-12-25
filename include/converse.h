@@ -1127,7 +1127,6 @@ void __CmiEnforceMsgHelper(const char* expr, const char* fileName,
                                        __CMK_XSTRING(__LINE__), __VA_ARGS__), \
                  0)))
 
-double getCurrentTime(void);
 double CmiWallTimer(void);
 #define CmiCpuTimer() CmiWallTimer()
 #define CmiTimer() CmiWallTimer()

@@ -143,7 +143,6 @@ static void CmiRestoreInitThreadMask() {}
 #endif
 
 CsvDeclare(CmiNodeLock, CsdNodeQueueLock);
-double Cmi_startTime;
 // CmiWallTimer's clock: std::chrono::steady_clock, as in classic Converse
 // (hrctimer.C). A platform with a cheaper or global counter replaces CmiClock.
 using CmiClock = std::chrono::steady_clock;
@@ -887,8 +886,6 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   Cmi_numnodes = comm_backend::getNumNodes();
   comm_backend::barrier();
   Cmi_startPoint = CmiClock::now();
-  Cmi_startTime =
-      std::chrono::duration<double>(Cmi_startPoint.time_since_epoch()).count();
   RDMAInit(argv);
   // Validate the run size options. Every process runs the same checks, but only
   // global PE 0 (rank 0 of node 0, which is this thread) reports the failure.
@@ -2164,13 +2161,6 @@ int CmiPrintf(const char *format, ...) {
   return 0;
 }
 
-// Seconds on CmiWallTimer's clock since that clock's own epoch (boot time on
-// Linux and macOS), not since 1970.
-double getCurrentTime() {
-  return std::chrono::duration<double>(CmiClock::now().time_since_epoch())
-      .count();
-}
-
 // Seconds since ConverseInit. The start is subtracted as an integer
 // time_point before the conversion to double, so the result keeps the
 // clock's full resolution.
@@ -2181,7 +2171,11 @@ double CmiWallTimer() {
 
 double CmiStartTimer() { return 0.0; }
 
-double CmiInitTime(void) { return Cmi_startTime; }
+// The start of CmiWallTimer, in seconds since CmiClock's epoch.
+double CmiInitTime(void) {
+  return std::chrono::duration<double>(Cmi_startPoint.time_since_epoch())
+      .count();
+}
 
 int CmiTimerAbsolute() {
   // Reconverse FIXME: The purpose of this function is unclear

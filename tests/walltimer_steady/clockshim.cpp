@@ -1,7 +1,8 @@
-// Interposes clock_gettime for the walltimer_steady test. After
-// clockshim_arm(1), every second CLOCK_REALTIME read of the calling thread
-// returns the time one second early, as a system clock that steps back would.
-// Other clocks, other threads and unarmed reads are unchanged.
+// Interposes clock_gettime for the walltimer_steady test. While the calling
+// thread has armed it (clockshim_arm(1)), each CLOCK_REALTIME read of that
+// thread is counted (clockshim_reads()) and returns the time 1000 s early, as a
+// system clock that stepped back would. Other clocks, other threads and
+// unarmed reads are unchanged.
 #if defined(__linux__)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -14,15 +15,21 @@
 #endif
 
 static thread_local int armed;
-static thread_local unsigned long reads;
+static thread_local long reads;
 
 extern "C" __attribute__((visibility("default"))) void clockshim_arm(int on) {
   armed = on;
 }
 
+extern "C" __attribute__((visibility("default"))) long clockshim_reads(void) {
+  return reads;
+}
+
 static int perturb(clockid_t c, struct timespec *t, int r) {
-  if (r == 0 && armed && c == CLOCK_REALTIME && (++reads & 1))
-    t->tv_sec -= 1;
+  if (r == 0 && armed && c == CLOCK_REALTIME) {
+    reads++;
+    t->tv_sec -= 1000;
+  }
   return r;
 }
 

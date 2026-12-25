@@ -8,10 +8,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
   target_link_libraries(walltimer_steady PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME walltimer_steady COMMAND walltimer_steady +pe 1)
   if(APPLE)
-    set(preload_var DYLD_INSERT_LIBRARIES)
+    set(preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:clockshim>")
   else()
-    set(preload_var LD_PRELOAD)
+    # gcc's AddressSanitizer runtime refuses to load after a preloaded library.
+    set(preload "LD_PRELOAD=$<TARGET_FILE:clockshim>"
+                "ASAN_OPTIONS=verify_asan_link_order=0")
   endif()
   set_tests_properties(walltimer_steady PROPERTIES TIMEOUT 60
-    ENVIRONMENT "${preload_var}=$<TARGET_FILE:clockshim>")
+    ENVIRONMENT "${preload}")
 endif()
