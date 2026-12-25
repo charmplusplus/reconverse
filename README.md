@@ -1066,7 +1066,9 @@ run of one process, or a communication backend that cannot change the set of
 processes. It needs LCI with its libfabric (OFI) backend, which
 `LCI_ATTR_BACKEND=ofi` selects where LCI's default is another one, and an LCI
 that has `reconfigure_peers`. `CmiRescaleRequest` aborts with this reason, when
-process 0 is to leave, and when the target is not the number that stay.
+process 0 is to leave, and when the target is below the number that stay. While
+fewer processes wait to join than the target needs, the rescale point is
+postponed.
 
 ### A check of the layer above
 

@@ -397,8 +397,8 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
 /* availVector: one byte per current process, nonzero for one that stays;
    NULL means every process stays. targetNumNodes: the number of processes
    afterwards. If it is larger than the number that stay, processes that wait
-   to join (CmiRescaleWaiting) take the numbers after them; it must not be
-   smaller. Call with the same arguments
+   to join (CmiRescaleWaiting) take the numbers after them, and the rescale
+   point is postponed while too few wait; it must not be smaller. Call with the same arguments
    on every process before CmiSetRescalePending. Process 0 must stay. With n
    processes afterwards, one numbered below n keeps its number, and the others
    that stay take, in order, the numbers of those that leave. A process that

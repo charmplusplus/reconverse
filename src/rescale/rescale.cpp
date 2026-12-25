@@ -355,10 +355,6 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
              kept, numOldNodes, targetNumNodes);
   g_survivors.clear();
   g_joining = targetNumNodes - kept;
-  if (g_joining > 0 && CmiMyNode() == 0 && rescale_join::poll() < g_joining)
-    CmiAbort("CmiRescaleRequest: %d processes are to join, and %d wait to "
-             "(CmiRescaleWaiting)\n",
-             g_joining, rescale_join::poll());
   if (targetNumNodes != numOldNodes || kept != numOldNodes) {
     if (availVector != nullptr && !availVector[0])
       CmiAbort("CmiRescaleRequest: process 0 must stay\n");

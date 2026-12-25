@@ -251,9 +251,10 @@ int poll() {
             memcmp(h.cookie, g_cookie.data(), kCookieBytes) != 0)
           snprintf(why, sizeof(why), "it is not of this job");
         else if (h.handlers != g_handlers)
-          snprintf(why, sizeof(why), "its start function registered %d "
-                   "handlers, and the job's %d: start the same program with "
-                   "the same options", h.handlers, g_handlers);
+          snprintf(why, sizeof(why), "it registered %d handlers at its "
+                   "start, and process 0 of the job %d: use the same program "
+                   "and options, and register none in a mainchare", h.handlers,
+                   g_handlers);
         else if (h.addrBytes != g_addrBytes)
           snprintf(why, sizeof(why), "its network addresses have %u bytes, "
                    "and the job's %zu: use the same network and number of "
