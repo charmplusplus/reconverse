@@ -284,7 +284,7 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
     endif()
     FetchContent_Declare(
       lci
-      GIT_REPOSITORY https://github.com/uiuc-hpc/lci.git
+      GIT_REPOSITORY https://github.com/charmplusplus/lci.git
       GIT_TAG ${RECONVERSE_AUTOFETCH_LCI2_TAG})
     FetchContent_MakeAvailable(lci)
     # LCI vendors a UCX snapshot whose ucs/sys/stubs.h declares
