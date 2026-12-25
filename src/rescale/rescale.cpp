@@ -467,7 +467,7 @@ void CmiRescaleJoinOptions(char **argv) {
 }
 
 // A process that joins, when its start function has returned: it is a job of
-// one process. It waits for its plan, runs what its own queues hold, and
+// one process. It waits until the coordinator admits it, runs what its own queues hold, and
 // enters the survivor pass with the others.
 static void joinJob() {
   const char *refusal = CmiRescaleMembershipRefusal();

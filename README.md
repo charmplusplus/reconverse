@@ -1032,12 +1032,11 @@ int CmiRescaleNewNode(int oldNode);
 
 `availVector` has one byte per process, nonzero for a process that stays
 (`NULL`: all do), and `targetNumNodes` is the number that stay. Process 0
-must stay. With `n` processes afterwards, a process numbered below `n` keeps
-its number, and the others that stay take, in order, the numbers of those
-that leave: when 1 and 3 of 4 leave, 2 becomes 1. After the rescale,
+must stay. The processes that stay keep their order and are numbered from 0
+without gaps: when 1 of 4 leaves, 2 becomes 1 and 3 becomes 2. After the rescale,
 `CmiRescaleNewNode(old)` gives the new number of the process that was `old`
 (-1 if it left), and `CmiRescaleMembershipChanged()` is nonzero if the last
-rescale removed processes.
+rescale removed or added processes.
 
 A process that leaves loses its Converse state and everything the program
 kept in it. `ConverseInitRescalable` returns in it, usually to `main`, which

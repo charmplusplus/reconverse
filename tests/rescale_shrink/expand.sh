@@ -2,7 +2,8 @@
 # expand.sh <procs> <joining> "<launcher> -n" <program> "<steps>" <coordinator>:
 # starts the coordinator, runs the steps on <procs> processes and starts
 # <joining> more that join the job. With a 7th argument, "gone", process 0
-# kills the coordinator before the first step.
+# kills the coordinator before the first step; with "gonejoin" the
+# joining process is started first, and process 0 kills it before the rescale.
 procs=$1 joining=$2 launcher=$3 prog=$4 steps=$5 coord=$6
 CHARM_COORDINATOR_TOKEN=test-$$; export CHARM_COORDINATOR_TOKEN
 dir=$(mktemp -d) || exit 1
@@ -16,7 +17,13 @@ while [ -z "$port" ]; do
   [ -n "$port" ] || sleep 0.1
 done
 at="+coordinator 127.0.0.1:$port"
-[ "$7" != gone ] || at="$at -killcoord=$cpid"
+case "$7" in
+gone) at="$at -killcoord=$cpid" ;;
+gonejoin)
+  $prog $steps -start=$procs $at +newcomer +pe 1 &
+  at="$at -killjoin=$!"
+  joining=0 ;;
+esac
 $launcher $procs $prog $steps -start=$procs $at +pe $procs &
 job=$!
 pids=

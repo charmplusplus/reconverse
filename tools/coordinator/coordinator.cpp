@@ -362,7 +362,8 @@ class Coordinator {
 
     if (memberFd_.size() == initialSize_) {
       initialDone_ = true;
-      LOG("all initial ranks registered, replying");
+      fprintf(stderr, "[coord] all %u initial ranks have registered\n",
+              initialSize_);
       std::vector<int> fds;
       std::vector<uint32_t> ids;
       for (const auto &m : members_) {
