@@ -6,6 +6,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
   target_link_libraries(clockshim PRIVATE ${CMAKE_DL_LIBS})
   add_reconverse_executable(walltimer_steady walltimer_steady.cpp)
   target_link_libraries(walltimer_steady PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(walltimer_steady clockshim) # preloaded, not linked
   add_test(NAME walltimer_steady COMMAND walltimer_steady +pe 1)
   if(APPLE)
     set(preload "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:clockshim>")

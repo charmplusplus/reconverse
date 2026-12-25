@@ -1131,6 +1131,9 @@ double CmiWallTimer(void);
 #define CmiCpuTimer() CmiWallTimer()
 #define CmiTimer() CmiWallTimer()
 double CmiStartTimer(void);
+/* The system clock when CmiWallTimer started, in seconds since 1970.
+   CmiInitTime() + CmiWallTimer() is a time that processes on different nodes
+   can compare, as closely as the nodes' system clocks agree. */
 double CmiInitTime(void);
 int CmiTimerAbsolute(void);
 

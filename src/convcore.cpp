@@ -147,6 +147,8 @@ CsvDeclare(CmiNodeLock, CsdNodeQueueLock);
 // (hrctimer.C).
 using CmiClock = std::chrono::steady_clock;
 static CmiClock::time_point Cmi_startPoint;
+// The system clock at Cmi_startPoint, in seconds since 1970.
+static double Cmi_startSystemTime;
 CmiSpanningTreeInfo *_topoTree = NULL;
 int CharmLibInterOperate;
 int CmiInteropReturnOnExit;
@@ -886,6 +888,10 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   Cmi_numnodes = comm_backend::getNumNodes();
   comm_backend::barrier();
   Cmi_startPoint = CmiClock::now();
+  Cmi_startSystemTime =
+      std::chrono::duration<double>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
   RDMAInit(argv);
   // Validate the run size options. Every process runs the same checks, but only
   // global PE 0 (rank 0 of node 0, which is this thread) reports the failure.
@@ -2171,11 +2177,7 @@ double CmiWallTimer() {
 
 double CmiStartTimer() { return 0.0; }
 
-// The start of CmiWallTimer, in seconds since CmiClock's epoch.
-double CmiInitTime(void) {
-  return std::chrono::duration<double>(Cmi_startPoint.time_since_epoch())
-      .count();
-}
+double CmiInitTime(void) { return Cmi_startSystemTime; }
 
 int CmiTimerAbsolute() {
   // Reconverse FIXME: The purpose of this function is unclear

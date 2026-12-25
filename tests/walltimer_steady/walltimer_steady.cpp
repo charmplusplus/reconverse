@@ -9,6 +9,10 @@
 // may be below the one before. Not covered: a timer that reads the system
 // clock through another call (gettimeofday, a raw syscall) or on another
 // thread.
+//
+// Before arming, it also checks that CmiInitTime() + CmiWallTimer() is the
+// system clock's time to within a day: CmiInitTime counts from 1970, not from
+// the steady clock's epoch (boot time on Linux and macOS).
 #include <dlfcn.h>
 #include <time.h>
 #include "converse.h"
@@ -19,6 +23,10 @@ static void start(int argc, char **argv) {
     long (*reads)(void) = (long (*)(void))dlsym(RTLD_DEFAULT, "clockshim_reads");
     if (!arm || !reads)
       CmiAbort("walltimer_steady: clockshim is not preloaded");
+    const double off = CmiInitTime() + CmiWallTimer() - (double)time(NULL);
+    if (off < -86400 || off > 86400)
+      CmiAbort("walltimer_steady: CmiInitTime() + CmiWallTimer() is %.0f s "
+               "from the system clock's time", off);
     double prev = CmiWallTimer();
     arm(1);
     const long r0 = reads();
