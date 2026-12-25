@@ -470,6 +470,8 @@ static void LrtsCpuTopoRegister()
 }
 
 #if CMK_SHRINK_EXPAND
+extern int Cmi_mynode;  // convcore.cpp
+
 // CmiRescaleGatherTopology's table for process i: its host and binding, and 1
 // if it has a table now.
 struct RescaleTopoEntry
@@ -694,12 +696,14 @@ void CmiInitCPUTopology(char** argv)
 void CmiRescaleGatherTopology(void)
 {
   const int n = CmiNumNodes();
+  // CmiMyNode() is the old number until the PE resumes.
+  const int me = Cmi_mynode;
   const bool had = keptTopoMsg != NULL;
   std::vector<RescaleTopoEntry> all(n, RescaleTopoEntry{0, 0, 0});
   if (had)
   {
     const skt_ip_t ip = skt_my_ip();
-    RescaleTopoEntry& mine = all[CmiMyNode()];
+    RescaleTopoEntry& mine = all[me];
     memcpy(&mine.ip, &ip, sizeof(ip));
     mine.binding = (long)CmiStartBindingFingerprint();
     mine.have = 1;
