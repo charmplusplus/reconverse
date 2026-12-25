@@ -36,6 +36,7 @@ const uint32_t kMagic = 0x52534a31;
 const int kCookieBytes = 32;
 const int kConnectMs = 3000;
 const int kContactSeconds = 60;
+const int kContactTriesPerSecond = 10;
 
 struct Hello {
   uint32_t magic;
@@ -339,10 +340,10 @@ void connect(const char *file, int handlers, const std::vector<char> &addr) {
         return;
       }
     }
-    if (tries >= kContactSeconds)
+    if (tries >= kContactSeconds * kContactTriesPerSecond)
       CmiAbort("+rescale_join %s: no job answered at the address in this file "
                "within %d s\n", file, kContactSeconds);
-    sleep(1);
+    usleep(1000000 / kContactTriesPerSecond);
   }
 }
 
