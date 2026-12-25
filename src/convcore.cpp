@@ -297,6 +297,20 @@ void CmiRescaleSubtractAmCounts(long sent, long arrived) {
   Cmi_amSent.fetch_sub(sent, std::memory_order_relaxed);
   Cmi_amArrived.fetch_sub(arrived, std::memory_order_relaxed);
 }
+
+int CmiRescaleNonemptyQueues(void) {
+  const int r = CmiMyRank();
+  return (Cmi_queues[r]->empty() ? 0 : 1) +
+         (Cmi_urgentQueues[r]->empty() ? 0 : 1) +
+         (CmiNodeQueue->empty() ? 0 : 1) +
+         (QueueEmpty(CpvAccess(CsdSchedQueue)) ? 0 : 1) +
+         (QueueEmpty(CsvAccess(CsdNodeQueue)) ? 0 : 1);
+}
+
+void CmiRescaleSetNodes(int myNode, int numNodes) {
+  Cmi_mynode = myNode;
+  Cmi_numnodes = numNodes;
+}
 #else
 #define CMI_COUNT_AM_SENT() ((void)0)
 #endif
@@ -608,6 +622,13 @@ void ConverseInteropFinalize() {
   CmiNodeTeardown("ConverseInteropFinalize");
   CmiRestoreTerminateHandler();
 }
+
+#if CMK_SHRINK_EXPAND
+void CmiRescaleLeave(void) {
+  CmiNodeTeardown("CmiRescaleLeave");
+  CmiRestoreTerminateHandler();
+}
+#endif
 
 void StartInteropScheduler();
 

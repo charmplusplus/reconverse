@@ -330,6 +330,20 @@ void allreduceSumLong(long *inout, int n) {
   gCommBackend->allreduceSumLong(inout, n);
 }
 
+bool canReconfigure(void) {
+  return gCommBackend != nullptr && gCommBackend->canReconfigure();
+}
+
+void reconfigure(const std::vector<int> &survivors, int newNodeId) {
+  if (gCommBackend == nullptr)
+    CmiAbort("reconfigure: this run has one process and no network backend");
+  gCommBackend->reconfigure(survivors, newNodeId);
+  if (newNodeId >= 0) {
+    gMyNodeID = gCommBackend->getMyNodeId();
+    gNumNodes = gCommBackend->getNumNodes();
+  }
+}
+
 mr_t registerMemory(void *addr, size_t size) {
   if (gCommBackend == nullptr) {
     return nullptr;

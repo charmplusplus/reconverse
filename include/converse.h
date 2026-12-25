@@ -364,13 +364,14 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
  * defines CMK_SHRINK_EXPAND in converse_config.h). Usage is in README.md.
  *
  * ConverseInitRescalable is ConverseInit with usched and initret 0, for a
- * program that may rescale. It does not return while the job runs. The run
+ * program that may rescale. It returns only in a process that a rescale
+ * removes, after that process has left the job. The run
  * must have one PE per process. In a build without the option it is
  * ConverseInit.
  * ------------------------------------------------------------------------- */
 void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
 
-/* This version carries out only the no-op rescale: every process stays.
+/* A rescale keeps every process (a no-op) or removes some of them.
    Every process calls
 
      CmiRescaleRequest(availVector, CmiNumNodes(), targetNumNodes);
@@ -395,11 +396,22 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
 
 /* availVector: one byte per current process, nonzero for one that stays;
    NULL means every process stays. targetNumNodes: the number of processes
-   afterwards. Call on every process before CmiSetRescalePending. Only the
-   no-op is accepted: every process stays and targetNumNodes is numOldNodes,
-   which is CmiNumNodes(). */
+   afterwards, which must be the number that stay. Call with the same arguments
+   on every process before CmiSetRescalePending. Process 0 must stay. With n
+   processes afterwards, one numbered below n keeps its number, and the others
+   that stay take, in order, the numbers of those that leave. A process that
+   leaves loses its state and returns from ConverseInitRescalable. The rescale
+   point is also postponed while a scheduler queue holds a message. */
 void CmiRescaleRequest(const char *availVector, int numOldNodes,
                        int targetNumNodes);
+/* NULL when a rescale may remove processes; otherwise why it cannot (not to be
+   freed). */
+const char *CmiRescaleMembershipRefusal(void);
+/* On and after a survivor pass: whether the last rescale changed the set of
+   processes, and the current number of the process that was oldNode before it
+   (-1 if it left). */
+int CmiRescaleMembershipChanged(void);
+int CmiRescaleNewNode(int oldNode);
 /* NULL when this run can reach a rescale point; otherwise why it cannot (not
    started with ConverseInitRescalable, a build without
    RECONVERSE_SHRINK_EXPAND, or an option that a rescalable run refuses at
@@ -446,7 +458,7 @@ int CmiRescaleStartupHandlerCount(void);
    NULL fn removes the check. */
 #define CMI_RESCALE_POINT_OPEN 0
 #define CMI_RESCALE_POINT_PAIR 1
-#define CMI_RESCALE_POINT_MAX 8
+#define CMI_RESCALE_POINT_MAX 16
 typedef void (*CmiRescalePointCheckFn)(long *values);
 void CmiRescaleSetPointCheck(int n, const int *kinds,
                              const char *const *names,

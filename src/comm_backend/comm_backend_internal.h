@@ -68,6 +68,13 @@ public:
     CmiAbort("allreduceSumLong: this communication backend has no "
              "allreduce, which a rescale needs; use the LCI backend");
   }
+  virtual bool canReconfigure(void) { return false; }
+  virtual void reconfigure(const std::vector<int> &survivors, int newNodeId) {
+    (void)survivors;
+    (void)newNodeId;
+    CmiAbort("reconfigure: this communication backend cannot change the set "
+             "of processes");
+  }
   virtual mr_t registerMemory(void *addr, size_t size) { return MR_NULL; }
   virtual bool ensureRegisteredFor(mr_t mr, const void *rkey, char *why,
                                    size_t whyBytes) {
