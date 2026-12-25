@@ -1512,7 +1512,36 @@ void CommBackendLCI::setPeers(const std::vector<char> &table, int numNodes,
                (int)d);
   }
   resetRankTables();
-  barrier();
+  meetNewPeers();
+}
+
+// A barrier under the new ranks. A receiver that has not changed its peers yet
+// may not know the sender's new rank, so the messages match by tag alone: each
+// process gets one per round.
+void CommBackendLCI::meetNewPeers() {
+  const int me = lci::get_rank_me(), n = lci::get_rank_n();
+  lci::tag_t tag = 60000;
+  for (int jump = 1; jump < n; jump *= 2, tag++) {
+    lci::comp_t comp = lci::alloc_counter();
+    int64_t signals = 0;
+    auto post = [&](auto &&op) {
+      lci::status_t s;
+      while ((s = op()).is_retry()) progress();
+      if (s.is_posted()) signals++;
+    };
+    post([&] {
+      return lci::post_recv_x((me - jump + n) % n, nullptr, 0, tag, comp)
+          .device(getThreadLocalDevice())
+          .matching_policy(lci::matching_policy_t::tag_only)();
+    });
+    post([&] {
+      return lci::post_send_x((me + jump) % n, nullptr, 0, tag, comp)
+          .device(getThreadLocalDevice())
+          .matching_policy(lci::matching_policy_t::tag_only)();
+    });
+    while (lci::counter_get(comp) < signals) progress();
+    lci::free_comp(&comp);
+  }
 }
 
 // Registers nothing yet: getDeviceMR registers on a device when a transfer

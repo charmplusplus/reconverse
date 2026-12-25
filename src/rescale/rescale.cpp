@@ -316,8 +316,7 @@ const char *CmiRescaleMembershipRefusal(void) {
            "only with +rescale_contact";
   if (!comm_backend::canReconfigure())
     return "the communication backend cannot change the set of processes: run "
-           "with LCI over libfabric (LCI_ATTR_BACKEND=ofi) and a provider "
-           "whose completion data holds 8 bytes";
+           "with LCI over libfabric (LCI_ATTR_BACKEND=ofi)";
   return nullptr;
 }
 

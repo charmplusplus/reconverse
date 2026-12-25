@@ -89,7 +89,7 @@ A `comm_backend::barrier()` follows. No process starts its survivor pass until e
 1. For each LCI device, an allgather over the current processes of the device's endpoint address (`lci::get_endpoint_address`, `lci::allgather_x`).
 2. A barrier, and then `progress()` until no device has an operation posted (`lci::test_drained_x`) and Reconverse's own list of waiting operations is empty. A process that leaves is done here (`m_left`).
 3. Each process that stays calls `lci::reconfigure_peers` on every device with the addresses of the processes that stay, in their new order, and its new rank, and sizes the tables indexed by rank again (`resetRankTables`).
-4. A barrier of those that stay, under the new ranks. Without it a message from a process that has the new ranks could reach one that still has the old ones.
+4. A barrier of those that stay, under the new ranks. Without it a message from a process that has the new ranks could reach one that still has the old ones. This barrier (`CommBackendLCI::meetNewPeers`) matches its messages by tag alone, one tag per round. Where the completion data of the libfabric provider holds less than 8 bytes (efa), LCI derives the sender's rank from its source address, so a process that still has the old ranks receives such a message with the sender's old rank, or with none if the sender is joining. `LCI_OFI_RANK_FROM_SRC=1` makes LCI do so with any provider; the `-srcrank` test entries use it.
 
 `comm_backend::reconfigure` then reads the new node id and count from the backend, and `CmiRescaleSetNodes` sets `Cmi_mynode` and `Cmi_numnodes`; the survivor pass sets the numbers derived from them. The devices, the packet pools and the memory registrations of a process that stays are kept.
 

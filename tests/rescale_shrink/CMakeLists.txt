@@ -19,6 +19,9 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
   rescale_shrink_test(rescale_shrink-interior-multinode 4 "1")
   rescale_shrink_test(rescale_shrink-two-multinode 4 "1,3")
   rescale_shrink_test(rescale_shrink-repeat-multinode 4 "2 1 1")
+  rescale_shrink_test(rescale_shrink-pair-multinode 2 "1")
+  rescale_shrink_test(rescale_shrink-renumbertwo-multinode 5 "1,2")
+  rescale_shrink_test(rescale_shrink-allbut0-multinode 4 "1,2,3")
   # <joining> more processes, started by expand.sh, join the job
   function(rescale_expand_test name procs joining steps)
     add_test(NAME ${name}
@@ -33,4 +36,10 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
   rescale_expand_test(rescale_expand-replace-multinode 3 1 "1+1")
   rescale_expand_test(rescale_expand-repeat-multinode 1 3 "+1 +2 1,2")
   rescale_expand_test(rescale_expand-mixed-multinode 3 2 "1,2+2 1 +0")
+  # LCI takes the sender's rank from its address, as over efa
+  rescale_shrink_test(rescale_shrink-srcrank-multinode 4 "1,3")
+  rescale_expand_test(rescale_expand-srcrank-multinode 3 2 "1,2+2 1 +0")
+  set_tests_properties(rescale_shrink-srcrank-multinode
+                       rescale_expand-srcrank-multinode PROPERTIES
+                       ENVIRONMENT "LCI_ATTR_BACKEND=ofi;LCI_OFI_RANK_FROM_SRC=1")
 endif()

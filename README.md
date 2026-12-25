@@ -1064,9 +1064,8 @@ the number of processes that were in the job before.
 processes, and otherwise the reason: one of `CmiRescaleRefusal()` (below), a
 run of one process, or a communication backend that cannot change the set of
 processes. It needs LCI with its libfabric (OFI) backend, which
-`LCI_ATTR_BACKEND=ofi` selects where LCI's default is another one, a
-provider whose completion data holds 8 bytes, and an LCI that has
-`reconfigure_peers`. `CmiRescaleRequest` aborts with this reason, when
+`LCI_ATTR_BACKEND=ofi` selects where LCI's default is another one, and an LCI
+that has `reconfigure_peers`. `CmiRescaleRequest` aborts with this reason, when
 process 0 is to leave, and when the target is not the number that stay.
 
 ### A check of the layer above

@@ -235,6 +235,7 @@ private:
   // Sizes the tables indexed by rank for the current number of ranks, empty.
   void resetRankTables();
   void setPeers(const std::vector<char> &table, int numNodes, int nodeId);
+  void meetNewPeers();
   // This process left the job (reconfigure): exit() waits for no other.
   bool m_left = false;
   alignas(CMI_CACHE_LINE_SIZE) std::atomic<size_t> m_nPending{0};
