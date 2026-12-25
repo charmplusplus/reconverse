@@ -5,7 +5,7 @@
 // Each step is a comma-separated list of the PEs that leave, in the numbering
 // of that moment, and may end in +<n>: n processes join ("+2", "1,3+1"). The
 // test's launcher (expand.sh) starts those with the same steps and
-// +rescale_join. In each pass every PE sends every PE, itself included, one
+// +newcomer. In each pass every PE sends every PE, itself included, one
 // message of each size (small, eager, rendezvous), and contributes to a
 // reduction; PE 0 also broadcasts. A message carries its sender's launch rank
 // and the pass, and the receiver checks both against the membership it
@@ -15,9 +15,11 @@
 // "left after rescale K". PE 0 prints "rescale_shrink: PASS".
 #include "converse.h"
 #include <ctype.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -41,6 +43,7 @@ struct Step {
 };
 std::vector<Step> g_steps;
 int g_startPes = 0;                    // PEs at the start of the job
+int g_killCoord = 0;                   // -killcoord=<pid of the coordinator>
 std::vector<int> g_launchOf;           // current PE -> launch PE
 int g_launchPe = -1;
 int g_nextLaunch = 0;                  // the next process to join gets this
@@ -52,17 +55,12 @@ void die(const char *what, int a, int b) {
            CmiRescalePass(), what, a, b);
 }
 
-// The membership after a step: numbers below the new count stay, and the
-// others that stay fill the holes in order.
+// The membership after a step: those that stay, in order.
 std::vector<int> survivorsOf(int n, const std::vector<int> &leave) {
-  std::vector<char> keep(n, 1);
-  for (int p : leave) keep[p] = 0;
-  const int m = n - (int)leave.size();
-  std::vector<int> r(m), high;
-  for (int p = m; p < n; p++)
-    if (keep[p]) high.push_back(p);
-  size_t next = 0;
-  for (int i = 0; i < m; i++) r[i] = keep[i] ? i : high[next++];
+  std::vector<int> r;
+  for (int p = 0; p < n; p++)
+    if (std::find(leave.begin(), leave.end(), p) == leave.end())
+      r.push_back(p);
   return r;
 }
 
@@ -158,6 +156,11 @@ void armHandler(void *v) {
     if (CmiMyPe() == 0) CmiExit(0);
     return;
   }
+  if (g_killCoord > 0 && CmiMyPe() == 0) {
+    kill(g_killCoord, SIGKILL);
+    while (kill(g_killCoord, 0) == 0) usleep(1000); // until expand.sh reaps it
+    g_killCoord = 0;
+  }
   CmiRescaleRequest(avail.data(), CmiNumPes(),
                     CmiNumPes() - (int)leave.size() + step.join);
   CmiSetRescalePending(1);
@@ -252,6 +255,9 @@ int main(int argc, char **argv) {
   }
   for (int i = 1; i < argc; i++)
     if (strncmp(argv[i], "-start=", 7) == 0) g_startPes = atoi(argv[i] + 7);
+  for (int i = 1; i < argc; i++)
+    if (strncmp(argv[i], "-killcoord=", 11) == 0)
+      g_killCoord = atoi(argv[i] + 11);
   ConverseInitRescalable(argc, argv, (CmiStartFn)start);
   printf("rescale_shrink: launch PE %d left after rescale %d\n", g_launchPe,
          CmiRescalePass());

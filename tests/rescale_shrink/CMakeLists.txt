@@ -26,7 +26,8 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
   function(rescale_expand_test name procs joining steps)
     add_test(NAME ${name}
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh ${procs} ${joining}
-                     "${_launcher} -n" $<TARGET_FILE:rescale_shrink> "${steps}")
+                     "${_launcher} -n" $<TARGET_FILE:rescale_shrink> "${steps}"
+                     $<TARGET_FILE:charm_coordinator>)
     set_tests_properties(${name} PROPERTIES TIMEOUT 60
                          FAIL_REGULAR_EXPRESSION "a process that joined failed"
                          ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
@@ -36,6 +37,14 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
   rescale_expand_test(rescale_expand-replace-multinode 3 1 "1+1")
   rescale_expand_test(rescale_expand-repeat-multinode 1 3 "+1 +2 1,2")
   rescale_expand_test(rescale_expand-mixed-multinode 3 2 "1,2+2 1 +0")
+  # The coordinator is lost: the job can still remove processes
+  add_test(NAME rescale_expand-coordgone-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 0 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1 +0"
+                   $<TARGET_FILE:charm_coordinator> gone)
+  set_tests_properties(rescale_expand-coordgone-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "coordinator has gone.*rescale_shrink: PASS"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # LCI takes the sender's rank from its address, as over efa
   rescale_shrink_test(rescale_shrink-srcrank-multinode 4 "1,3")
   rescale_expand_test(rescale_expand-srcrank-multinode 3 2 "1,2+2 1 +0")

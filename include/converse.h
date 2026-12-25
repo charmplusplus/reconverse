@@ -399,9 +399,9 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
    afterwards. If it is larger than the number that stay, processes that wait
    to join (CmiRescaleWaiting) take the numbers after them, and the rescale
    point is postponed while too few wait; it must not be smaller. Call with the same arguments
-   on every process before CmiSetRescalePending. Process 0 must stay. With n
-   processes afterwards, one numbered below n keeps its number, and the others
-   that stay take, in order, the numbers of those that leave. A process that
+   on every process before CmiSetRescalePending. Process 0 must stay. The
+   processes that stay keep their order and are numbered from 0 without gaps.
+   A process that
    leaves loses its state and returns from ConverseInitRescalable. The rescale
    point is also postponed while a scheduler queue holds a message. */
 void CmiRescaleRequest(const char *availVector, int numOldNodes,
@@ -414,9 +414,9 @@ const char *CmiRescaleMembershipRefusal(void);
    (-1 if it left). */
 int CmiRescaleMembershipChanged(void);
 int CmiRescaleNewNode(int oldNode);
-/* Processes that join. A job started with +rescale_contact <file> writes to
-   the file how to reach it. A process started on its own, with the same
-   program and options plus +rescale_join <file>, runs the start function as a
+/* Processes that join. A job started with +coordinator <host>:<port>
+   registers with the charm_coordinator there. A process started on its own,
+   with the same program and options plus +newcomer, runs the start function as a
    job of one process, waits until a rescale takes it in, and then runs the
    survivor pass with the others. If the job ends first, it returns from
    ConverseInitRescalable.

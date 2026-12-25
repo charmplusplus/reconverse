@@ -1515,13 +1515,16 @@ void CommBackendLCI::setPeers(const std::vector<char> &table, int numNodes,
   meetNewPeers();
 }
 
-// A barrier under the new ranks. A receiver that has not changed its peers yet
-// may not know the sender's new rank, so the messages match by tag alone: each
-// process gets one per round.
+// Makes this process rank me of n known to all others and waits until all have
+// changed their peers. Each process first sends to every lower rank; a process
+// answers the higher ranks when all of them have written. So every connection
+// is there afterwards, and no two processes opened one to each other at the
+// same time (doc/internals/rescale.md, "Connections"). A receiver that has not
+// changed its peers yet may not know the sender's new rank, so the messages
+// match by tag alone.
 void CommBackendLCI::meetNewPeers() {
   const int me = lci::get_rank_me(), n = lci::get_rank_n();
-  lci::tag_t tag = 60000;
-  for (int jump = 1; jump < n; jump *= 2, tag++) {
+  auto exchange = [&](int firstTo, int endTo, int receives, lci::tag_t tag) {
     lci::comp_t comp = lci::alloc_counter();
     int64_t signals = 0;
     auto post = [&](auto &&op) {
@@ -1529,19 +1532,23 @@ void CommBackendLCI::meetNewPeers() {
       while ((s = op()).is_retry()) progress();
       if (s.is_posted()) signals++;
     };
-    post([&] {
-      return lci::post_recv_x((me - jump + n) % n, nullptr, 0, tag, comp)
-          .device(getThreadLocalDevice())
-          .matching_policy(lci::matching_policy_t::tag_only)();
-    });
-    post([&] {
-      return lci::post_send_x((me + jump) % n, nullptr, 0, tag, comp)
-          .device(getThreadLocalDevice())
-          .matching_policy(lci::matching_policy_t::tag_only)();
-    });
+    for (int i = 0; i < receives; i++)
+      post([&] {
+        return lci::post_recv_x(me, nullptr, 0, tag, comp)
+            .device(getThreadLocalDevice())
+            .matching_policy(lci::matching_policy_t::tag_only)();
+      });
+    for (int to = firstTo; to < endTo; to++)
+      post([&] {
+        return lci::post_send_x(to, nullptr, 0, tag, comp)
+            .device(getThreadLocalDevice())
+            .matching_policy(lci::matching_policy_t::tag_only)();
+      });
     while (lci::counter_get(comp) < signals) progress();
     lci::free_comp(&comp);
-  }
+  };
+  exchange(0, me, n - 1 - me, 60000);
+  exchange(me + 1, n, me, 60001);
 }
 
 // Registers nothing yet: getDeviceMR registers on a device when a transfer

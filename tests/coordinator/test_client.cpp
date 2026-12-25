@@ -9,8 +9,9 @@
 //     within 4 s;
 //   - COMMIT 1 kills node 1: survivors 0,2,3 become 0,1,2; node 1 gets DIE;
 //     a registration for the freed rank 3 is then refused;
-//   - two newcomers register and one exits; COMMIT 2, asking for 2, admits
-//     the live one as node 3;
+//   - two newcomers register and one exits; QUERY_WAITING lists the live one
+//     (and, before the members registered, said the job has 0 members);
+//     COMMIT 2, asking for 2, admits it as node 3;
 //   - COMMIT 3 kills node 1 again, which renumbers the newcomer from 3 to 2;
 //   - node 1 asking to kill itself is refused;
 //   - COMMIT 4 kills nodes 2 and 1 (given unsorted) and admits two
@@ -26,7 +27,11 @@
 // opened than the coordinator has descriptors for; some must be refused, and
 // the member's COMMITs must still be answered.
 //
-// Usage: coordinator_test_client HOST PORT [fds]
+// With "ended", against a coordinator started with --initial-size 2: when one
+// member's connection closes, a waiting newcomer still waits; when the last
+// one closes, it is refused, and so are later requests.
+//
+// Usage: coordinator_test_client HOST PORT [fds|ended]
 // The token is taken from CHARM_COORDINATOR_TOKEN, as a job's process would.
 
 #include <errno.h>
@@ -163,11 +168,47 @@ int fdExhaustion() {
   return 0;
 }
 
+std::vector<uint8_t> tokenPayload(const std::string &token) {
+  std::vector<uint8_t> p;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
+  return p;
+}
+
+int jobEnded() {
+  int m[2] = {connectOne(), connectOne()};
+  ClusterView v0, v1;
+  bool ok = false;
+  std::thread other(
+      [&] { ok = register_initial(m[1], g_token, 1, "one", 3, &v1); });
+  CHECK(register_initial(m[0], g_token, 0, "zero", 4, &v0));
+  other.join();
+  CHECK(ok);
+  int nc = newcomer("new");
+  WaitingView w;
+  CHECK(query_waiting(m[0], g_token, &w) && w.addresses.size() == 1);
+  close(m[0]);
+  // On loopback m[0]'s close reaches the coordinator before this request.
+  CHECK(query_waiting(m[1], g_token, &w));
+  CHECK(w.numMembers == 2 && w.addresses.size() == 1 && !closedNow(nc));
+  close(m[1]);
+  CHECK(closedByPeer(nc));
+  close(nc);
+  int x = connectOne();
+  CHECK(refused(x, QUERY_WAITING, tokenPayload(g_token)));
+  close(x);
+  x = connectOne();
+  CHECK(refused(x, REGISTER_NEWCOMER, newcomerPayload(g_token, "late")));
+  close(x);
+  printf("coordinator_test: PASS\n");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 3 || argc > 4 || (argc == 4 && strcmp(argv[3], "fds") != 0)) {
-    fprintf(stderr, "Usage: %s HOST PORT [fds]\n", argv[0]);
+  const std::string mode = argc == 4 ? argv[3] : "";
+  if (argc < 3 || argc > 4 || (argc == 4 && mode != "fds" && mode != "ended")) {
+    fprintf(stderr, "Usage: %s HOST PORT [fds|ended]\n", argv[0]);
     return 1;
   }
   g_host = argv[1];
@@ -175,7 +216,8 @@ int main(int argc, char **argv) {
   const char *tok = getenv("CHARM_COORDINATOR_TOKEN");
   CHECK(tok && *tok);
   g_token = tok;
-  if (argc == 4) return fdExhaustion();
+  if (mode == "fds") return fdExhaustion();
+  if (mode == "ended") return jobEnded();
 
   // Four initial members. Registration blocks until all four are in.
   const int N = 4;
@@ -197,6 +239,14 @@ int main(int argc, char **argv) {
     CHECK(refused(x, REGISTER_INITIAL,
                   registerInitialPayload(
                       g_token, 0, std::string(kMaxAddressBytes + 1, 'a'))));
+    close(x);
+    x = connectOne();
+    CHECK(refused(x, QUERY_WAITING, tokenPayload(g_token + "x")));
+    close(x);
+    x = connectOne();
+    WaitingView w;
+    CHECK(query_waiting(x, g_token, &w));
+    CHECK(w.numMembers == 0 && w.member0.empty() && w.addresses.empty());
     close(x);
   }
 
@@ -297,6 +347,11 @@ int main(int argc, char **argv) {
     CHECK(refused(x, 99, {}));
     close(x);
   }
+
+  WaitingView w;
+  CHECK(query_waiting(fd[0], g_token, &w));
+  CHECK(w.numMembers == 3 && w.member0 == "proc-0");
+  CHECK(w.addresses == std::vector<std::string>{"new-0"});
 
   // COMMIT 2: ask for 2; only the live newcomer joins, as node 3.
   ClusterView v2;

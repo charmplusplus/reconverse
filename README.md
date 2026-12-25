@@ -1050,9 +1050,11 @@ A message in a scheduler queue postpones a rescale that removes processes,
 so the program reaches the rescale point when every message has been
 handled.
 
-Processes can also be added. Start the job with `+rescale_contact <file>`,
-and later, on any host that can reach process 0, the same program with the
-same options, `+pe 1` and `+rescale_join <file>`. `CmiRescaleWaiting()` on
+Processes can also be added. Start `charm_coordinator --port P
+--initial-size N` (it is built with Reconverse), the job of N processes with
+`+coordinator <host>:P`, and later, on any host that can reach both, the same
+program with the same options, `+pe 1` and `+newcomer`. The coordinator and
+all processes need the same `CHARM_COORDINATOR_TOKEN` in their environment. `CmiRescaleWaiting()` on
 process 0 returns how many wait, and a target of the number that stay plus
 `k` takes in `k` of them; they get the last numbers. In a process that is
 to join, the start function runs once before that, with
