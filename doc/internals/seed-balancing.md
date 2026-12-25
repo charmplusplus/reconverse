@@ -4,18 +4,20 @@ A *seed* is a message that may run on any PE: one enqueued with `CldEnqueue(CLD_
 
 The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB=<name>`, which compiles `src/cldb.<name>.cpp`:
 
-- `neighborhood` (default): seeds stay where they are created until a neighbor needs work. The rest of this chapter describes it.
-- `rand`: each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue.
+- `rand` (default): each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue.
+- `neighborhood`: seeds stay where they are created until a neighbor needs work. Most of this chapter describes it.
 
-`CldGetStrategy()` returns the name. The other functions of the `CldEnqueue` family, for messages with a given destination, do the same in both.
+`CldGetStrategy()` returns the name. Messages with a given destination do not depend on the strategy: `src/cldb.cpp` handles them.
 
 ## Interface with the schedulers
 
-`src/cldb.h` lists what a strategy provides. `CldTakeSeed()` removes one seed and returns it, or returns null, like the other takes in `scheduler_take.h`. Each scheduler calls it:
+`src/cldb.h` lists what a strategy provides. `CldPlaceSeed` takes over a new seed. `CldTakeSeed()` removes one seed and returns it, or returns null, like the other takes in `scheduler_take.h`. Each scheduler calls it:
 
 - the registered scheduler from slots of its table, with weight `CldSeedPollWeight()`; a strategy without a queue returns 0 and gets no slot;
 - the randomized scheduler once per iteration, so that the other seeds stay where the balancer can move them;
 - the old scheduler when all its queues are empty.
+
+`CldSeedCount()` tells the default scheduler that a PE has work of its own, so that a stream of node-level messages does not keep it from its seeds.
 
 `CldModuleInit` runs before the slot table is built, because it reads the option that sets the weight. `CldRescale` runs on each PE of a survivor pass, and `CldCallback` on each PE at the start of `ConverseExit`.
 
@@ -29,29 +31,30 @@ The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB
 
 `CldTakeSeed` calls `balance()` before it takes a seed, so a PE sends surplus away before it starts a long one. It skips the check if nothing changed since the last one (`balanceDue`).
 
-**Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. A PE that is not above the average sends a neighbor a status when its load differs from the last value it sent there by `+cldStatusDelta`, or has become 0, but not sooner than `+cldStatusInterval` after the last one. A PE above the average sends no status, so its neighbors may believe its load is lower than it is.
+**Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. A PE that is not above the average sends a neighbor a status when its load differs from the last value it sent there by `+cldStatusDelta`, or has become 0 (at once), but otherwise not sooner than `+cldStatusInterval` after the last one. Both sides count the seeds of a batch as the receiver's: the sender in its record of the receiver's load, and the receiver in its record of what the sender believes. Without the second, a PE that is sent one seed and runs it has no change to report, and the sender keeps believing that it has work. A PE above the average sends no status, so its neighbors may believe its load is lower than it is.
 
-**Batches.** The seeds for one neighbor travel in one message. Each is packed first, with the pack function its info function names: an unpacked Charm++ envelope holds pointers and is not usable as a copy. In the batch, each seed follows a `CmiChunkHeader` whose reference count is a negative offset to the header of the batch, which `CmiFree` and `CmiReference` read as "part of an enclosing message".
-
-- From a PE of the same process, the receiver puts pointers into the batch in its deque. The batch has one reference per seed and is freed with the last of them.
-- From another process, the receiver copies each seed and frees the batch, so that a seed that waits does not hold a receive buffer.
+**Batches.** The seeds for one neighbor travel in one message. To a PE of the same process it holds pointers to them. To another process it holds copies. Each seed is packed before it is copied, with the pack function its info function names, because an unpacked Charm++ envelope holds pointers. The receiver copies each seed out and frees the message, so that a seed that waits does not hold a receive buffer. A message to another process stops growing at 64 KB, but holds at least one seed.
 
 ## Options
 
 | Option | Default | Meaning |
 |---|---|---|
-| `+cldC` | 6 | neighbors per PE, an even number |
+| `+cldC` | 6 | neighbors per PE, an even number from 4 |
 | `+cldStatusDelta` | 2 | load change that is worth a status message |
 | `+cldStatusInterval` | 0 | least time between two statuses to a neighbor, in microseconds |
 | `+cldBatchMax` | 64 | most seeds in one message |
-| `+cldSeedWeight` | 8 | weight of the seed queue in the slot table; the PE's message queue has 16 |
+| `+cldSeedWeight` | 8 | weight of the seed queue in the slot table. The share of turns is smaller than the weight suggests, because `pollProgress` has most slots |
 | `+cldBalancePeriod` | 1 | check the balance once per this many seeds |
 | `+cldSeedStats` | off | print each PE's counts at exit |
-| `+cldImportTop`, `+cldNoBatch`, `+cldCopyAtDest`, `+cldZCRemote` | off | for experiments: run seeds from neighbors first; one message per seed; copy out of every batch; never copy |
+| `+cldImportTop` | off | for experiments: run seeds from neighbors first |
 
 In the output of `+cldSeedStats`, the sum of *exported* over the sum of *created* is the mean number of times a seed moved.
 
-## Limits
+## Limits of the neighborhood strategy
 
 - Priorities are ignored: a PE takes its seeds in deque order.
-- Every PE is a vertex of its own. PEs of one process exchange seeds by messages, as PEs of different processes do.
+- The load is the number of seeds that wait. A chare that has been constructed no longer counts, so chares with short constructors that do their work later can gather on few PEs. `rand` spreads those better.
+- A PE sends seeds only between entry methods, at most `+cldBatchMax` per neighbor each time. If one entry method creates all the work of a large job, the seeds spread slowly.
+- Placement depends on timing. A Charm++ run recorded with `+record` may not replay if it creates chares on `CK_PE_ANY`.
+- Under `+old-scheduler`, seeds run and move only when the PE's other queues are empty.
+- Every PE is a vertex of its own, and each builds the whole graph at start-up. Neighbors are mostly in other processes when there are many.

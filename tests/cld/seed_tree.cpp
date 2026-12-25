@@ -4,9 +4,9 @@
 //  - every node of the tree ran exactly once (each has its own number, and
 //    the PEs' bitmaps are summed);
 //  - its data arrived intact, for sizes from a few bytes to several KB;
-//  - a message that reached another process, or was copied, had been packed: it
-//    holds a pointer to itself, as an unpacked Charm++ envelope holds pointers,
-//    and is unusable elsewhere until packed;
+//  - a message that was copied, as every one sent to another process is, had
+//    been packed: it holds a pointer to itself, as an unpacked Charm++ envelope
+//    holds pointers, and is unusable elsewhere until packed;
 //  - the balancer moved work: with several PEs, some node ran on a PE other
 //    than PE 0.
 #include "converse.h"

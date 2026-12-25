@@ -188,7 +188,8 @@ What `converseResumePe` does:
 2. It clears the idle state, `Cmi_state.stopFlag` and the interop exit flag.
 3. It starts the handler replay at `Cmi_handlerStartBase`. The start function repeats or keeps (`CmiRescaleKeepHandlers`) the registrations.
 4. It frees the previous pass's copy of the arguments and makes a new copy of the first pass's arguments. The start function consumes its arguments in place, so `CmiRescaleSaveStart` copied them just before the first pass's start function. The previous pass's copy would otherwise be lost at the jump.
-5. It meets the other ranks at a node barrier, runs the start function, ends the replay, and runs the scheduler and `ConverseExit`.
+5. It has the seed balancer recompute this PE's neighbors (`CldRescale`). Seeds that wait in the PE's own queue stay there.
+6. It meets the other ranks at a node barrier, runs the start function, ends the replay, and runs the scheduler and `ConverseExit`.
 
 Messages queued at the rescale point, and Ccd callbacks that are due, can run inside the start function wherever it polls the scheduler.
 

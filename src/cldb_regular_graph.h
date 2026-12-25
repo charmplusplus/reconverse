@@ -16,6 +16,9 @@
 #include <random>
 #include <vector>
 
+// The seed of the balancer's graph, the same on every PE.
+constexpr uint64_t CLD_GRAPH_SEED = 0x5EEDBA1AULL;
+
 class RegularGraph {
 public:
   RegularGraph() = default;

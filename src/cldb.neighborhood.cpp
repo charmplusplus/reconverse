@@ -26,11 +26,12 @@
 #include "cldb.h"
 #include "cldb_regular_graph.h"
 #include "converse_internal.h"
+#include <algorithm>
+#include <climits>
 #include <cstring>
 #include <deque>
+#include <utility>
 #include <vector>
-
-void LoadNotifyFn(int) {}
 
 const char *CldGetStrategy() { return "neighborhood"; }
 
@@ -59,6 +60,8 @@ static thread_local int cldC = 6;
 static thread_local int statusDelta = 2;
 static thread_local double statusInterval = 0.0; // seconds
 static thread_local int batchMax = 64;
+// A batch to another process also stops growing at this size.
+static constexpr int BATCH_BYTES = 65536;
 static thread_local int seedWeight = 8;
 static thread_local int balancePeriod = 1;
 static thread_local bool seedStats = false;
@@ -72,8 +75,6 @@ static thread_local long statBatches = 0;
 static thread_local long statStatusMsgs = 0;
 static thread_local size_t statMaxLoad = 0; // longest deque
 
-static constexpr uint64_t GRAPH_SEED = 0x5EEDBA1AULL;
-
 // ---------------------------------------------------------------------------
 // Message formats
 // ---------------------------------------------------------------------------
@@ -84,23 +85,21 @@ struct StatusMsg {
   int load;
 };
 
-// Batch layout (zero-copy delivery): after the BatchHeader, each seed record
-// is [CmiChunkHeader][seed bytes], aligned to ALIGN_BYTES. The embedded
-// chunk header's ref field holds a NEGATIVE byte offset back to the batch
-// allocation's own header — CmiFree/CmiAllocFindEnclosing interpret that as
-// "sub-message of an enclosing block" and decrement the batch's refcount
-// instead. The receiver therefore pushes INTERIOR POINTERS straight into its
-// deque (no per-seed alloc or copy); the batch block is freed automatically
-// when its last seed is executed (charm frees it) or re-exported.
-// Offsets are relative, so they survive the byte-copy across the wire.
+// The seeds for one neighbor. Within a process the header is followed by
+// pointers to them. For another process it is followed by the seeds, each
+// packed, as an ALIGN_BYTES record holding the length and then the bytes.
 struct BatchHeader {
   char core[CmiMsgHeaderSizeBytes];
   int srcPe;
-  int srcLoad; // sender's load AFTER this export (piggybacked status)
+  int srcLoad; // the sender's load after this export
   int count;
+  int pointers; // whether it holds pointers
 };
 
-#define CLD_ALIGN_CHUNK(x) (((x) + (ALIGN_BYTES - 1)) & ~(ALIGN_BYTES - 1))
+static size_t alignUp(size_t x) {
+  return (x + ALIGN_BYTES - 1) & ~(size_t)(ALIGN_BYTES - 1);
+}
+static const size_t BATCH_BODY = alignUp(sizeof(BatchHeader));
 
 // ---------------------------------------------------------------------------
 // Load bookkeeping helpers
@@ -137,16 +136,18 @@ static void recordSent(int i, int load) {
     lastSentTime[i] = CmiWallTimer();
 }
 
-static void sendStatusIfStale(int i, int load) {
+static void sendStatusIfStale(int i, int load, double now) {
   if (load == lastSent[i])
     return;
-  // Becoming empty is always worth telling: a neighbor that believes this PE
-  // still has a seed counts it in the average and may send nothing.
-  if (load != 0 && std::abs(load - lastSent[i]) < statusDelta)
-    return;
-  if (statusInterval > 0 && CmiWallTimer() - lastSentTime[i] < statusInterval) {
-    balanceDue = true; // look again, although nothing else may change
-    return;
+  // Becoming empty is always told, and at once: a neighbor that believes this
+  // PE still has a seed counts it in the average and may send nothing.
+  if (load != 0) {
+    if (std::abs(load - lastSent[i]) < statusDelta)
+      return;
+    if (statusInterval > 0 && now - lastSentTime[i] < statusInterval) {
+      balanceDue = true; // look again, although nothing else may change
+      return;
+    }
   }
   StatusMsg *m = (StatusMsg *)CmiAlloc(sizeof(StatusMsg));
   m->srcPe = CmiMyPe();
@@ -158,105 +159,71 @@ static void sendStatusIfStale(int i, int load) {
 }
 
 // ---------------------------------------------------------------------------
-// Export path: peel seeds off the BOTTOM, pack into one message per neighbor
+// Export
 // ---------------------------------------------------------------------------
 
-// Diagnostic path (+cldNoBatch): ship each seed as its own message through
-// the classic CldSwitchHandler route — no copy, no batching. Dest executes
-// via its Csd queue rather than its deque.
-static thread_local bool noBatch = false;
-
-static void exportSingles(int nbrIdx, int want) {
-  int destPe = nbrs[nbrIdx];
-  int sent = 0;
-  while (sent < want && !seedDeque.empty()) {
-    char *msg = seedDeque.front();
-    seedDeque.pop_front();
-    int len, queueing, priobits;
-    unsigned int *prioptr;
-    CldPackFn pfn;
-    CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(CmiGetInfo(msg));
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    if (pfn && CmiNodeOf(destPe) != CmiMyNode()) {
-      pfn((void **)&msg);
-      ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    }
-    CldSwitchHandler(msg, CpvAccess(CldHandlerIndex));
-    CmiSyncSendAndFree(destPe, len, msg);
-    ++sent;
-  }
-  statSeedsExported += sent;
-  CldRelocatedMessages += sent;
-  nbrLoad[nbrIdx] += sent;
-  recordSent(nbrIdx, myLoad());
-}
-
+// Sends neighbor nbrIdx up to `want` seeds, the oldest first, as one message.
+// The caller has at least `want` of them, and `want` is at least 1.
 static void exportBatch(int nbrIdx, int want) {
-  if (noBatch) {
-    exportSingles(nbrIdx, want);
-    return;
-  }
   int destPe = nbrs[nbrIdx];
+  BatchHeader *batch;
+  size_t bytes = BATCH_BODY;
   int count = 0;
-  int totalBytes = CLD_ALIGN_CHUNK(sizeof(BatchHeader));
 
-  // First pass: gather up to `want` seeds (bottom-first) and their lengths.
-  std::vector<char *> picked;
-  std::vector<int> lens;
-  picked.reserve(want);
-  while (count < want && !seedDeque.empty()) {
-    char *msg = seedDeque.front();
-    seedDeque.pop_front();
-    int len, queueing, priobits;
-    unsigned int *prioptr;
-    CldPackFn pfn;
-    CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(CmiGetInfo(msg));
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    // Pack UNCONDITIONALLY before serializing into the batch: an unpacked
-    // envelope is not a self-contained byte string (it may carry live
-    // pointers), and unlike CmiSyncSendAndFree-of-the-original, a memcpy'd
-    // copy plus CmiFree of the original leaves those dangling. The charm
-    // handler unpacks on delivery (isPacked check), same as network arrival.
-    if (pfn) {
-      pfn((void **)&msg);
-      ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
+  if (CmiNodeOf(destPe) == CmiMyNode()) {
+    bytes += want * sizeof(char *);
+    batch = (BatchHeader *)CmiAlloc((int)bytes);
+    char **seeds = (char **)((char *)batch + BATCH_BODY);
+    for (; count < want; ++count) {
+      seeds[count] = seedDeque.front();
+      seedDeque.pop_front();
     }
-    picked.push_back(msg);
-    lens.push_back(len);
-    totalBytes += sizeof(CmiChunkHeader) + CLD_ALIGN_CHUNK(len);
-    ++count;
+    batch->pointers = 1;
+  } else {
+    // A copy of an unpacked Charm++ envelope is useless: it holds pointers. So
+    // every seed is packed first; the handler that runs it unpacks it.
+    std::vector<std::pair<char *, int>> picked;
+    while (count < want && (count == 0 || bytes < (size_t)BATCH_BYTES)) {
+      char *msg = seedDeque.front();
+      seedDeque.pop_front();
+      int len, queueing, priobits;
+      unsigned int *prioptr;
+      CldPackFn pfn;
+      CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(CmiGetInfo(msg));
+      ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
+      if (pfn) {
+        pfn((void **)&msg);
+        ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
+      }
+      picked.push_back({msg, len});
+      bytes += ALIGN_BYTES + alignUp(len);
+      ++count;
+    }
+    if (bytes > INT_MAX)
+      CmiAbort("Seed balancer: a message of %d bytes is too large to move\n",
+               picked.back().second);
+    batch = (BatchHeader *)CmiAlloc((int)bytes);
+    char *p = (char *)batch + BATCH_BODY;
+    for (auto &seed : picked) {
+      *(int *)p = seed.second;
+      std::memcpy(p + ALIGN_BYTES, seed.first, seed.second);
+      p += ALIGN_BYTES + alignUp(seed.second);
+      CmiFree(seed.first);
+    }
+    batch->pointers = 0;
   }
-  if (count == 0)
-    return;
-
-  BatchHeader *batch = (BatchHeader *)CmiAlloc(totalBytes);
   batch->srcPe = CmiMyPe();
   batch->srcLoad = myLoad();
   batch->count = count;
-  // Each record: an embedded CmiChunkHeader whose ref = -(byte offset from
-  // this embedded header back to the batch allocation's header), followed by
-  // the seed bytes. `batch` points just past the batch's own CmiChunkHeader.
-  char *p = (char *)batch + CLD_ALIGN_CHUNK(sizeof(BatchHeader));
-  for (int k = 0; k < count; ++k) {
-    CmiChunkHeader *h = (CmiChunkHeader *)p;
-    h->size = lens[k];
-    h->mr = nullptr;
-    h->setRef(-(int)((char *)h -
-                     ((char *)batch - sizeof(CmiChunkHeader))));
-    std::memcpy(p + sizeof(CmiChunkHeader), picked[k], lens[k]);
-    CmiFree(picked[k]);
-    p += sizeof(CmiChunkHeader) + CLD_ALIGN_CHUNK(lens[k]);
-  }
   CmiSetHandler(batch, CldSeedBatchHandlerIndex);
-  CmiSyncSendAndFree(destPe, totalBytes, (char *)batch);
+  CmiSyncSendAndFree(destPe, (int)bytes, (char *)batch);
 
   statSeedsExported += count;
   ++statBatches;
-  CldRelocatedMessages += count;
-  // Optimistic bookkeeping so the next balance round doesn't double-send
-  // before the neighbor's own status arrives.
+  // Count them as the neighbor's from now on, so that the next check does not
+  // send them again. The neighbor does the same to its lastSent.
   nbrLoad[nbrIdx] += count;
-  recordSent(nbrIdx, myLoad()); // srcLoad piggybacked above
+  recordSent(nbrIdx, myLoad());
 }
 
 // Neighborhood averaging (Saletore, DMCC'90, Fig. 3): if this PE is above the
@@ -278,8 +245,9 @@ static void balance() {
   int avg = static_cast<int>((sum + n) / (n + 1));
 
   if (myLoad() <= avg) {
+    double now = statusInterval > 0 ? CmiWallTimer() : 0.0;
     for (int i = 0; i < n; ++i)
-      sendStatusIfStale(i, myLoad());
+      sendStatusIfStale(i, myLoad(), now);
     return;
   }
 
@@ -313,6 +281,8 @@ void *CldTakeSeed() {
   return msg;
 }
 
+int CldSeedCount() { return myLoad(); }
+
 int CldSeedPollWeight() { return seedWeight; }
 
 // ---------------------------------------------------------------------------
@@ -328,191 +298,42 @@ static void CldStatusHandler(void *vmsg) {
   CmiFree(m);
 }
 
-// Delivery policy, decided at the RECEIVER per batch:
-//  - same-node batches: zero-copy (the block handed over is the sender's own
-//    allocation; nothing is pinned).
-//  - cross-node batches: copy each seed out and free the batch immediately —
-//    zero-copy there pins the transport's receive buffer until the last seed
-//    is consumed, which starves the pool (measured: ~15% slowdown, laptop).
-// Overrides for experiments: +cldCopyAtDest forces copying everywhere;
-// +cldZCRemote forces zero-copy everywhere.
-static thread_local bool copyAtDest = false;
-static thread_local bool zcRemote = false;
-
 static void CldSeedBatchHandler(void *vmsg) {
   BatchHeader *batch = static_cast<BatchHeader *>(vmsg);
   int i = nbrIndexOf(batch->srcPe);
-  if (i >= 0)
+  if (i >= 0) {
     nbrLoad[i] = batch->srcLoad;
-  char *p = (char *)batch + CLD_ALIGN_CHUNK(sizeof(BatchHeader));
-  bool doCopy =
-      copyAtDest ||
-      (!zcRemote && CmiNodeOf(batch->srcPe) != CmiMyNode());
-  if (doCopy) {
-    for (int k = 0; k < batch->count; ++k) {
-      CmiChunkHeader *h = (CmiChunkHeader *)p;
-      char *seed = (char *)CmiAlloc(h->size);
-      std::memcpy(seed, p + sizeof(CmiChunkHeader), h->size);
-      pushSeed(seed, importTop);
-      p += sizeof(CmiChunkHeader) + CLD_ALIGN_CHUNK(h->size);
-    }
-    statSeedsImported += batch->count;
-    CmiFree(batch);
-    return;
+    // The sender added these seeds to its record of this PE's load. Without
+    // this, a PE that is sent one seed, runs it and is empty again would see
+    // no change to report, and the sender would believe it has a seed forever.
+    lastSent[i] += batch->count;
   }
-  // Zero-copy: hand the interior seed pointers to the deque. Ownership of
-  // the batch block transfers to the seeds — each seed's eventual CmiFree
-  // walks its embedded header's negative ref to the batch header and
-  // decrements it; the block dies with its last seed. We hold `count`
-  // owners total: the handler's own reference is inherited by the first
-  // seed, and count-1 more are added here. This handler must NOT free.
-  for (int k = 1; k < batch->count; ++k)
-    CmiReference(batch);
+  char *p = (char *)batch + BATCH_BODY;
   for (int k = 0; k < batch->count; ++k) {
-    CmiChunkHeader *h = (CmiChunkHeader *)p;
-    char *seed = p + sizeof(CmiChunkHeader);
+    char *seed;
+    if (batch->pointers) {
+      seed = ((char **)p)[k];
+    } else {
+      // Copied out, so that a seed that waits does not hold a receive buffer.
+      int len = *(int *)p;
+      seed = (char *)CmiAlloc(len);
+      std::memcpy(seed, p + ALIGN_BYTES, len);
+      p += ALIGN_BYTES + alignUp(len);
+    }
     pushSeed(seed, importTop);
-    p += sizeof(CmiChunkHeader) + CLD_ALIGN_CHUNK(h->size);
   }
   statSeedsImported += batch->count;
+  CmiFree(batch);
 }
 
-// Handlers for explicit-destination messages (same roles as in cldb.rand).
-static void CldHandler(void *msg) {
-  int len, queueing, priobits;
-  unsigned int *prioptr;
-  CldInfoFn ifn;
-  CldPackFn pfn;
-  CldRestoreHandler(static_cast<char *>(msg));
-  ifn = (CldInfoFn)CmiHandlerToFunction(CmiGetInfo(msg));
-  ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-  CsdEnqueueGeneral(msg, queueing, priobits, prioptr);
-}
-
-static void CldNodeHandler(void *msg) {
-  int len, queueing, priobits;
-  unsigned int *prioptr;
-  CldInfoFn ifn;
-  CldPackFn pfn;
-  CldRestoreHandler(static_cast<char *>(msg));
-  ifn = (CldInfoFn)CmiHandlerToFunction(CmiGetInfo(msg));
-  ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-  CmiGetNodeQueue()->push(msg);
-}
-
-// ---------------------------------------------------------------------------
-// CldEnqueue family
-// ---------------------------------------------------------------------------
-
-void CldEnqueue(int pe, void *msg, int infofn) {
-  if (pe == CLD_ANYWHERE) {
-    // The whole point: a new seed stays HERE until balancing moves it.
-    CmiSetInfo(msg, infofn);
-    pushSeed(static_cast<char *>(msg), true);
-    ++statSeedsLocal;
-    return;
-  }
-  // Explicit destination: same as the rand strategy.
-  int len, queueing, priobits;
-  unsigned int *prioptr;
-  CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(infofn);
-  CldPackFn pfn;
-  if (pe == CmiMyPe() && !CmiImmIsRunning()) {
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    CsdEnqueueGeneral(msg, queueing, priobits, prioptr);
-  } else {
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    if (pfn && CmiNodeOf(pe) != CmiMyNode()) {
-      pfn(&msg);
-      ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    }
-    CldSwitchHandler((char *)msg, CpvAccess(CldHandlerIndex));
-    CmiSetInfo(msg, infofn);
-    if (pe == CLD_BROADCAST) {
-      CmiSyncBroadcastAndFree(len, msg);
-    } else if (pe == CLD_BROADCAST_ALL) {
-      CmiSyncBroadcastAllAndFree(len, msg);
-    } else {
-      CmiSyncSendAndFree(pe, len, msg);
-    }
-  }
-}
-
-void CldNodeEnqueue(int node, void *msg, int infofn) {
-  int len, queueing, priobits;
-  unsigned int *prioptr;
-  CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(infofn);
-  CldPackFn pfn;
-  if (node == CLD_ANYWHERE) {
-    // Treat node-anywhere as PE-anywhere: keep it in the local deque.
-    CldEnqueue(CLD_ANYWHERE, msg, infofn);
-    return;
-  }
-  if (node == CmiMyNode() && !CmiImmIsRunning()) {
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    CsdNodeEnqueueGeneral(msg, queueing, priobits, prioptr);
-  } else {
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    if (pfn) {
-      pfn(&msg);
-      ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-    }
-    CldSwitchHandler((char *)msg, CldNodeHandlerIndex);
-    CmiSetInfo(msg, infofn);
-    if (node == CLD_BROADCAST) {
-      CmiSyncNodeBroadcastAndFree(len, msg);
-    } else if (node == CLD_BROADCAST_ALL) {
-      CmiSyncNodeBroadcastAllAndFree(len, msg);
-    } else
-      CmiSyncNodeSendAndFree(node, len, msg);
-  }
-}
-
-// Group/multicast/within-node variants: same as cldb.rand.
-void CldEnqueueGroup(CmiGroup grp, void *msg, int infofn) {
-  int len, queueing, priobits;
-  unsigned int *prioptr;
-  CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(infofn);
-  CldPackFn pfn;
-  ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-  if (pfn) {
-    pfn(&msg);
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-  }
-  CldSwitchHandler((char *)msg, CpvAccess(CldHandlerIndex));
+void CldPlaceSeed(void *msg, int infofn) {
   CmiSetInfo(msg, infofn);
-  CmiSyncMulticastAndFree(grp, len, msg);
+  pushSeed(static_cast<char *>(msg), true);
+  ++statSeedsLocal;
 }
 
-void CldEnqueueWithinNode(void *msg, int infofn) {
-  int len, queueing, priobits;
-  unsigned int *prioptr;
-  CldPackFn pfn;
-  CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(infofn);
-  ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-  if (pfn && !CmiMsgIsNokeep(msg)) {
-    pfn(&msg);
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-  }
-  CldSwitchHandler((char *)msg, CpvAccess(CldHandlerIndex));
-  CmiSetInfo(msg, infofn);
-  CmiWithinNodeBroadcast(len, (char *)msg);
-}
-
-void CldEnqueueMulti(int npes, const int *pes, void *msg, int infofn) {
-  int len, queueing, priobits;
-  unsigned int *prioptr;
-  CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(infofn);
-  CldPackFn pfn;
-  ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-  if (pfn) {
-    pfn(&msg);
-    ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
-  }
-  CldSwitchHandler((char *)msg, CpvAccess(CldHandlerIndex));
-  CmiSetInfo(msg, infofn);
-  CmiSyncListSendAndFree(npes, pes, len, msg);
-}
+// Any PE of any process will do, so also any PE.
+void CldPlaceNodeSeed(void *msg, int infofn) { CldPlaceSeed(msg, infofn); }
 
 // ---------------------------------------------------------------------------
 // Init / exit
@@ -520,36 +341,32 @@ void CldEnqueueMulti(int npes, const int *pes, void *msg, int infofn) {
 
 static void parseOptions(char **argv) {
   CmiGetArgIntDesc(argv, "+cldC", &cldC,
-                   "seed balancer: neighbors per PE, an even number");
+                   "seed balancer: neighbors per PE, an even number from 4");
   CmiGetArgIntDesc(argv, "+cldStatusDelta", &statusDelta,
                    "seed balancer: load change that is worth a status message");
   int us = 0;
   CmiGetArgIntDesc(argv, "+cldStatusInterval", &us,
                    "seed balancer: least time between two status messages to "
-                   "a neighbor, in microseconds (default 0: no limit)");
+                   "a neighbor, in microseconds, except that becoming empty "
+                   "is told at once (default 0: no limit)");
   statusInterval = us * 1e-6;
   CmiGetArgIntDesc(argv, "+cldBatchMax", &batchMax,
                    "seed balancer: most seeds in one message");
   CmiGetArgIntDesc(argv, "+cldSeedWeight", &seedWeight,
                    "seed balancer: weight of the seed queue in the scheduler's "
-                   "slot table (the PE's message queue has 16)");
+                   "slot table");
   CmiGetArgIntDesc(argv, "+cldBalancePeriod", &balancePeriod,
                    "seed balancer: check the balance once per this many seeds");
   seedStats = CmiGetArgFlagDesc(argv, "+cldSeedStats",
                                 "seed balancer: print counts per PE at exit");
-  // for experiments
-  noBatch = CmiGetArgFlagDesc(argv, "+cldNoBatch",
-                              "seed balancer: one message per exported seed");
-  copyAtDest = CmiGetArgFlagDesc(argv, "+cldCopyAtDest",
-                                 "seed balancer: copy seeds out of every batch");
-  zcRemote = CmiGetArgFlagDesc(argv, "+cldZCRemote",
-                               "seed balancer: never copy seeds out of a batch");
   importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",
                                 "seed balancer: run the seeds a PE was sent "
                                 "before its own");
-  if (cldC < 2 || cldC % 2 || statusDelta < 1 || us < 0 || batchMax < 1 ||
+  // With 2 neighbors the graph is a set of rings, most often more than one, and
+  // seeds would not leave the ring they are created in.
+  if (cldC < 4 || cldC % 2 || statusDelta < 1 || us < 0 || batchMax < 1 ||
       seedWeight < 1 || balancePeriod < 1)
-    CmiAbort("Seed balancer: +cldC must be even and at least 2, "
+    CmiAbort("Seed balancer: +cldC must be even and at least 4, "
              "+cldStatusInterval at least 0, and +cldStatusDelta, "
              "+cldBatchMax, +cldSeedWeight and +cldBalancePeriod at least 1\n");
 }
@@ -565,8 +382,11 @@ static void findNeighbors() {
       if (p != me)
         nbrs.push_back(p);
   } else {
-    RegularGraph g(N, cldC, GRAPH_SEED);
+    RegularGraph g(N, cldC, CLD_GRAPH_SEED);
     nbrs = g.neighbors(me);
+    for (size_t i = 0; i < nbrs.size(); ++i)
+      if (nbrs[i] == me || nbrIndexOf(nbrs[i]) != (int)i)
+        CmiAbort("Seed balancer: no graph for %d PEs and +cldC %d\n", N, cldC);
   }
   nbrLoad.assign(nbrs.size(), 0);
   lastSent.assign(nbrs.size(), 0);
@@ -578,15 +398,10 @@ static void findNeighbors() {
 void CldRescale() { findNeighbors(); }
 
 void CldModuleInit(char **argv) {
-  CpvInitialize(int, CldHandlerIndex);
-  CpvAccess(CldHandlerIndex) = CmiRegisterHandler((CmiHandler)CldHandler);
-  CldNodeHandlerIndex = CmiRegisterHandler((CmiHandler)CldNodeHandler);
+  CldModuleGeneralInit(argv);
   CldSeedBatchHandlerIndex =
       CmiRegisterHandler((CmiHandler)CldSeedBatchHandler);
   CldStatusHandlerIndex = CmiRegisterHandler((CmiHandler)CldStatusHandler);
-  CldRelocatedMessages = 0;
-  CldLoadBalanceMessages = 0;
-  CldMessageChunks = 0;
 
   parseOptions(argv);
   findNeighbors();
@@ -596,8 +411,6 @@ void CldModuleInit(char **argv) {
               "balancePeriod %d\n",
               (int)nbrs.size(), statusDelta, statusInterval * 1e6, batchMax,
               seedWeight, balancePeriod);
-
-  CldModuleGeneralInit(argv);
 }
 
 // Called by every PE at the start of ConverseExit. Over all PEs, exported /

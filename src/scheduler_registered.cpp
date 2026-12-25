@@ -69,7 +69,7 @@ bool pollThreadPrioQueue() { return runTaken(CmiTakeThreadPrioQueue()); }
 static thread_local int t_nodeStreak = 0;
 static bool pollNodeQueuesFirst() {
   if (t_nodeStreak >= node_queue_max &&
-      !QueueEmpty(CpvAccess(CsdSchedQueue))) {
+      (!QueueEmpty(CpvAccess(CsdSchedQueue)) || CldSeedCount() > 0)) {
     t_nodeStreak = 0; // local work's turn
     return false;
   }
