@@ -5,6 +5,7 @@
 #include "queue.h"
 #include "taskqueue.h"
 #include "scheduler.h"
+#include "cldb.h"
 
 #include <cerrno>
 #include <chrono>
@@ -205,7 +206,6 @@ bool _Cmi_rescalable = false;
 void (*CmiTraceFn)(char **argv) = nullptr;
 void (*CmiIsomallocInitFn)(char **argv) = nullptr;
 
-void CldModuleInit(char **);
 
 // PE LOCALS that need global access sometimes
 static ConverseQueue<void *> **Cmi_queues; // array of queue pointers
@@ -347,9 +347,11 @@ void converseRunPe(int rank, int everReturn) {
   CmiTaskQueueInit();
   #endif
 
+  // before the slot table is built: the seed balancer may ask for a slot
+  CldModuleInit(CmiMyArgv);
+
   CmiQueueRegisterInitThread();
 
-  CldModuleInit(CmiMyArgv);
   CfutureModuleInit();
   // registers handlers, so at the same place on every PE of every process
   CmiRegionPeInit();
@@ -548,6 +550,7 @@ void ConverseExit(int exitcode)
              "run, or withdraw the request first.\n");
   _Cmi_exitStarted.store(true, std::memory_order_relaxed);
 #endif
+  CldCallback();
   // increment number of PEs ready for exit
   std::atomic_fetch_add_explicit(&numPEsReadyForExit, 1, std::memory_order_release);
   // we need everyone to spin unlike old converse to be able to exit threads
@@ -1162,6 +1165,7 @@ static void converseResumePe(int rank) {
   char **argv = CmiCopyArgs(Cmi_startArgv[rank]);
   Cmi_passArgv[rank] = argv;
   _Cmi_startFnReturned = false;
+  CldRescale();
   CmiNodeBarrier();
 
   Cmi_startfn(CmiGetArgc(argv), argv);

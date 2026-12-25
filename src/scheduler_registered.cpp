@@ -131,6 +131,9 @@ bool pollProgress()
 bool pollTaskQueue() { return runTaken(CmiTakeTaskQueue()); }
 #endif
 
+//poll the seed balancer's queue
+static bool pollSeeds() { return runTaken(CldTakeSeed()); }
+
 //called per PE, builds that PE's slot table
 void CmiQueueRegisterInitThread() {
   //+old-scheduler and +randomized_msgq poll queues directly
@@ -143,6 +146,8 @@ void CmiQueueRegisterInitThread() {
 #if CMK_TASKQUEUE
   handlers.push_back(std::make_pair(pollTaskQueue, 1));
 #endif
+  if (CldSeedPollWeight() > 0)
+    handlers.push_back(std::make_pair(pollSeeds, (unsigned)CldSeedPollWeight()));
   add_list_of_handlers(handlers);
 }
 

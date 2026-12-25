@@ -147,3 +147,8 @@ void CldModuleInit(char **argv) {
 }
 
 void CldCallback(void) {}
+
+// No queue of its own: seeds go to the scheduler's queues.
+void *CldTakeSeed() { return nullptr; }
+int CldSeedPollWeight() { return 0; }
+void CldRescale() {}
