@@ -144,7 +144,7 @@ static void CmiRestoreInitThreadMask() {}
 
 CsvDeclare(CmiNodeLock, CsdNodeQueueLock);
 // CmiWallTimer's clock: std::chrono::steady_clock, as in classic Converse
-// (hrctimer.C). A platform with a cheaper or global counter replaces CmiClock.
+// (hrctimer.C).
 using CmiClock = std::chrono::steady_clock;
 static CmiClock::time_point Cmi_startPoint;
 CmiSpanningTreeInfo *_topoTree = NULL;
