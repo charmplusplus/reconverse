@@ -115,8 +115,16 @@ static int nbrIndexOf(int pe) {
   return -1;
 }
 
-static void pushSeed(char *msg) {
-  seedDeque.push_back(msg);
+// A seed from a neighbor goes to the bottom, so the PE first finishes the
+// subtree it is in. On top, each import would leave one more unfinished subtree
+// waiting below it, and the deque would grow with the number of imports.
+static thread_local bool importTop = false; // +cldImportTop
+
+static void pushSeed(char *msg, bool top) {
+  if (top)
+    seedDeque.push_back(msg);
+  else
+    seedDeque.push_front(msg);
   if (seedDeque.size() > statMaxLoad)
     statMaxLoad = seedDeque.size();
   balanceDue = true;
@@ -345,7 +353,7 @@ static void CldSeedBatchHandler(void *vmsg) {
       CmiChunkHeader *h = (CmiChunkHeader *)p;
       char *seed = (char *)CmiAlloc(h->size);
       std::memcpy(seed, p + sizeof(CmiChunkHeader), h->size);
-      pushSeed(seed);
+      pushSeed(seed, importTop);
       p += sizeof(CmiChunkHeader) + CLD_ALIGN_CHUNK(h->size);
     }
     statSeedsImported += batch->count;
@@ -363,7 +371,7 @@ static void CldSeedBatchHandler(void *vmsg) {
   for (int k = 0; k < batch->count; ++k) {
     CmiChunkHeader *h = (CmiChunkHeader *)p;
     char *seed = p + sizeof(CmiChunkHeader);
-    pushSeed(seed); // on top: run next
+    pushSeed(seed, importTop);
     p += sizeof(CmiChunkHeader) + CLD_ALIGN_CHUNK(h->size);
   }
   statSeedsImported += batch->count;
@@ -400,7 +408,7 @@ void CldEnqueue(int pe, void *msg, int infofn) {
   if (pe == CLD_ANYWHERE) {
     // The whole point: a new seed stays HERE until balancing moves it.
     CmiSetInfo(msg, infofn);
-    pushSeed(static_cast<char *>(msg));
+    pushSeed(static_cast<char *>(msg), true);
     ++statSeedsLocal;
     return;
   }
@@ -536,6 +544,9 @@ static void parseOptions(char **argv) {
                                  "seed balancer: copy seeds out of every batch");
   zcRemote = CmiGetArgFlagDesc(argv, "+cldZCRemote",
                                "seed balancer: never copy seeds out of a batch");
+  importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",
+                                "seed balancer: run the seeds a PE was sent "
+                                "before its own");
   if (cldC < 2 || cldC % 2 || statusDelta < 1 || us < 0 || batchMax < 1 ||
       seedWeight < 1 || balancePeriod < 1)
     CmiAbort("Seed balancer: +cldC must be even and at least 2, "
