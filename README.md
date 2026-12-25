@@ -963,10 +963,9 @@ Built with `-DRECONVERSE_SHRINK_EXPAND=ON`, a program can rescale its job
 while it runs, without restarting its processes. Every PE leaves the
 scheduler at a moment called the rescale point, and every process then runs
 initialization a second time (the survivor pass). This is the Converse part
-of Charm++'s no-restart shrink/expand. This version carries out only the
-no-op rescale, in which every process stays. Rescales that remove or add
-processes (through `charm_coordinator`) will use the same rescale point. How
-the rescale point works inside is described in
+of Charm++'s no-restart shrink/expand. A rescale keeps every process (the
+no-op) or removes some of them; this version cannot add processes. How the
+rescale point works inside is described in
 [doc/internals/rescale.md](doc/internals/rescale.md).
 
 ### Starting and rescaling
@@ -978,7 +977,9 @@ refused at startup with exit status 1.
 To rescale:
 
 1. Every process calls `CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes())`
-   and then `CmiSetRescalePending(1)`.
+   for the no-op, or `CmiRescaleRequest(stays, CmiNumNodes(), n)` to remove
+   processes (see [Removing processes](#removing-processes)), with the same
+   arguments everywhere, and then `CmiSetRescalePending(1)`.
 2. Every PE calls `ConverseCleanup()` from a handler on its main thread, not
    from a user-level thread or a Ccd callback (`CcdCallOnCondition`,
    `CcdCallFnAfter`, a periodic one), and only after the current pass's start
@@ -1011,12 +1012,52 @@ destructors do not run, so the handler must not hold, for example, a
    or calls `ConverseCleanup` again at a later point.
 3. It checks the layer above's check, if one is set (see below). If it
    fails, the rescale is postponed in the same way, and the warning names
-   the entry.
-4. It does not return. Every process jumps back into
+   the entry. If processes are to leave, a message in any scheduler queue
+   of the job postpones the rescale too.
+4. It does not return. Every process that stays jumps back into
    `ConverseInitRescalable`, which calls the hook set with
    `CmiSetRescaleResumeHook` and then `ConverseInit` again. PE 0 prints
    `Reconverse> Rescale N: the job was quiet after ...` and
    `Reconverse> Rescale N: continuing with ...`.
+
+### Removing processes
+
+```c
+void CmiRescaleRequest(const char *availVector, int numOldNodes,
+                       int targetNumNodes);
+const char *CmiRescaleMembershipRefusal(void);
+int CmiRescaleMembershipChanged(void);
+int CmiRescaleNewNode(int oldNode);
+```
+
+`availVector` has one byte per process, nonzero for a process that stays
+(`NULL`: all do), and `targetNumNodes` is the number that stay. Process 0
+must stay. With `n` processes afterwards, a process numbered below `n` keeps
+its number, and the others that stay take, in order, the numbers of those
+that leave: when 1 and 3 of 4 leave, 2 becomes 1. After the rescale,
+`CmiRescaleNewNode(old)` gives the new number of the process that was `old`
+(-1 if it left), and `CmiRescaleMembershipChanged()` is nonzero if the last
+rescale removed processes.
+
+A process that leaves loses its Converse state and everything the program
+kept in it. `ConverseInitRescalable` returns in it, usually to `main`, which
+ends the process; the exit hook (`CmiSetExitHook`) is not called there. The
+process has left the job and must not call Converse again. In the others
+the PE and process numbers can change, so a program that keeps such numbers
+translates them with `CmiRescaleNewNode`.
+
+A message in a scheduler queue postpones a rescale that removes processes,
+so the program reaches the rescale point when every message has been
+handled.
+
+`CmiRescaleMembershipRefusal()` returns `NULL` when the run can remove
+processes, and otherwise the reason: one of `CmiRescaleRefusal()` (below), a
+run of one process, or a communication backend that cannot change the set of
+processes. It needs LCI with its libfabric (OFI) backend, which
+`LCI_ATTR_BACKEND=ofi` selects where LCI's default is another one, a
+provider whose completion data holds 8 bytes, and an LCI that has
+`reconfigure_peers`. `CmiRescaleRequest` aborts with this reason, when
+process 0 is to leave, and when the target is not the number that stay.
 
 ### A check of the layer above
 
@@ -1034,7 +1075,7 @@ Each of the `n` entries is `CMI_RESCALE_POINT_OPEN`, one long that must sum
 to zero over the job (something still open), or `CMI_RESCALE_POINT_PAIR`,
 two longs, "sent" then "done", whose sums over the job must be equal. In
 each flush round of the rescale point, `fn` fills the longs in the order of
-the entries, at most `CMI_RESCALE_POINT_MAX` (8). They are summed in the
+the entries, at most `CMI_RESCALE_POINT_MAX` (16). They are summed in the
 same allreduce as Converse's own counts. If, once the messages are quiet,
 an OPEN sum is not zero or a PAIR's sums differ, `ConverseCleanup` returns
 `CMI_RESCALE_POSTPONED` on every PE, and PE 0 prints
@@ -1091,7 +1132,8 @@ Code above Converse must:
 - not reach the rescale point while the topology gather of
   `CmiInitCPUTopology`, a one-sided transfer, or a send on a persistent
   channel (`CmiUsePersistentHandle`) is in progress. The rescale point does
-  not detect these. `CmiPersistentHandleCount()` (`persistent.h`) returns
+  not detect these, and when processes leave the data can be lost.
+  `CmiPersistentHandleCount()` (`persistent.h`) returns
   the number of persistent channel ends on the calling PE: its send ends, and
   the receive ends whose buffers it holds (a channel from
   `CmiCreatePersistent` to a PE of the same node has none). Every live
@@ -1150,7 +1192,8 @@ with the same reason when it is not `NULL`.
 with and without a reduction open at the rescale point, with a check of the
 layer above that postpones each rescale twice (`-pointcheck`), with
 survivors that keep their registrations (`-keep`), and checks the refusals
-and `CmiRescaleRefusal()`.
+and `CmiRescaleRefusal()`. `tests/rescale_shrink` removes the last process,
+an interior one, two at once, and one at a time until one is left.
 
 ## Example Steps to Build and Run Reconverse
 
