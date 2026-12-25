@@ -151,13 +151,22 @@ struct ccd_cond_callbacks {
 };
 
 /***/
-thread_local static struct ccd_cond_callbacks conds;
+// Allocated apart: the lists take 22 KB, and per-thread storage of a library
+// that a program opens at run time (dlopen) is fast only while it is small.
+// One table per PE, kept for the PE's life.
+static ccd_cond_callbacks &condLists() {
+  thread_local static ccd_cond_callbacks *lists = nullptr;
+  if (CMI_UNLIKELY(lists == nullptr)) lists = new ccd_cond_callbacks;
+  return *lists;
+}
 
 /**
  * List of periodic callbacks maintained by the scheduler
  */
 // Default resolution of .005 seconds aka 5 milliseconds
 #define CCD_DEFAULT_RESOLUTION 5.0e-3
+// lastCheck after CcdCallBacksReset: the next check leaves nSkip as it is
+#define CCD_NO_LAST_CHECK (-1.0)
 
 struct ccd_periodic_callbacks {
   double lastCheck; /*Time of last check*/
@@ -249,7 +258,7 @@ void CcdModuleInit() {
  * condition is raised the next time
  */
 int CcdCallOnCondition(int condnum, CcdCondFn fnp, void *arg) {
-  return append_elem(conds.condcb[condnum], condnum, fnp, arg);
+  return append_elem(condLists().condcb[condnum], condnum, fnp, arg);
 }
 
 /**
@@ -257,7 +266,7 @@ int CcdCallOnCondition(int condnum, CcdCondFn fnp, void *arg) {
  * condition is raised
  */
 int CcdCallOnConditionKeep(int condnum, CcdCondFn fnp, void *arg) {
-  return append_elem(conds.condcb_keep[condnum], condnum, fnp, arg);
+  return append_elem(condLists().condcb_keep[condnum], condnum, fnp, arg);
 }
 
 /**
@@ -265,7 +274,7 @@ int CcdCallOnConditionKeep(int condnum, CcdCondFn fnp, void *arg) {
  * CcdCallOnCondition returned
  */
 void CcdCancelCallOnCondition(int condnum, int handle) {
-  remove_elem(conds.condcb[condnum], condnum, handle);
+  remove_elem(condLists().condcb[condnum], condnum, handle);
 }
 
 /**
@@ -273,7 +282,7 @@ void CcdCancelCallOnCondition(int condnum, int handle) {
  * CcdCallOnConditionKeep returned
  */
 void CcdCancelCallOnConditionKeep(int condnum, int handle) {
-  remove_elem(conds.condcb_keep[condnum], condnum, handle);
+  remove_elem(condLists().condcb_keep[condnum], condnum, handle);
 }
 
 /**
@@ -303,6 +312,7 @@ void CcdCallFnAfter(CcdVoidFn fnp, void *arg, double deltaT) {
  */
 void CcdRaiseCondition(int condnum) {
   ccd_callback_depth++;
+  ccd_cond_callbacks &conds = condLists();
   call_cblist_remove(conds.condcb[condnum], condnum);
   call_cblist_keep(conds.condcb_keep[condnum]);
   ccd_callback_depth--;
@@ -326,7 +336,7 @@ void CcdCallBacks(void) {
      exists, which is what CsdPeriodic()'s second guard exists to prevent. */
   unsigned int nSkip = o->nSkip;
   double elapsed = curWallTime - o->lastCheck;
-  if (elapsed > 0.0) {
+  if (o->lastCheck != CCD_NO_LAST_CHECK && elapsed > 0.0) {
     nSkip = (unsigned int)(nSkip * fmax(0.5, fmin(2.0, o->resolution / elapsed)));
   }
 #define minSkip 1u
@@ -362,5 +372,6 @@ void CcdCallBacksReset(void *ignored) {
      count learned under the old conditions is stale -- check again next
      iteration rather than coasting on it. */
   _ccd_numchecks = o->nSkip = 1;
-  o->lastCheck = CmiWallTimer();
+  o->lastCheck = CCD_NO_LAST_CHECK; // no clock read: a PE that exchanges
+                                    // messages changes state at every one
 }
