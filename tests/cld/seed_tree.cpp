@@ -135,8 +135,7 @@ static void report_handler(void *vmsg) {
       CmiAbort("seed_tree: node %d ran %d times", id, counts[id]);
   if (total != nodes)
     CmiAbort("seed_tree: %ld nodes ran, expected %d", total, nodes);
-  if (CmiNumPes() > 1 && strcmp(CldGetStrategy(), "none") != 0 &&
-      elsewhere == 0)
+  if (CmiNumPes() > 1 && elsewhere == 0)
     CmiAbort("seed_tree: every node ran on PE 0");
   CmiPrintf("seed_tree: ok, strategy %s, %d nodes, %ld ran off PE 0\n",
             CldGetStrategy(), nodes, elsewhere);
