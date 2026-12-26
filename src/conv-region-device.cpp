@@ -148,8 +148,8 @@ const CmiDeviceOps *needDeviceOps(const char *call) {
   return ops;
 }
 
-int deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
-                const DeviceCopy &c) {
+void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
+                 const DeviceCopy &c) {
   qdCount(1, 0); // the batch entry, processed at the batch's completion
   const CmiDeviceOps *ops = deviceOps();
   // called for 0 bytes too: the table returns the stream's device
@@ -174,20 +174,19 @@ int deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
   }
   t_open->copies.push_back(c);
   if (t_open->copies.size() >= kBatchMax) closeBatch(ops);
-  return dev;
 }
 
 } // namespace cmi_region
 
-int CmiDeviceCopyNotify(void *dst, const void *src, size_t n, void *stream,
-                        void (*fn)(void *), void *arg) {
+void CmiDeviceCopyNotify(void *dst, const void *src, size_t n, void *stream,
+                         void (*fn)(void *), void *arg) {
   needDeviceOps("CmiDeviceCopyNotify");
   if (fn == nullptr) CmiAbort("CmiDeviceCopyNotify: fn is NULL\n");
   DeviceCopy c{};
   c.kind = kNotify;
   c.net = arg;
   c.notify = fn;
-  return deviceIssue(dst, src, n, stream, c);
+  deviceIssue(dst, src, n, stream, c);
 }
 
 // ---------------------------------------------------------------------------

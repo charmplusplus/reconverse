@@ -293,9 +293,9 @@ const CmiDeviceOps *needDeviceOps(const char *call);
 // Issues the copy on stream (aborts if it fails) and adds c to this PE's
 // batch on stream and the stream's device, counted as created for QD (the
 // batch's completion processes it); a batch on another stream or device,
-// and one of 256, gets its completion recorded. Returns the stream's device.
-int deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
-                const DeviceCopy &c);
+// and one of 256, gets its completion recorded.
+void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
+                 const DeviceCopy &c);
 // conv-region.cpp: an entry of a kind other than kDeviceCopy, whose stream's
 // work has completed: issues a network transfer, sends a staged transfer's
 // message, ends a staged transfer's copy, or runs a kNotify entry's function.

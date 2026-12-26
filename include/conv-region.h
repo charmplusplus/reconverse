@@ -906,16 +906,18 @@ int CmiRegionDeviceIpcMappings(void);
 
    CmiDeviceCopyNotify issues copyAsync(dst, src, n, stream), after the work
    queued on stream, as an entry of the calling PE's device batch (see
-   "Device memory" above), and returns the stream's device. fn(arg) runs on
-   the calling PE, from its scheduler, at that batch's completion: once the
-   copy and the work queued on stream before it have completed. It may run
+   "Device memory" above). fn(arg) runs on the calling PE, from its
+   scheduler, at that batch's completion: once the copy and the work queued
+   on stream before it have completed. The batch's completion is recorded at
+   the PE's next scheduler pass, so it also waits for work queued on stream
+   after the call until then. It may run
    inside a call of the table's poll by the layer above, so it must not wait
    for another device completion. n may be 0: fn then runs once the
    stream's queued work has completed. Quiescence detection counts the entry
    from the call until fn has returned. It aborts if no device operations
    are installed, if fn is NULL, or if the copy cannot be issued. */
-int CmiDeviceCopyNotify(void *dst, const void *src, size_t n, void *stream,
-                        void (*fn)(void *), void *arg);
+void CmiDeviceCopyNotify(void *dst, const void *src, size_t n, void *stream,
+                         void (*fn)(void *), void *arg);
 /* The process's pinned buffers, the ones staged transfers use: at least n
    bytes of the table's allocPinned memory, which copyAsync reads and writes
    asynchronously on a stream of any device of the process. Give each back

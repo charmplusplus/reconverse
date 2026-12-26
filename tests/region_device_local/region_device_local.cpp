@@ -1582,7 +1582,6 @@ void opsChange() {
 // ---------------------------------------------------------------- notify
 namespace notify {
 thread_local void *S, *T, *mem, *pin;
-thread_local int devS, devT;
 thread_local std::vector<int> ran; // the tags of the functions run, in order
 void ranFn(void *arg) {
   int tag = (int)(intptr_t)arg;
@@ -1603,10 +1602,9 @@ void on(Msg *m) {
     for (int i = 0; i < kPiece; i++) ((unsigned char *)pin)[i] = pat(5, 0, i);
     t_batchCalls.clear();
     t_hold = true;
-    devS = CmiDeviceCopyNotify(mem, pin, kPiece, S, ranFn, (void *)1);
+    CmiDeviceCopyNotify(mem, pin, kPiece, S, ranFn, (void *)1);
     CmiDeviceCopyNotify(nullptr, nullptr, 0, S, ranFn, (void *)2);
-    devT = CmiDeviceCopyNotify(nullptr, nullptr, 0, T, ranFn, (void *)3);
-    if (devS != 0 || devT != 0) fail("devices %d and %d, expected 0", devS, devT);
+    CmiDeviceCopyNotify(nullptr, nullptr, 0, T, ranFn, (void *)3);
     sendMsg(CmiMyPe(), OP_NEXT);
     break;
   case OP_NEXT: // the scheduler has recorded T's batch since
