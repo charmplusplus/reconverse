@@ -64,6 +64,7 @@ In the output of `+cldSeedStats`, the sum of *exported* over the sum of *created
 
 - Priorities are ignored: a PE takes its seeds in deque order.
 - The load is the number of seeds that wait. A chare that has been constructed no longer counts, so chares with short constructors that do their work later can gather on few PEs. `rand` spreads those better: on the same two nodes, with 8 chares per PE that each live for 10 steps of 1 ms (`seedLoop 8 1000 10`), the busiest PE got about 100 chares, against about 45 with `rand`.
+- Ordinary messages that wait do not count as load either. A PE with many of them and no seeds reports 0 and is sent more seeds. This includes a chare whose constructor sends the chare a message that does the work: PEs run constructors, look idle, and get more.
 - Nothing takes a seed back. A seed that a PE holds waits while that PE runs a long entry method, even if other PEs are idle; the PE sends seeds away only between entry methods. With `rand`, a seed for the same process waits in the node queue, which any PE of the process takes from.
 - A PE sends seeds only between entry methods, at most `+cldBatchMax` per neighbor each time. If one entry method creates all the work of a large job, the seeds spread slowly.
 - Placement depends on timing. A Charm++ run recorded with `+record` may not replay if it creates chares on `CK_PE_ANY`.

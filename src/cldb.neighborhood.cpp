@@ -418,6 +418,7 @@ static void findNeighbors() {
   lastSent.assign(nbrs.size(), 0);
   lastSentTime.assign(nbrs.size(), 0.0);
   nbrReported.assign(nbrs.size(), 0);
+  lastNumber = 0; // the neighbors forget it too; pass tells old reports apart
   nextNbr = 0;
   balanceDue = true;
 }
