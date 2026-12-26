@@ -322,9 +322,10 @@ void sendNotification(PersistentHandle destHandler, PersistentHandle srcHandler,
   CmiSyncSendAndFreeNoPersistent(destPE, msgSize, msg);
 }
 
-/* Local completion of a put: the payload has left our buffer, so tell the
-   receiver it can pick the message up. This may run on any thread that drives
-   the backend, so it only uses the values captured in the context. */
+/* Completion of a put: the payload is in the receiver's buffer
+   (comm_backend::issueRput), so tell the receiver it can pick the message up.
+   This may run on any thread that drives the backend, so it only uses the
+   values captured in the context. */
 void persistentPutDone(comm_backend::Status status) {
   auto *ctx = (PutContext *)status.user_context;
   sendNotification(ctx->destHandler, ctx->srcHandler, ctx->destPE, ctx->srcPE,
@@ -348,8 +349,8 @@ void writeToBuffer(PersistentSendsTable *slot, int bufIndex, int size,
   if (slot->useRdma && !CmiIpcReaches(slot->destNode)) {
     auto *ctx = new PutContext{slot->destHandle, slot, slot->destPE, CmiMyPe(),
                                bufIndex,         size, msg};
-    /* The notification is only sent once this put completes locally, which is
-       what orders it behind the data on the wire. */
+    /* The notification is only sent once this put completes, after the data
+       is in the receive buffer, which orders it behind the data. */
     comm_backend::issueRput(slot->destNodeGlobal, msg, size, MRFIELD(msg),
                             (uintptr_t)buf.disp, buf.rmr, persistentPutDone,
                             ctx);

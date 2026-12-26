@@ -232,6 +232,9 @@ private:
   // them at exit
   size_t m_everQueued = 0, m_everQueuedBytes = 0, m_maxQueued = 0;
   bool m_sendStats = false;
+  // With +lci_send_stats: puts LCI took, and those it completed in the post
+  // call; printed at exit
+  std::atomic<uint64_t> m_putsTaken{0}, m_putsDoneInPost{0};
   // +lci_send_stats: CmiWallTimer() at the last periodic line
   double m_lastReport = 0;
   bool m_signalInstalled = false;  // SIGUSR2 handler, with +lci_send_stats

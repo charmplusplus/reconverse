@@ -795,15 +795,13 @@ void CommRputLocalHandler(comm_backend::Status status) {
   // the receiver's callback never runs.
   auto realFreeMe = ncpyOpInfo->freeMe;
   ncpyOpInfo->freeMe = CMK_DONT_FREE_NCPYOPINFO;
-  // Local completion of a put says the source buffer is free again, not that
-  // the bytes are visible at the destination. The destination's ack leaves
-  // this handler as an ordinary Converse message, and with +ipc a destination
-  // in a peer process on this host would receive it through the shared-memory
-  // pool, which does not wait for the network: the ack could overtake the
-  // data and the receiver's callback would run on a stale buffer. Keeping the
-  // ack on the backend puts it behind this completion, the same ordering the
-  // network path has always relied on (persist-comm.cpp writeToBuffer avoids
-  // the same race by not putting to a pool peer at all).
+  // The destination's ack leaves this handler as an ordinary Converse message.
+  // The backend runs this handler once the data is in the destination buffer
+  // (comm_backend::issueRput), so the ack cannot reach the destination before
+  // the data. With +ipc a destination in a peer process on this host would
+  // receive the ack through the shared-memory pool, which does not wait for
+  // the network; the ack is kept on the backend all the same
+  // (persist-comm.cpp writeToBuffer does not put to a pool peer at all).
   //
   // The scope covers the whole handler rather than one send because the ack
   // is raised by the upper layer, not from here: Charm++ reaches the

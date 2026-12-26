@@ -673,11 +673,17 @@ void CommBackendLCI::exit() {
     lci::free_device(&device);  // drains and completes what is still posted
   }
   m_devices.clear();
-  if (m_sendStats)
+  if (m_sendStats) {
     CmiError("Reconverse> LCI exit, process %d: %ld completions during the "
              "drain, %ld completions after the drain\n",
              me, detail::g_exit_drain.during.load(std::memory_order_relaxed),
              detail::g_exit_drain.after.load(std::memory_order_relaxed));
+    CmiError("Reconverse> LCI exit, process %d: %llu puts, %llu of them "
+             "completed in the post call\n", me,
+             (unsigned long long)m_putsTaken.load(std::memory_order_relaxed),
+             (unsigned long long)m_putsDoneInPost.load(
+                 std::memory_order_relaxed));
+  }
   lci::free_comp(&m_local_comp);
   lci::free_comp(&m_remote_comp);
   lci::free_comp(&m_emulated_signal_comp);
@@ -928,16 +934,24 @@ CommBackendLCI::PostResult CommBackendLCI::postOp(PendingOp &op) {
                  .user_context(args)();
     break;
   case PendingOp::PUT:
+    // network: completes once the data is delivered, never in this call
+    // (no inject); see doc/internals/comm-backend.md, "Completion of a put"
     status = lci::post_put_x(op.rank, buf, op.size, m_local_comp,
                              op.remote_disp, op.rmr)
                  .mr(mr)
                  .device(m_devices[op.dev])
+                 .comp_semantic(lci::comp_semantic_t::network)
                  .user_context(args)();
     break;
   }
   } catch (const std::runtime_error &e) {
     abortPostFailed(kKind[op.kind], buf, op.size, op.rank, e,
                     op.kind != PendingOp::AM);
+  }
+  if (m_sendStats && op.kind == PendingOp::PUT && !status.is_retry()) {
+    m_putsTaken.fetch_add(1, std::memory_order_relaxed);
+    if (status.is_done())
+      m_putsDoneInPost.fetch_add(1, std::memory_order_relaxed);
   }
   if (status.is_posted()) return PostResult::posted;  // the callback frees args
   if (rdv) detail::rdvInflightSub(op.rank);

@@ -1,6 +1,7 @@
 # The communication backend
 
-Only startup, locked memory and the layout of message memory are written so far.
+Only startup, locked memory, the layout of message memory and the completion
+of a put are written so far.
 
 ## Startup
 
@@ -158,3 +159,48 @@ Not aligned: a shared-memory IPC block's data is at block +
 `sizeof(CmiIpcBlock)` + `sizeof(CmiChunkHeader)` (80 bytes), and blocks are
 16-byte aligned in the segment ([Shared-memory IPC](shared-memory-ipc.md));
 the processor copies into them, not a NIC.
+
+## Completion of a put
+
+The code is `CommBackendLCI::postOp` (a `PendingOp::PUT`) and
+`CommBackendLCI::issueRputSignal` in `src/comm_backend/lci/comm_backend_lci.cpp`.
+
+`comm_backend::issueRput` runs its `localComp` once the data is in the target
+buffer. Its callers depend on that: `CommRputLocalHandler` (`src/conv-rdma.cpp`)
+raises the destination's acknowledgement from it, and `persistentPutDone`
+(`src/persist-comm.cpp`) sends the receiver its notification. Each is an
+ordinary message, and the network may deliver a message before a write that
+was posted earlier to the same process: libfabric's efa provider does not
+order a send after a write, and with `+lci_ndevices` above 1 the write and the
+message can leave on different devices.
+
+LCI reports a completion with one of two meanings (`comp_semantic`):
+`memory`, the default, once the source may be reused, and `network`, once the
+network operation has completed. LCI posts a write with `FI_DELIVERY_COMPLETE`
+(ofi), whose completion comes after the data is placed at the target, or
+signalled (ibv), whose completion follows the target's acknowledgement.
+Under `memory`, LCI injects a put of at most `max_inject_size` bytes (64 by
+default, `LCI_ATTR_MAX_INJECT_SIZE`, lowered to the provider's limit): the
+provider copies the source during the call, LCI returns `done`, and nothing
+waits for the write to be delivered. A message
+sent from `localComp` can then reach the target before the data. On EFA,
+`rdma_ping` read stale bytes after the acknowledgement for puts of 1, 7 and 63
+bytes, and never with `LCI_ATTR_MAX_INJECT_SIZE=0`.
+
+So `postOp` posts every put with `comp_semantic(network)`. LCI then neither
+injects it nor completes it in the call: a put that fits the inject size, or
+one without a registration that LCI copies into a packet, completes after
+delivery. A put with a registration of more than `max_inject_size` bytes is a
+zero-copy write, whose completion is the network's under either meaning.
+Messages (`issueAm`) keep the inject path, since their data travels in them.
+`CmiRdmaPutRaw` also goes through `issueRput`; it reports no completion.
+
+A put with signal is one operation where the provider has a write with
+immediate data: the target's completion is raised after the data is placed,
+so it may be injected (`memory`). Where LCI emulates it with a write and then
+a message, and with `+lci_put_signal_emulate`, the write is posted with
+`network` for the same reason (the comment at `issueRputSignal`).
+
+With `+lci_send_stats`, each process prints at exit how many puts LCI took
+and how many of them completed in the post call; the `rdma_ping-put-delivery`
+test checks that none did.
