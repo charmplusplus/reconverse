@@ -63,6 +63,22 @@ jobs:
       # CmiAttachmentInFlight; and a few device-region cases (the mock
       # operations), with the same-host IPC path. Only the four region test
       # programs are built.
+      # neighborhood, the default strategy, is tested above
+      - name: Random seed balancer
+        shell: bash
+        run: |
+            cmake \
+                -Bbuild-seedlb \
+                -GNinja \
+                -DCMAKE_BUILD_TYPE=Debug \
+                -DRECONVERSE_SEED_LB=rand \
+                -DRECONVERSE_AUTOFETCH_LCI2=ON \
+                -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
+                -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
+                .
+            cmake --build build-seedlb --target cld_test seed_tree seed_waves seed_graph
+            ctest --test-dir build-seedlb --extra-verbose --timeout 60 -R '^(cld|seed_)'
+
       - name: Region tests without error checking
         shell: bash
         run: |
