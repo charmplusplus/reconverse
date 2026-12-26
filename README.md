@@ -55,6 +55,16 @@ Some general options include:
   header reconverse puts in front of each message is unaffected. Startup prints
   `Reconverse> allocator: jemalloc` when this is on.
 
+* **`RECONVERSE_FAST_SHARED_TLS`** (`ON` by default; shared library on Linux only)
+  Compiles the shared library with initial-exec thread-local variables and
+  direct calls inside the library, which shortens every scheduler iteration. A
+  program that opens the library with `dlopen` (a Python or Julia binding) then
+  needs about 1 KB of the space glibc reserves for such libraries, about 1.6 KB
+  for the whole process. If other libraries have used it up, the load fails with
+  `cannot allocate memory in static TLS block`. Then start the program with
+  `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096` (glibc 2.32 or later), or
+  build with `-DRECONVERSE_FAST_SHARED_TLS=OFF`.
+
 * **`RECONVERSE_SHRINK_EXPAND`** (`OFF` by default; Charm++ passes it as `CMK_SHRINK_EXPAND`)
   Lets a program rescale its job without a restart (see
   [No-restart rescale](#no-restart-rescale-reconverse_shrink_expand)). Defines

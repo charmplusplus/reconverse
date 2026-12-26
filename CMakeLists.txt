@@ -255,6 +255,25 @@ set_target_properties(reconverse PROPERTIES CXX_STANDARD 17)
 # constexpr, std::atomic in the header); without this a consumer on Apple
 # clang is compiled as gnu++98 and the header fails.
 target_compile_features(reconverse PUBLIC cxx_std_17)
+
+# Every CpvAccess reads a thread-local pointer. In a shared library the default
+# TLS model makes that a call to __tls_get_addr, and the scheduler loop does
+# dozens per iteration. initial-exec makes it one load. A program that opens
+# the library with dlopen can use it too while the library's thread-local
+# storage is small (about 1 KB; glibc reserves about 1.6 KB, shared by all such
+# libraries of the process; see README.md).
+option(RECONVERSE_FAST_SHARED_TLS
+  "shared library: initial-exec thread-local variables and direct internal calls" ON)
+if(RECONVERSE_FAST_SHARED_TLS AND BUILD_SHARED_LIBS AND NOT MSVC AND NOT APPLE)
+  include(CheckCXXCompilerFlag)
+  foreach(_flag ftls-model=initial-exec fno-semantic-interposition)
+    string(MAKE_C_IDENTIFIER "RECONVERSE_HAS_${_flag}" _has)
+    check_cxx_compiler_flag(-${_flag} ${_has})
+    if(${_has})
+      target_compile_options(reconverse PRIVATE -${_flag})
+    endif()
+  endforeach()
+endif()
 add_subdirectory(include)
 add_subdirectory(src)
 if(TARGET Threads::Threads)

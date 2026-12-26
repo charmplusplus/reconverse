@@ -61,7 +61,9 @@ void CmiSchedulerSetIdle() {
   // if already idle, call still idle and (maybe) long idle
   else {
     CcdRaiseCondition(CcdPROCESSOR_STILL_IDLE);
-    if (CmiWallTimer() - CmiGetIdleTime() > 10.0) {
+    // the clock costs as much as the rest of an idle pass, so not every time
+    static thread_local unsigned t_stillIdle = 0;
+    if (++t_stillIdle % 64 == 0 && CmiWallTimer() - CmiGetIdleTime() > 10.0) {
       CcdRaiseCondition(CcdPROCESSOR_LONG_IDLE);
     }
   }

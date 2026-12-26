@@ -2,8 +2,9 @@
 //
 // Each pollable queue exposes a handler returning whether it did any work.
 // Handlers are spread across a fixed slot table (scheduler_registry.cpp)
-// according to a relative frequency, and the loop sweeps that table. Adding a
-// queue means registering a handler here rather than editing the loop.
+// according to a relative frequency. The table picks the handler that an
+// iteration calls first; if it finds nothing, each of them is called once.
+// Adding a queue means registering a handler here rather than editing the loop.
 //
 // Three ordering rules sit outside the table. Before everything, the urgent
 // queue (CmiSyncSendAndFreeUrgent) gives up
@@ -38,10 +39,12 @@
 // the randomized loop in scheduler_randomized.cpp (+randomized_msgq).
 
 #include "scheduler_take.h"
+#include <algorithm>
 
 extern std::vector<QueuePollHandler> g_handlers; //list of handlers
 extern Groups g_groups; //groups of handlers by index
 CpvExtern(QueuePollHandlerFn *, poll_handlers);
+CpvExtern(std::vector<QueuePollHandlerFn> *, poll_each);
 
 // Each handler is the source's take (scheduler_take.h) followed by running
 // the message.
@@ -112,48 +115,27 @@ static bool pollNodeQueuesFirst() {
   return false;
 }
 
-// Set once a sweep's progress poll has found nothing, and cleared at the
-// start of every sweep. pollProgress holds about 40 of the 64 slots, so a
-// sweep that finds no work used to poll the network that many times before
-// the loop could go idle. On some backends each poll is a system call (the
-// libfabric TCP provider's is a kevent), and everything that waits for the PE
-// to be idle -- quiescence detection, CcdPROCESSOR_*_IDLE callbacks -- waited
-// for a whole sweep of them: a QD round across two one-PE processes took
-// 10.6 ms instead of 0.4 ms on macOS. Now an iteration makes at most one
-// empty poll, idle or busy, which is the old scheduler's rate. (A busy
-// iteration used to poll every progress slot it crossed before reaching
-// work, about two at the default weight.)
-// The flag is not a completion fact: the LCI backend's progress() also returns
-// false to a thread that loses a device's trylock, so for the rest of that
-// sweep it can mean "another thread is polling this device". That is
-// harmless, since the winner delivers into this PE's thread queue, which every
-// iteration drains first. With +lci_poll_yields_to_mr it also returns false,
-// with no thread polling, while memory is registered on the device (after
-// 1 ms of this, one poll goes ahead and the wait starts over); the next sweep
-// polls again.
-static thread_local bool t_progressFoundNothing = false;
-
 // +backend_poll_thread k: only every k-th rank polls -- plus the first rank of
 // each communication device, which nothing else would progress (with k past
 // the ranks per device, devices went unpolled and the run hung). Decided once
 // per thread.
 static thread_local int t_pollsProgress = -1;
 
+// An iteration calls this at most once: on some backends an empty poll is a
+// system call (the libfabric TCP provider's is a kevent). progress() also
+// returns false while another thread polls the device (that thread delivers
+// into this PE's thread queue) and, with +lci_poll_yields_to_mr, while memory
+// is registered on it.
 bool pollProgress()
 {
-  if (t_progressFoundNothing) return false;
   if (t_pollsProgress < 0)
     t_pollsProgress = CmiMyRank() % backend_poll_thread == 0 ||
                       comm_backend::threadMustPoll();
-  //progress can deliver messages in the middle of a sweep; run them by the
-  //two rules at the top instead of after the local message the sweep would
-  //reach next
-  if (t_pollsProgress) {
-    if (comm_backend::progress())
-      return pollUrgentQueue() || pollConverseThreadQueue() ||
-             pollNodeQueuesFirst();
-    t_progressFoundNothing = true;
-  }
+  //run what progress delivered by the two rules at the top, not after the
+  //local message this iteration would reach next
+  if (t_pollsProgress && comm_backend::progress())
+    return pollUrgentQueue() || pollConverseThreadQueue() ||
+           pollNodeQueuesFirst();
   return false; //polling progress doesn't count
 }
 
@@ -166,34 +148,34 @@ static bool pollSource() {
   // a source that stays ready takes turns with the PE's own queue
   if (t_sourceRan && !QueueEmpty(CpvAccess(CsdSchedQueue))) return false;
   const PollSource source = t_source; // ready() may replace it
-  if (!sourceReady()) return false;
+  // ready() that removed the source shortened the list this iteration is going
+  // through: count that as work, so that the next one looks at every queue
+  if (!sourceReady()) return t_source.ready != source.ready;
   t_sourceRan = true;
   CmiSchedulerReleaseIdle();
   source.run(source.arg);
   return true;
 }
 
-// The source's share of the slot table. It bounds how many messages of the
-// PE's own queue run before a ready source: with 16, as many as that queue's
-// own weight, a slot of the source precedes each of the queue's, so 1. With 8
-// it is 7, and a source on a PE that runs 1 ms handlers waits longer than for
-// a 1 ms timer.
-static const unsigned int SOURCE_WEIGHT = 16;
-
-//fills this PE's slot table
+//fills this PE's slot table and the list of handlers an iteration goes through
 static void buildSlotTable() {
   std::vector<std::pair<QueuePollHandlerFn, unsigned int>> handlers;
   handlers.push_back(std::make_pair(pollConverseThreadQueue, 16));
-  handlers.push_back(std::make_pair(pollNodePrioQueue, 1));
-  // before the handlers with many slots, which would push it to the table's end
-  if (t_source.ready)
-    handlers.push_back(std::make_pair(pollSource, SOURCE_WEIGHT));
+  // ahead of the PE's own queue in the list; t_sourceRan makes them alternate
+  if (t_source.ready) handlers.push_back(std::make_pair(pollSource, 1));
   handlers.push_back(std::make_pair(pollThreadPrioQueue, 16));
   handlers.push_back(std::make_pair(pollProgress, backend_poll_freq));
 #if CMK_TASKQUEUE
   handlers.push_back(std::make_pair(pollTaskQueue, 1));
 #endif
+  // last: a node message that is not ahead of the PE's own yields to them
+  handlers.push_back(std::make_pair(pollNodePrioQueue, 1));
   add_list_of_handlers(handlers);
+  // In the list the network comes before the PE's own queue: a busy PE then
+  // polls it in all iterations but those that start with its own queue.
+  std::vector<QueuePollHandlerFn> &each = *CpvAccess(poll_each);
+  std::iter_swap(std::find(each.begin(), each.end(), pollProgress),
+                 std::find(each.begin(), each.end(), pollThreadPrioQueue));
 }
 
 int CsdSetPollSource(CsdSourceReadyFn ready, CsdSourceRunFn run, void *arg) {
@@ -234,36 +216,52 @@ void CmiQueueRegisterInit() {
 #endif
 }
 
+// The slot table picks the handler that goes first in this iteration, by weight.
+// If it finds nothing, every other handler is called once, in the order of
+// poll_each. A handler with k slots goes first in k of 64 calls. The caller's
+// position in the table advances only here: counting iterations that end
+// before the table would let regular traffic keep a slot from being reached.
+static inline bool pollSlotThenEach(uint64_t &slot) {
+  const QueuePollHandlerFn first =
+      CpvAccess(poll_handlers)[slot++ & SCHED_TABLE_MASK];
+  if (first()) return true;
+  // by index: a handler can rebuild the list (CsdSetPollSource)
+  const std::vector<QueuePollHandlerFn> &each = *CpvAccess(poll_each);
+  for (size_t i = 0; i < each.size(); ++i)
+    if (each[i] != first && each[i]()) return true;
+  return false;
+}
+
 /**
  * The main scheduler loop for the Charm++ runtime.
  */
 void CsdSchedulerRegistered() {
 
-  uint64_t loop_counter = 0;
   const bool outermost = t_started && !t_outermostRuns;
   if (outermost) t_outermostRuns = true;
+  // The outermost loop's position is kept between calls, so that calls shorter
+  // than the table reach every slot. A loop inside a handler has its own: if it
+  // moved the outer one's, that loop could start every pass with the same queue.
+  static thread_local uint64_t t_slot = 0;
+  uint64_t nestedSlot = 0;
+  uint64_t &slot = outermost ? t_slot : nestedSlot;
 
   while (CmiStopFlag() == 0) {
 
     t_loopPollsSource = outermost;
     CcdRaiseCondition(CcdSCHEDLOOP);
-    t_progressFoundNothing = false; //a new sweep may poll progress again
     //always deliver shmem messages (+ipc) first, every iteration rather
     //than from a slot, as the old scheduler does: the drain only moves a
-    //block onto a local queue, and the sweep below then handles it
+    //block onto a local queue, and the polls below then find it
     bool ipcDone = CmiSchedulerPollIpc();
     bool workDone = pollUrgentQueue() || pollConverseThreadQueue();
     //then node-level work, ahead of the PE's own (see top)
     if (!workDone) workDone = pollNodeQueuesFirst();
-    for (unsigned t = 0; t < SCHED_TABLE_SIZE && !workDone; ++t) {
-      unsigned idx = static_cast<unsigned>((loop_counter + t) & SCHED_TABLE_MASK);
-      workDone = CpvAccess(poll_handlers)[idx]();
-    }
+    if (!workDone) workDone = pollSlotThenEach(slot);
     if(!workDone && !ipcDone) {
       CmiSchedulerSetIdle();
     }
     CsdPeriodic();
-    loop_counter++;
 
   }
   t_loopPollsSource = false;
@@ -275,30 +273,26 @@ void CsdSchedulerRegistered() {
  * are empty, not when the scheduler is stopped.
  */
 void CsdSchedulePollRegistered() {
-  uint64_t loop_counter = 0;
+
+  uint64_t slot = 0; // its own, as for a nested CsdSchedulerRegistered
 
   while(1){
 
     t_loopPollsSource = false;
     CcdRaiseCondition(CcdSCHEDLOOP);
-    t_progressFoundNothing = false; //a new sweep may poll progress again
     //same shmem drain as CsdSchedulerRegistered; a block handed to a
     //queue counts as work, so we don't return before it is handled
     bool ipcDone = CmiSchedulerPollIpc();
     bool workDone = pollUrgentQueue() || pollConverseThreadQueue();
     //then node-level work, ahead of the PE's own (see top)
     if (!workDone) workDone = pollNodeQueuesFirst();
-    for (unsigned t = 0; t < SCHED_TABLE_SIZE && !workDone; ++t) {
-      unsigned idx = static_cast<unsigned>((loop_counter + t) & SCHED_TABLE_MASK);
-      workDone = CpvAccess(poll_handlers)[idx]();
-    }
+    if (!workDone) workDone = pollSlotThenEach(slot);
     if(!workDone && !ipcDone) {
-      //swept the whole table and every slot was empty: done
+      //every queue was empty: done
       CmiSchedulerSetIdle();
       return;
     }
     CsdPeriodic();
-    loop_counter++;
 
   }
 }
