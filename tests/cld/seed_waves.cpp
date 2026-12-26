@@ -5,7 +5,7 @@
 // many seeds as a process has PEs, and other processes, each PE of the process
 // that made them must run one. With more seeds, every PE must run some.
 //
-//   seed_waves <seeds, 0 = number of PEs> <waves> [largest data size]
+//   seed_waves <seeds, 0 = number of PEs> <waves> [largest data size] [ms per seed]
 #include "converse.h"
 #include <cstdlib>
 #include <cstring>
@@ -24,7 +24,7 @@ CpvDeclare(int, pingIdx);
 CpvDeclare(int, pongIdx);
 CpvDeclare(int, exitIdx);
 CpvDeclare(int, startIdx);
-static int nSeeds = 0, nWaves = 20, nBytes = 0;
+static int nSeeds = 0, nWaves = 20, nBytes = 0, nMs = 0;
 // PE 0 only
 static int wave = 0, ranCount = 0, pongs = 0;
 static std::vector<int> onPe;
@@ -76,6 +76,8 @@ static void seed_handler(void *v) {
     if (m->data[i] != (unsigned char)(m->id & 0xff))
       CmiAbort("seed_waves: seed %d: byte %d is wrong", m->id, i);
   CmiFree(m);
+  for (double end = CmiWallTimer() + nMs * 1e-3; nMs > 0 && CmiWallTimer() < end;)
+    ;
   CmiSyncSendAndFree(0, sizeof(Msg), make(CpvAccess(ranIdx)));
 }
 
@@ -147,7 +149,10 @@ static void start(int argc, char **argv) {
 int main(int argc, char **argv) {
   if (argc > 1) nSeeds = atoi(argv[1]);
   if (argc > 2) nWaves = atoi(argv[2]);
-  if (argc > 3 && argv[3][0] != '+') nBytes = atoi(argv[3]);
+  if (argc > 3 && argv[3][0] != '+') {
+    nBytes = atoi(argv[3]);
+    if (argc > 4 && argv[4][0] != '+') nMs = atoi(argv[4]);
+  }
   ConverseInit(argc, argv, start);
   return 0;
 }
