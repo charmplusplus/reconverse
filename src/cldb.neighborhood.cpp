@@ -86,6 +86,7 @@ static thread_local long statSeedsLocal = 0;    // seeds enqueued by this PE
 static thread_local long statSeedsExecuted = 0; // seeds run on this PE
 static thread_local long statSeedsImported = 0;
 static thread_local long statSeedsExported = 0;
+static thread_local long statSeedsRemote = 0; // exported to another process
 static thread_local long statBatches = 0;
 static thread_local long statStatusMsgs = 0;
 static thread_local size_t statMaxLoad = 0; // longest deque
@@ -239,6 +240,7 @@ static void exportBatch(int nbrIdx, int want) {
       CmiFree(seed.first);
     }
     batch->pointers = 0;
+    statSeedsRemote += count;
   }
   batch->report = reportTo(nbrIdx);
   batch->count = count;
@@ -449,8 +451,8 @@ void CldModuleInit(char **argv) {
 void CldCallback() {
   if (seedStats)
     CmiPrintf("Seed balancer> PE %d: created %ld run %ld imported %ld "
-              "exported %ld batches %ld status %ld longest %zu left %d\n",
+              "exported %ld remote %ld batches %ld status %ld longest %zu left %d\n",
               CmiMyPe(), statSeedsLocal, statSeedsExecuted, statSeedsImported,
-              statSeedsExported, statBatches, statStatusMsgs, statMaxLoad,
+              statSeedsExported, statSeedsRemote, statBatches, statStatusMsgs, statMaxLoad,
               myLoad());
 }

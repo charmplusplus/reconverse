@@ -55,7 +55,7 @@ Some general options include:
   header reconverse puts in front of each message is unaffected. Startup prints
   `Reconverse> allocator: jemalloc` when this is on.
 
-* **`RECONVERSE_SEED_LB`** (`rand` by default)
+* **`RECONVERSE_SEED_LB`** (`neighborhood` by default)
   The seed balancer: where messages that may run on any PE, such as Charm++
   chares created on `CK_PE_ANY`, run. `rand` sends each to a random PE.
   `neighborhood` keeps it on the PE that created it until a neighbor in a

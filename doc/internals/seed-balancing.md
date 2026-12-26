@@ -4,8 +4,8 @@ A *seed* is a message that may run on any PE: one enqueued with `CldEnqueue(CLD_
 
 The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB=<name>`, which compiles `src/cldb.<name>.cpp`:
 
-- `rand` (default): each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue.
-- `neighborhood`: seeds stay where they are created until a neighbor needs work. Most of this chapter describes it.
+- `neighborhood` (default): seeds stay where they are created until a neighbor needs work. Most of this chapter describes it.
+- `rand`: each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue. It suits programs in which one PE creates a few long or long-lived chares (see the limits below).
 
 `CldGetStrategy()` returns the name. Messages with a given destination do not depend on the strategy: `src/cldb.cpp` handles them.
 
@@ -50,7 +50,7 @@ Each status and batch carries a number that grows with every report the PE makes
 | `+cldSeedStats` | off | print each PE's counts at exit |
 | `+cldImportTop` | off | for experiments: run seeds from neighbors first |
 
-In the output of `+cldSeedStats`, the sum of *exported* over the sum of *created* is the mean number of times a seed moved, and the sum of *status* over the sum of *created* is the number of status messages per seed.
+In the output of `+cldSeedStats`, the sum of *exported* over the sum of *created* is the mean number of times a seed moved, and the sum of *status* over the sum of *created* is the number of status messages per seed. *remote* counts the exported seeds that went to another process.
 
 `+cldC` trades the cost of status messages against the speed at which seeds spread. On two Anvil nodes (256 PEs, 16 per process, benchmarks of charm's `benchmarks/charm++/seedFib`), times in seconds:
 

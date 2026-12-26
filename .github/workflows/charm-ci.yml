@@ -141,17 +141,17 @@ jobs:
         run: |
           for d in $TEST_DIRS; do TESTRUN_PROCS=2 make -C $d test; done
 
-      # The other seed balancer: megatest creates chares on CK_PE_ANY, whose
-      # envelopes it packs to send to another process. charmc links the
+      # The other seed balancer (the tests above use the default,
+      # neighborhood): megatest creates chares on CK_PE_ANY. charmc links the
       # shared libreconverse, so the test programs need no new build.
-      - name: Test the neighborhood seed balancer
+      - name: Test the random seed balancer
         id: seedlb
         if: steps.tier.outcome == 'success'
         continue-on-error: true
         working-directory: charm
         run: |
           B=$PWD/reconverse-linux-x86_64
-          cmake "$B" -DRECONVERSE_SEED_LB=neighborhood
+          cmake "$B" -DRECONVERSE_SEED_LB=rand
           make -C "$B" -j4 reconverse
           make -C tests/charm++/megatest test
           TESTRUN_PROCS=2 make -C tests/charm++/megatest test
@@ -174,7 +174,7 @@ jobs:
           failed=""
           for s in "build Charm++:$O_BUILD" "build test tier:$O_TIER" \
                    "tests, 1 process:$O_TEST1" "tests, 2 processes:$O_TEST2" \
-                   "neighborhood seed balancer:$O_SEEDLB"; do
+                   "random seed balancer:$O_SEEDLB"; do
             case "${s##*:}" in failure) failed="$failed ${s%:*};";; esac
           done
           marker='<!-- charm-ci-advisory -->'
