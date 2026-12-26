@@ -28,6 +28,10 @@ if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
   # more PEs than neighbors + 1, so that not every PE is a neighbor
   add_test(NAME seed_tree-graph COMMAND seed_tree +pe 8)
   add_test(NAME seed_waves-graph COMMAND seed_waves 400 5 +pe 8 +cldC 4)
+  # neighbors in the own process and in others, and without the preference
+  add_test(NAME seed_tree-graph-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_tree> +pe 12 +cldC 4)
+  add_test(NAME seed_waves-graph-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_waves> 400 5 3000 +pe 12 +cldC 4)
+  add_test(NAME seed_tree-nolocal-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_tree> +pe 4 +cldLocalC 0)
   add_test(NAME seed_tree-options COMMAND seed_tree +pe 4 +cldStatusInterval 100
            +cldBalancePeriod 4 +cldSeedWeight 16 +cldBatchMax 3 +cldImportTop)
   add_test(NAME seed_tree-stats COMMAND seed_tree +pe 2 +cldSeedStats)

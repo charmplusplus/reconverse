@@ -9,6 +9,8 @@
 //  - A PE whose load (deque length) is above the average of itself and its
 //    neighbors sends each neighbor below the average its deficit, as one
 //    message holding a batch of seeds.
+//  - Neighbors in the PE's own process come first (+cldLocalC). Between
+//    processes, the averages of such groups are compared, not single PEs.
 //  - A PE learns its neighbors' loads from the batches and from status
 //    messages. A status is sent when the load has changed by +cldStatusDelta
 //    since the last value sent to that neighbor, or has become 0, and not
@@ -73,8 +75,7 @@ static thread_local int CldStatusHandlerIndex;
 
 // knobs (same values on every PE; parsed from the command line)
 static thread_local int cldC = 6;
-static thread_local int cldLocalC = 4; // 0: one graph, no preference
-static thread_local bool localAverage = false; // +cldLocalAverage
+static thread_local int cldLocalC = 4; // 0: no preference for this process
 static thread_local int statusDelta = 2;
 static thread_local double statusInterval = 0.0; // seconds
 static thread_local int batchMax = 64;
@@ -124,12 +125,12 @@ static const size_t BATCH_BODY = alignUp(sizeof(BatchHeader));
 
 static inline int myLoad() { return static_cast<int>(seedDeque.size()); }
 
-// The load that neighbor i is told, and that is compared with its load. With
-// +cldLocalAverage, for a neighbor in another process, it is the average over
-// this PE and its neighbors here, rounded up, so 0 only if none has a seed: a
-// PE that is empty for a moment gets its next seeds from its own process.
+// The load that neighbor i is told, and that is compared with its load. For a
+// neighbor in another process it is the average over this PE and its neighbors
+// in this process, rounded up, so 0 only if none of them has a seed: a PE that
+// is empty for a moment gets its next seeds from its own process.
 static int loadFor(int i) {
-  if (!localAverage || i < nLocal || nLocal == 0)
+  if (i < nLocal || nLocal == 0)
     return myLoad();
   long sum = myLoad();
   for (int k = 0; k < nLocal; ++k)
@@ -394,7 +395,8 @@ static void parseOptions(char **argv) {
                    "seed balancer: neighbors per PE, an even number from 4 to 64");
   CmiGetArgIntDesc(argv, "+cldLocalC", &cldLocalC,
                    "seed balancer: neighbors in the PE's own process, besides "
-                   "those of +cldC, an even number from 4, or 0 for none");
+                   "those of +cldC, an even number from 4 to 64, or 0 for no "
+                   "preference for the own process");
   CmiGetArgIntDesc(argv, "+cldStatusDelta", &statusDelta,
                    "seed balancer: load change that is worth a status message");
   int us = 0;
@@ -412,9 +414,6 @@ static void parseOptions(char **argv) {
                    "seed balancer: check the balance once per this many seeds");
   seedStats = CmiGetArgFlagDesc(argv, "+cldSeedStats",
                                 "seed balancer: print counts per PE at exit");
-  localAverage = CmiGetArgFlagDesc(argv, "+cldLocalAverage",
-                                   "seed balancer: compare the averages of "
-                                   "neighborhoods, not PEs, between processes");
   importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",
                                 "seed balancer: run the seeds a PE was sent "
                                 "before its own");
@@ -450,13 +449,14 @@ static std::vector<int> graphRow(int N, int C, int me) {
 
 // This PE's neighbors, for the current number of PEs: its row of a graph of all
 // PEs and its row of a graph of the process's PEs, those in this process first.
+// With one process, or +cldLocalC 0, only the first graph is used.
 static void findNeighbors() {
   int me = CmiMyPe();
   int first = CmiNodeFirst(CmiMyNode()), size = CmiNodeSize(CmiMyNode());
   std::vector<int> all = graphRow(CmiNumPes(), cldC, me);
   nbrs.clear();
   nLocal = 0;
-  if (cldLocalC > 0) {
+  if (cldLocalC > 0 && CmiNumNodes() > 1) {
     for (int r : graphRow(size, cldLocalC, me - first))
       nbrs.push_back(first + r);
     for (int p : all)
@@ -492,8 +492,8 @@ void CldModuleInit(char **argv) {
   parseOptions(argv);
   findNeighbors();
   if (seedStats && CmiMyPe() == 0)
-    CmiPrintf("Seed balancer> neighborhood: %d neighbors (%d in the process first), statusDelta %d, "
-              "statusInterval %g us, batchMax %d, seedWeight %d, "
+    CmiPrintf("Seed balancer> neighborhood: %d neighbors (%d preferred, in the "
+              "same process), statusDelta %d, statusInterval %g us, batchMax %d, seedWeight %d, "
               "balancePeriod %d\n",
               (int)nbrs.size(), nLocal, statusDelta, statusInterval * 1e6, batchMax,
               seedWeight, balancePeriod);

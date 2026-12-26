@@ -59,7 +59,8 @@ Some general options include:
   The seed balancer: where messages that may run on any PE, such as Charm++
   chares created on `CK_PE_ANY`, run. `rand` sends each to a random PE.
   `neighborhood` keeps it on the PE that created it until a neighbor in a
-  random graph has less work. Its run-time options (`+cldC`, `+cldSeedStats`
+  random graph has less work, and prefers neighbors in the same process. Its
+  run-time options (`+cldC`, `+cldSeedStats`
   and others) and its limits are in
   [Seed balancing](doc/internals/seed-balancing.md).
 
