@@ -796,12 +796,14 @@ void CommRputLocalHandler(comm_backend::Status status) {
   auto realFreeMe = ncpyOpInfo->freeMe;
   ncpyOpInfo->freeMe = CMK_DONT_FREE_NCPYOPINFO;
   // The destination's ack leaves this handler as an ordinary Converse message.
-  // The backend runs this handler once the data is in the destination buffer
-  // (comm_backend::issueRput), so the ack cannot reach the destination before
-  // the data. With +ipc a destination in a peer process on this host would
-  // receive the ack through the shared-memory pool, which does not wait for
-  // the network; the ack is kept on the backend all the same
-  // (persist-comm.cpp writeToBuffer does not put to a pool peer at all).
+  // For CmiIssueRput and regAndPutHandler (comm_backend::issueRput, or a
+  // memcpy within a process) this runs once the data is in the destination
+  // buffer, so the ack follows the data. For CmiIssueRputSignal between
+  // processes (the backend's put with signal, or Converse's message) it runs
+  // once the source may be reused; only the signal says the data is there.
+  // With +ipc a destination in a peer process on this host would receive the
+  // ack through the shared-memory pool, which does not wait for the network;
+  // the scope below keeps the ack on the backend.
   //
   // The scope covers the whole handler rather than one send because the ack
   // is raised by the upper layer, not from here: Charm++ reaches the
@@ -1148,11 +1150,9 @@ void CmiIssueRputSignal(NcpyOperationInfo *ncpyOpInfo, int destPe, int kind,
     raiseRputSignal(kind, destPe, signal, CmiMyNodeGlobal(), len);
     CommRputLocalHandler(status);
   } else if (!CmiIsPutSignalCapable() || len == 0) {
-    // Converse's emulation; also for 0 bytes, which the backend refuses to
-    // put, so the message carries only the signal. A put followed by a
-    // message after its local completion would not do: LCI reports an
-    // injected put complete when it is posted, so the message could overtake
-    // the data.
+    // Converse's emulation, one message with the data and the signal; also
+    // for 0 bytes, which the backend refuses to put, so the message carries
+    // only the signal.
     sendPutSignalMsg(destPe, (void *)ncpyOpInfo->destPtr, ncpyOpInfo->srcPtr,
                      len, kind, signal);
     CommRputLocalHandler(status);

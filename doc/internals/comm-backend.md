@@ -171,8 +171,10 @@ raises the destination's acknowledgement from it, and `persistentPutDone`
 (`src/persist-comm.cpp`) sends the receiver its notification. Each is an
 ordinary message, and the network may deliver a message before a write that
 was posted earlier to the same process: libfabric's efa provider does not
-order a send after a write, and with `+lci_ndevices` above 1 the write and the
-message can leave on different devices.
+order a send after a write, nor, by its advertised order, does cxi (no
+`FI_ORDER_SAW` in `CXIP_MSG_ORDER`, `prov/cxi/include/cxip.h`; not observed),
+and with `+lci_ndevices` above 1 the write and the message can leave on
+different devices.
 
 LCI reports a completion with one of two meanings (`comp_semantic`):
 `memory`, the default, once the source may be reused, and `network`, once the
@@ -190,17 +192,29 @@ bytes, and never with `LCI_ATTR_MAX_INJECT_SIZE=0`.
 So `postOp` posts every put with `comp_semantic(network)`. LCI then neither
 injects it nor completes it in the call: a put that fits the inject size, or
 one without a registration that LCI copies into a packet, completes after
-delivery. A put with a registration of more than `max_inject_size` bytes is a
-zero-copy write, whose completion is the network's under either meaning.
-Messages (`issueAm`) keep the inject path, since their data travels in them.
-`CmiRdmaPutRaw` also goes through `issueRput`; it reports no completion.
+delivery. A block of the shared-memory IPC pool has no registration
+(`MRFIELD` is `MR_NULL`), so a pool message that a handler forwards over a
+persistent channel is such a put. A put with a registration of more than
+`max_inject_size` bytes is a zero-copy write, whose completion is the
+network's under either meaning. Messages (`issueAm`) keep the inject path,
+since their data travels in them. `CmiRdmaPutRaw` also goes through
+`issueRput`; it reports no completion.
+
+`postOp` aborts if LCI reports a put done in the post call. LCI cannot under
+`network` (it asserts so itself), so the abort fires only if the semantic is
+lost. Without `comp_semantic(network)`, the existing tests that make small
+puts between processes abort there: `rdma_ping` (puts of 1, 7 and 63 bytes),
+`persistent` and `persistent_large` (iteration 0 sends a 48-byte message
+through a channel), and `put_signal-2proc` with its `-2dev`, `-emulated` and
+`-nosignal` variants (64-byte `CmiRdmaPutRaw` markers; LCI injects up to and
+including `max_inject_size`).
 
 A put with signal is one operation where the provider has a write with
 immediate data: the target's completion is raised after the data is placed,
-so it may be injected (`memory`). Where LCI emulates it with a write and then
-a message, and with `+lci_put_signal_emulate`, the write is posted with
-`network` for the same reason (the comment at `issueRputSignal`).
-
-With `+lci_send_stats`, each process prints at exit how many puts LCI took
-and how many of them completed in the post call; the `rdma_ping-put-delivery`
-test checks that none did.
+so it may be injected (`memory`). Its `localComp` then means only that the
+source may be reused; the target learns of the data from the signal.
+`CmiIssueRputSignal` passes `CommRputLocalHandler`, so its Direct API
+acknowledgement does not follow the data. Where LCI emulates the put with
+signal with a write and then a message, and with `+lci_put_signal_emulate`,
+the write is posted with `network` for the same reason as a plain put (the
+comment at `issueRputSignal`).

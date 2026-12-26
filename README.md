@@ -279,7 +279,7 @@ With the LCI backend a send (`CmiSyncSendAndFree` and the other send calls, and 
   - **Only destinations with one PE are exposed.** With more than one PE per process the other PEs keep polling and posting while rank 0 is in the program (with `+lci_ndevices` above 1, each only on its own device, so a device that only rank 0's thread polls is not polled meanwhile).
   - **The initialization pass of `CharmInit`/`CharmFinishInit`** does not end at one point for all processes: each PE leaves it when it has its readonly data and group creations. A message a mainchare constructor sends to a process that has already left the pass keeps the sender's rank 0 here until that process starts its next pass, if the network cannot take it or it is of rendezvous size.
   - After `ConverseExit` (return-on-exit mode) this step is skipped: `ConverseExit` has done it, with the 60-second limit described under Exit.
-- **Seeing it.** With `+lci_send_stats`, each process that queued anything prints one line (to stderr) at exit, and at most one every 10 seconds while it has operations queued: the operations and bytes queued now and for which destination processes, the operations and bytes that have waited in a queue since the start, the largest number queued at one time (all destinations together), and the rendezvous sends in flight and their destination processes. A process that queued nothing prints nothing. With `+lci_poll_yields_to_mr` in effect, each process also prints at exit how many polls were skipped while memory was registered. Each process also prints at exit how many local completions (of its sends, gets and puts) ran while it waited for the network to drain, and how many after that wait (during the barrier or the shutdown of the devices; 0 is expected). It also prints how many puts LCI took and how many of them it completed in the call that posted them (0 is expected: a put completes once its data is delivered). With the option, signal `SIGUSR2` also makes a process print the same line once, from its next poll of the network, for a run that appears stuck (`scancel -s USR2 <jobid>` signals every process of a Slurm job step). The handler is installed only with `+lci_send_stats` and only if `SIGUSR2` still has its default action; the backend puts the default action back when it shuts down. Without the option the signal keeps its default action, which ends the process.
+- **Seeing it.** With `+lci_send_stats`, each process that queued anything prints one line (to stderr) at exit, and at most one every 10 seconds while it has operations queued: the operations and bytes queued now and for which destination processes, the operations and bytes that have waited in a queue since the start, the largest number queued at one time (all destinations together), and the rendezvous sends in flight and their destination processes. A process that queued nothing prints nothing. With `+lci_poll_yields_to_mr` in effect, each process also prints at exit how many polls were skipped while memory was registered. Each process also prints at exit how many local completions (of its sends, gets and puts) ran while it waited for the network to drain, and how many after that wait (during the barrier or the shutdown of the devices; 0 is expected). With the option, signal `SIGUSR2` also makes a process print the same line once, from its next poll of the network, for a run that appears stuck (`scancel -s USR2 <jobid>` signals every process of a Slurm job step). The handler is installed only with `+lci_send_stats` and only if `SIGUSR2` still has its default action; the backend puts the default action back when it shuts down. Without the option the signal keeps its default action, which ends the process.
 - **A PE that stays in a handler** after sending (in a long computation, or blocked in an MPI call made from the handler) and makes no further send leaves its queued messages unsent until some PE of its process polls.
 
 ### glibc malloc tuning (`+glibc_tuned_malloc`)
@@ -513,18 +513,20 @@ checks that it does not grow over repeated bursts.
 
 ### Ordering a notification behind a one-sided put
 
-A put issued through the communication backend is still in flight when it
-completes locally: local completion says the source buffer may be reused, not
-that the bytes are visible in the destination process. A notification sent
-straight after it -- "your buffer is filled" -- goes through the pool when the
-destination is a peer process on this host, and the pool does not wait for the
-network, so the notification can overtake the data it is announcing.
+A put issued with `CmiIssueRput` completes locally once its bytes are in the
+destination buffer, so a notification sent from its acknowledgement -- "your
+buffer is filled" -- arrives after the data, through the pool or the network.
+The acknowledgement of `CmiIssueRputSignal` says only that the source buffer
+may be reused; its signal is what says the data has landed. A notification
+sent from that acknowledgement goes through the pool when the destination is a
+peer process on this host, and the pool does not wait for the network, so the
+notification can overtake the data it is announcing.
 
-Reconverse closes this inside the runtime for the two places that put: the
-Converse zerocopy Direct API keeps a put's acknowledgement on the backend
+The Converse zerocopy Direct API keeps a put's acknowledgement on the backend
 (`CommRputLocalHandler`), and a persistent channel to a pool peer sends the
 payload inline rather than putting at all (`writeToBuffer`). A layer that
-issues its own puts has the same problem, and these to fix it with:
+sends a notification before its put is known to have landed can keep the
+notification off the pool with these:
 
 ```c
 void CmiIpcBeginNetworkOnly(void); /* sends from this PE stay on the backend */

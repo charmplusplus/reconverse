@@ -340,12 +340,11 @@ void writeToBuffer(PersistentSendsTable *slot, int bufIndex, int size,
   PersistentBufDesc &buf = slot->bufs[bufIndex];
 
   /* A peer process on this host gets the payload inline, even on a channel
-     set up for one-sided puts. The put would still cross the network, but the
-     notification behind it goes through the shared-memory pool, which does not
-     wait for the network: it can arrive before the data has landed, and the
-     receiver would hand over a stale buffer. Deciding per send rather than at
-     setup covers a pool that came up after the channel did; the receive
-     buffers are the same either way. */
+     set up for one-sided puts: one message and a copy at the receiver, in
+     place of a write through the network, a wait for its delivery, and then
+     the notification. This is kept for the speed of small messages (not
+     measured). Deciding per send rather than at setup covers a pool that came
+     up after the channel did; the receive buffers are the same either way. */
   if (slot->useRdma && !CmiIpcReaches(slot->destNode)) {
     auto *ctx = new PutContext{slot->destHandle, slot, slot->destPE, CmiMyPe(),
                                bufIndex,         size, msg};
