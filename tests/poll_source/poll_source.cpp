@@ -2,7 +2,8 @@
 // PE runs its items in four phases of ITEMS items:
 //   0 the PE is idle;
 //   1 the PE's own queue always has a message (it enqueues itself), and a ready
-//     source waits for at most MAX_WAIT of them and takes turns with them;
+//     source waits for at most MAX_WAIT of them and takes turns with them,
+//     also when each of them polls the scheduler;
 //   2 the node queue always has a message;
 //   3 the source is replaced by one with another argument.
 // Then the source is removed and a last batch must not run. The first program
@@ -136,7 +137,10 @@ static void spin(void *vmsg) {
   if (st.phase == 1) {
     if (sources[0][r].size.load() == 0) st.waited = 0;
     else if (++st.waited > MAX_WAIT) CmiAbort("poll_source: a ready source waited too long");
-    else pollNested(); // m is not queued now, so this returns
+    else
+      // m is not queued now, so a poll returns. 1 to 20 of them: the outer
+      // loop's turns do not depend on what a handler polls.
+      for (int k = 0; k <= st.ran / 10; k++) pollNested();
     if (sources[0][r].size.load() % 50 == 1) suspendMain();
   } else if (st.phase < PHASES || (sources[1][r].size.load() == ITEMS && ++m->left > 1000)) {
     const bool last = st.phase == PHASES;

@@ -218,14 +218,12 @@ void CmiQueueRegisterInit() {
 
 // The slot table picks the handler that goes first in this iteration, by weight.
 // If it finds nothing, every other handler is called once, in the order of
-// poll_each. A handler with k slots goes first in k of 64 calls. The position
-// is the PE's, not the loop's, and advances only here. Otherwise loops shorter
-// than the table, or a message in the thread queue every other iteration,
-// would keep some slots from ever being reached.
-static thread_local uint64_t t_slot = 0;
-static inline bool pollSlotThenEach() {
+// poll_each. A handler with k slots goes first in k of 64 calls. The caller's
+// position in the table advances only here: counting iterations that end
+// before the table would let regular traffic keep a slot from being reached.
+static inline bool pollSlotThenEach(uint64_t &slot) {
   const QueuePollHandlerFn first =
-      CpvAccess(poll_handlers)[t_slot++ & SCHED_TABLE_MASK];
+      CpvAccess(poll_handlers)[slot++ & SCHED_TABLE_MASK];
   if (first()) return true;
   // by index: a handler can rebuild the list (CsdSetPollSource)
   const std::vector<QueuePollHandlerFn> &each = *CpvAccess(poll_each);
@@ -241,6 +239,12 @@ void CsdSchedulerRegistered() {
 
   const bool outermost = t_started && !t_outermostRuns;
   if (outermost) t_outermostRuns = true;
+  // The outermost loop's position is kept between calls, so that calls shorter
+  // than the table reach every slot. A loop inside a handler has its own: if it
+  // moved the outer one's, that loop could start every pass with the same queue.
+  static thread_local uint64_t t_slot = 0;
+  uint64_t nestedSlot = 0;
+  uint64_t &slot = outermost ? t_slot : nestedSlot;
 
   while (CmiStopFlag() == 0) {
 
@@ -253,7 +257,7 @@ void CsdSchedulerRegistered() {
     bool workDone = pollUrgentQueue() || pollConverseThreadQueue();
     //then node-level work, ahead of the PE's own (see top)
     if (!workDone) workDone = pollNodeQueuesFirst();
-    if (!workDone) workDone = pollSlotThenEach();
+    if (!workDone) workDone = pollSlotThenEach(slot);
     if(!workDone && !ipcDone) {
       CmiSchedulerSetIdle();
     }
@@ -270,6 +274,8 @@ void CsdSchedulerRegistered() {
  */
 void CsdSchedulePollRegistered() {
 
+  uint64_t slot = 0; // its own, as for a nested CsdSchedulerRegistered
+
   while(1){
 
     t_loopPollsSource = false;
@@ -280,7 +286,7 @@ void CsdSchedulePollRegistered() {
     bool workDone = pollUrgentQueue() || pollConverseThreadQueue();
     //then node-level work, ahead of the PE's own (see top)
     if (!workDone) workDone = pollNodeQueuesFirst();
-    if (!workDone) workDone = pollSlotThenEach();
+    if (!workDone) workDone = pollSlotThenEach(slot);
     if(!workDone && !ipcDone) {
       //every queue was empty: done
       CmiSchedulerSetIdle();
