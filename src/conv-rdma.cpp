@@ -795,15 +795,15 @@ void CommRputLocalHandler(comm_backend::Status status) {
   // the receiver's callback never runs.
   auto realFreeMe = ncpyOpInfo->freeMe;
   ncpyOpInfo->freeMe = CMK_DONT_FREE_NCPYOPINFO;
-  // Local completion of a put says the source buffer is free again, not that
-  // the bytes are visible at the destination. The destination's ack leaves
-  // this handler as an ordinary Converse message, and with +ipc a destination
-  // in a peer process on this host would receive it through the shared-memory
-  // pool, which does not wait for the network: the ack could overtake the
-  // data and the receiver's callback would run on a stale buffer. Keeping the
-  // ack on the backend puts it behind this completion, the same ordering the
-  // network path has always relied on (persist-comm.cpp writeToBuffer avoids
-  // the same race by not putting to a pool peer at all).
+  // The destination's ack leaves this handler as an ordinary Converse message.
+  // For CmiIssueRput and regAndPutHandler (comm_backend::issueRput, or a
+  // memcpy within a process) this runs once the data is in the destination
+  // buffer, so the ack follows the data. For CmiIssueRputSignal between
+  // processes (the backend's put with signal, or Converse's message) it runs
+  // once the source may be reused; only the signal says the data is there.
+  // With +ipc a destination in a peer process on this host would receive the
+  // ack through the shared-memory pool, which does not wait for the network;
+  // the scope below keeps the ack on the backend.
   //
   // The scope covers the whole handler rather than one send because the ack
   // is raised by the upper layer, not from here: Charm++ reaches the
@@ -1150,11 +1150,9 @@ void CmiIssueRputSignal(NcpyOperationInfo *ncpyOpInfo, int destPe, int kind,
     raiseRputSignal(kind, destPe, signal, CmiMyNodeGlobal(), len);
     CommRputLocalHandler(status);
   } else if (!CmiIsPutSignalCapable() || len == 0) {
-    // Converse's emulation; also for 0 bytes, which the backend refuses to
-    // put, so the message carries only the signal. A put followed by a
-    // message after its local completion would not do: LCI reports an
-    // injected put complete when it is posted, so the message could overtake
-    // the data.
+    // Converse's emulation, one message with the data and the signal; also
+    // for 0 bytes, which the backend refuses to put, so the message carries
+    // only the signal.
     sendPutSignalMsg(destPe, (void *)ncpyOpInfo->destPtr, ncpyOpInfo->srcPtr,
                      len, kind, signal);
     CommRputLocalHandler(status);
