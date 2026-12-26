@@ -5,7 +5,7 @@ A *seed* is a message that may run on any PE: one enqueued with `CldEnqueue(CLD_
 The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB=<name>`, which compiles `src/cldb.<name>.cpp`:
 
 - `neighborhood` (default): seeds stay where they are created until a neighbor needs work. Most of this chapter describes it.
-- `rand`: each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue. It suits programs in which one PE creates a few long or long-lived chares (see the limits below).
+- `rand`: each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue. It can suit programs in which one PE creates a few long chares (see the limits below).
 
 `CldGetStrategy()` returns the name. Messages with a given destination do not depend on the strategy: `src/cldb.cpp` handles them.
 
@@ -29,11 +29,13 @@ With many processes most of those neighbors are in other processes. So, if there
 
 **Deque.** Each PE has a deque of seeds that only it touches. A new seed is pushed at the back, and the PE runs from the back, so it walks a divide-and-conquer tree depth first and holds a number of seeds proportional to the depth. It exports from the front, where the oldest seeds, the largest subtrees, are. Seeds that arrive from neighbors are pushed at the front: the PE first finishes the subtree it is in. At the back, each arrival would leave another unfinished subtree waiting, and the deque would grow with the number of arrivals.
 
-**Balancing.** The load of a PE is the length of its deque. `balance()` compares it with the average over the PE and its neighbors, rounded up. A PE above the average sends each neighbor below it the difference, within its own surplus and `+cldBatchMax`, and adds what it sent to its record of that neighbor's load. Rounding up lets a PE with a few seeds and idle neighbors send them; the sender keeps at least the average and raises no neighbor above it.
+**Load.** The load of a PE is the number of seeds in its deque plus the number of messages in its own scheduler queue (`CsdSchedQueue`). The messages cannot move, but a PE that has many should not be sent more seeds. So a chare that sends itself a message to do its work still counts after its constructor has run. Messages count from the first seed on a PE until its queue has changed 256 times without a new one. A program that creates no seeds therefore sends no status messages.
+
+**Balancing.** `balance()` compares it with the average over the PE and its neighbors, rounded up. A PE above the average sends each neighbor below it the difference, within its own surplus and `+cldBatchMax`, and adds what it sent to its record of that neighbor's load. Rounding up lets a PE with a few seeds and idle neighbors send them; the sender keeps at least the average and raises no neighbor above it.
 
 A PE balances with the neighbors in its own process first, and what is then still surplus, by the group's load, goes to those in other processes. Between processes it does not compare its own load but that of its group, the average over the PE and its neighbors in its process, rounded up. This is also the load it reports to neighbors in other processes. A PE that is empty for a moment, among others that have seeds, therefore gets seeds from its own process and not over the network. `+cldLocalC 0` turns both off: one graph, and each PE compares its own load with all its neighbors.
 
-`CldTakeSeed` calls `balance()` before it takes a seed, so a PE sends surplus away before it starts a long one. It skips the check if nothing changed since the last one (`balanceDue`).
+`CldTakeSeed` calls `balance()` before it takes a seed, so a PE sends surplus away before it starts a long one. It skips the check if nothing changed since the last one (`balanceDue`). A PE with messages in its queue also checks when a status or a batch arrives, because the scheduler may come to its seeds only many messages later.
 
 **Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. A PE that is not above the average sends a neighbor a status when its load differs from the last value it sent there by `+cldStatusDelta`, or has become 0 (at once), but otherwise not sooner than `+cldStatusInterval` after the last one. Both sides count the seeds of a batch as the receiver's: the sender in its record of the receiver's load, and the receiver in its record of what the sender believes. Without the second, a PE that is sent one seed and runs it has no change to report, and the sender keeps believing that it has work. A check that sends seeds sends no statuses, so the other neighbors may believe the PE has a lower load than it does, and send it seeds. Between processes both sides count a batch as if all of it raised the group's load, which overstates it until the next status.
 
@@ -72,10 +74,9 @@ With one network device per process, `seedFib 56 20` with 16 PEs per process too
 ## Limits of the neighborhood strategy
 
 - Priorities are ignored: a PE takes its seeds in deque order.
-- The load is the number of seeds that wait. A chare that has been constructed no longer counts, so chares with short constructors that do their work later can gather on few PEs. `rand` spreads those better: on the same two nodes, with 8 chares per PE that each live for 10 steps of 1 ms (`seedLoop 8 1000 10`), the busiest PE got about 100 chares, against about 45 with `rand`.
-- Ordinary messages that wait do not count as load either. A PE with many of them and no seeds reports 0 and is sent more seeds. This includes a chare whose constructor sends the chare a message that does the work: PEs run constructors, look idle, and get more.
+- The load counts messages, not their cost, and only those in the PE's own scheduler queue. Expedited messages, node-level messages and work outside the scheduler do not count.
 - Between processes a PE reports the average of its group, rounded up. An idle PE therefore looks busy to other processes while a neighbor in its own process still has a seed or runs its last one, which can delay the last seeds of a phase by about one seed.
-- Nothing takes a seed back. A seed that a PE holds waits while that PE runs a long entry method, even if other PEs are idle; the PE sends seeds away only between entry methods. With `rand`, a seed for the same process waits in the node queue, which any PE of the process takes from.
+- Nothing takes a seed back. A seed that a PE holds waits while that PE runs a long entry method, even if other PEs are idle; it can send seeds away only between entry methods. With `rand`, a seed for the same process waits in the node queue, which any PE of the process takes from.
 - A PE sends seeds only between entry methods, at most `+cldBatchMax` per neighbor each time. If one entry method creates all the work of a large job, the seeds spread slowly.
 - Placement depends on timing. A Charm++ run recorded with `+record` may not replay if it creates chares on `CK_PE_ANY`.
 - Under `+old-scheduler`, seeds run and move only when the PE's other queues and the process's node queues are empty.

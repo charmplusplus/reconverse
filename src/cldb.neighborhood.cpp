@@ -6,7 +6,8 @@
 //    PE that created it. The PE runs the newest seed first, which walks a
 //    divide-and-conquer tree depth first, and exports the oldest ones, which
 //    are the largest subtrees.
-//  - A PE whose load (deque length) is above the average of itself and its
+//  - A PE whose load (seeds in the deque plus messages in its scheduler queue)
+//    is above the average of itself and its
 //    neighbors sends each neighbor below the average its deficit, as one
 //    message holding a batch of seeds.
 //  - Neighbors in the PE's own process come first (+cldLocalC). Between
@@ -126,12 +127,16 @@ static const size_t BATCH_BODY = alignUp(sizeof(BatchHeader));
 // ---------------------------------------------------------------------------
 
 // Messages that wait in this PE's own scheduler queue are work that cannot
-// move: they count as load, but only seeds are sent away.
-static thread_local bool countMessages = false; // EXPERIMENT +cldCountMessages
-static thread_local int queueSeen = 0; // its length at the last balance check
+// move: they count as load, but only seeds are sent away. They count only until
+// the queue has changed QUIET_AFTER times without a new seed on this PE. Then,
+// as before the first seed, the PE reports 0 and a program that creates no
+// seeds sends no status messages. If seeds come again, they count again.
+static const int QUIET_AFTER = 256;
+static thread_local int sinceSeed = QUIET_AFTER;
+static thread_local int queueSeen = 0; // its length at the last such change
 
 static inline int queueLength() {
-  return countMessages ? QueueSize(CpvAccess(CsdSchedQueue)) : 0;
+  return sinceSeed < QUIET_AFTER ? QueueSize(CpvAccess(CsdSchedQueue)) : 0;
 }
 static inline int mySeeds() { return static_cast<int>(seedDeque.size()); }
 static inline int myLoad() { return mySeeds() + queueLength(); }
@@ -168,6 +173,7 @@ static void pushSeed(char *msg, bool top) {
     seedDeque.push_front(msg);
   if (seedDeque.size() > statMaxLoad)
     statMaxLoad = seedDeque.size();
+  sinceSeed = 0;
   balanceDue = true;
 }
 
@@ -318,7 +324,6 @@ static bool levelWith(int begin, int end, int &next) {
 static void balance() {
   balanceDue = false;
   takesSinceCheck = 0;
-  queueSeen = queueLength();
   int n = static_cast<int>(nbrs.size());
   bool sentHere = levelWith(0, nLocal, nextLocal);
   bool sentAway = levelWith(nLocal, n, nextRemote);
@@ -337,8 +342,11 @@ static void balance() {
 // The balance check comes before the take, so a PE that is about to run a long
 // seed first sends away what its neighbors lack.
 void *CldTakeSeed() {
-  if (countMessages && queueLength() != queueSeen)
+  if (sinceSeed < QUIET_AFTER && queueLength() != queueSeen) {
+    queueSeen = queueLength();
+    ++sinceSeed;
     balanceDue = true;
+  }
   if (balanceDue && (seedDeque.empty() || ++takesSinceCheck >= balancePeriod))
     balance();
   if (seedDeque.empty())
@@ -358,11 +366,20 @@ int CldSeedPollWeight() { return seedWeight; }
 // Message handlers
 // ---------------------------------------------------------------------------
 
+// A PE with messages in its queue calls CldTakeSeed only when the scheduler
+// comes to the seeds, which can be many messages later. It looks at the balance
+// when a report or seeds arrive, so that seeds do not wait behind its messages.
+static void balanceIfBusy() {
+  if (balanceDue && queueLength() > 0)
+    balance();
+}
+
 static void CldStatusHandler(void *vmsg) {
   StatusMsg *m = static_cast<StatusMsg *>(vmsg);
   applyReport(m->report);
   balanceDue = true;
   CmiFree(m);
+  balanceIfBusy();
 }
 
 static void CldSeedBatchHandler(void *vmsg) {
@@ -390,6 +407,7 @@ static void CldSeedBatchHandler(void *vmsg) {
   }
   statSeedsImported += batch->count;
   CmiFree(batch);
+  balanceIfBusy();
 }
 
 void CldPlaceSeed(void *msg, int infofn) {
@@ -429,7 +447,6 @@ static void parseOptions(char **argv) {
                    "seed balancer: check the balance once per this many seeds");
   seedStats = CmiGetArgFlagDesc(argv, "+cldSeedStats",
                                 "seed balancer: print counts per PE at exit");
-  countMessages = CmiGetArgFlagDesc(argv, "+cldCountMessages", "EXPERIMENT");
   importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",
                                 "seed balancer: run the seeds a PE was sent "
                                 "before its own");
