@@ -8,7 +8,8 @@ target_sources(reconverse PRIVATE conv-conds.cpp convcore.cpp random.cpp
                 conv-region.cpp conv-region-attach.cpp conv-region-shm.cpp
                 conv-region-device.cpp conv-region-device-native.cpp
                 ccs/conv-ccs.cpp ccs/middle-ccs.cpp ccs/ccs-server.cpp
-                ccs/ccs-auth.cpp ccs/sockRoutines.cpp rescale/rescale.cpp)
+                ccs/ccs-auth.cpp ccs/sockRoutines.cpp rescale/rescale.cpp
+                rescale/join.cpp)
 
 # CCS client library: a program outside the parallel job links it to send
 # requests to a ++server run. It needs no Converse; ccs-client.cpp includes

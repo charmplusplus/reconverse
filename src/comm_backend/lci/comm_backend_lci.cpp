@@ -536,15 +536,21 @@ void CommBackendLCI::init(char **argv) {
     m_signalInstalled = sigaction(SIGUSR2, &sa, nullptr) == 0;
   }
 #endif
-  m_pending.resize(lci::get_rank_n());
-  detail::g_rdv_of_rank.reset(new std::atomic<uint32_t>[lci::get_rank_n()]);
-  for (int i = 0; i < lci::get_rank_n(); i++)
-    detail::g_rdv_of_rank[i].store(0, std::memory_order_relaxed);
-  m_pendingOfRank.reset(new std::atomic<uint32_t>[lci::get_rank_n()]);
-  for (int i = 0; i < lci::get_rank_n(); i++)
-    m_pendingOfRank[i].store(0, std::memory_order_relaxed);
+  resetRankTables();
   g_lci_backend = this;
   barrier();
+}
+
+void CommBackendLCI::resetRankTables() {
+  const int n = lci::get_rank_n();
+  m_pending.clear();
+  m_pending.resize(n);
+  detail::g_rdv_of_rank.reset(new std::atomic<uint32_t>[n]);
+  m_pendingOfRank.reset(new std::atomic<uint32_t>[n]);
+  for (int i = 0; i < n; i++) {
+    detail::g_rdv_of_rank[i].store(0, std::memory_order_relaxed);
+    m_pendingOfRank[i].store(0, std::memory_order_relaxed);
+  }
 }
 
 // The PMI abort reaches the process manager (Slurm's PMI2/PMIx, mpirun), which
@@ -661,7 +667,7 @@ void CommBackendLCI::exit() {
   }
   detail::g_exit_drain.phase.store(detail::ExitDrain::drained,
                                    std::memory_order_relaxed);
-  barrier();
+  if (!m_left) barrier();
   // Drop any still-registered memory regions before tearing the devices down;
   // an open region makes fi_close(domain) fail with FI_EBUSY. This supersedes
   // the reconverse_lci_cache_amd workaround of skipping free_device entirely.
@@ -1439,6 +1445,118 @@ void CommBackendLCI::allreduceSumLong(long *inout, int n) {
     progress();
   }
   lci::free_comp(&comp);
+}
+
+bool CommBackendLCI::canReconfigure(void) {
+  for (auto &d : m_devices)
+    if (!lci::supports_reconfigure_peers(d)) return false;
+  return true;
+}
+
+// The current processes exchange their devices' addresses and meet at a
+// barrier; those that stay then replace the peer set of every device and meet
+// again under the new ranks. The second barrier is needed because a message
+// from a process with the new ranks must not reach one that has the old ones.
+void CommBackendLCI::reconfigure(
+    const std::vector<int> &survivors, int newNodeId,
+    const std::vector<std::vector<char>> &newcomers, QuietFn quiet) {
+  const std::vector<char> addr = networkAddress();
+  const size_t len = addr.size();
+  std::vector<char> old(len * lci::get_rank_n());
+  lci::allgather_x(addr.data(), old.data(), len)
+      .device(getThreadLocalDevice())();
+  std::vector<char> table;
+  for (int r : survivors)
+    table.insert(table.end(), old.begin() + r * len,
+                 old.begin() + (r + 1) * len);
+  for (const std::vector<char> &a : newcomers)
+    table.insert(table.end(), a.begin(), a.end());
+  // Nothing may be posted, in LCI or here, when the ranks change.
+  auto drained = [&] {
+    for (auto &d : m_devices)
+      if (lci::test_drained_x().device(d)().is_retry()) return false;
+    return true;
+  };
+  barrier();
+  while (!drained() || m_nPending.load(std::memory_order_acquire) > 0)
+    progress();
+  if (newNodeId < 0) {
+    m_left = true;
+    return;
+  }
+  if (quiet != nullptr) quiet(table);
+  setPeers(table, (int)(survivors.size() + newcomers.size()), newNodeId);
+}
+
+// The addresses of this process's devices, one after the other.
+std::vector<char> CommBackendLCI::networkAddress(void) {
+  std::vector<char> r;
+  for (auto &d : m_devices) {
+    const std::vector<char> a = lci::get_endpoint_address(d);
+    r.insert(r.end(), a.begin(), a.end());
+  }
+  return r;
+}
+
+void CommBackendLCI::join(const std::vector<char> &table, int numNodes,
+                          int nodeId) {
+  setPeers(table, numNodes, nodeId);
+}
+
+// Makes this process rank nodeId of numNodes, whose networkAddress()es are in
+// table, and meets the others at a barrier.
+void CommBackendLCI::setPeers(const std::vector<char> &table, int numNodes,
+                              int nodeId) {
+  const size_t devices = m_devices.size();
+  const size_t len = table.size() / numNodes / devices;
+  for (size_t d = 0; d < devices; d++) {
+    std::vector<std::vector<char>> addrs;
+    for (int i = 0; i < numNodes; i++) {
+      const auto at = table.begin() + (i * devices + d) * len;
+      addrs.emplace_back(at, at + len);
+    }
+    if (!lci::reconfigure_peers(addrs, nodeId, m_devices[d]))
+      CmiAbort("LCI backend: device %d cannot change its set of processes\n",
+               (int)d);
+  }
+  resetRankTables();
+  meetNewPeers();
+}
+
+// Makes this process rank me of n known to all others and waits until all have
+// changed their peers. Each process first sends to every lower rank; a process
+// answers the higher ranks when all of them have written. So every connection
+// is there afterwards, and no two processes opened one to each other at the
+// same time (doc/internals/rescale.md, "Connections"). A receiver that has not
+// changed its peers yet may not know the sender's new rank, so the messages
+// match by tag alone.
+void CommBackendLCI::meetNewPeers() {
+  const int me = lci::get_rank_me(), n = lci::get_rank_n();
+  auto exchange = [&](int firstTo, int endTo, int receives, lci::tag_t tag) {
+    lci::comp_t comp = lci::alloc_counter();
+    int64_t signals = 0;
+    auto post = [&](auto &&op) {
+      lci::status_t s;
+      while ((s = op()).is_retry()) progress();
+      if (s.is_posted()) signals++;
+    };
+    for (int i = 0; i < receives; i++)
+      post([&] {
+        return lci::post_recv_x(me, nullptr, 0, tag, comp)
+            .device(getThreadLocalDevice())
+            .matching_policy(lci::matching_policy_t::tag_only)();
+      });
+    for (int to = firstTo; to < endTo; to++)
+      post([&] {
+        return lci::post_send_x(to, nullptr, 0, tag, comp)
+            .device(getThreadLocalDevice())
+            .matching_policy(lci::matching_policy_t::tag_only)();
+      });
+    while (lci::counter_get(comp) < signals) progress();
+    lci::free_comp(&comp);
+  };
+  exchange(0, me, n - 1 - me, 60000);
+  exchange(me + 1, n, me, 60001);
 }
 
 // Registers nothing yet: getDeviceMR registers on a device when a transfer

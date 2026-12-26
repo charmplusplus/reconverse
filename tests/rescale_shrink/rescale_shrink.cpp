@@ -1,0 +1,291 @@
+// Rescales that remove and add processes, one PE per process.
+//
+//   reconverse_rescale_shrink <step> [<step> ...] +pe <processes>
+//
+// Each step is a comma-separated list of the PEs that leave, in the numbering
+// of that moment, and may end in +<n>: n processes join ("+2", "1,3+1"). The
+// test's launcher (expand.sh) starts those with the same steps and
+// +newcomer. In each pass every PE sends every PE, itself included, one
+// message of each size (small, eager, rendezvous), and contributes to a
+// reduction; PE 0 also broadcasts. A message carries its sender's launch rank
+// and the pass, and the receiver checks both against the membership it
+// computes itself. When PE 0 has every PE's report it starts the next step.
+//
+// A process that leaves returns from ConverseInitRescalable; main then prints
+// "left after rescale K". PE 0 prints "rescale_shrink: PASS".
+#include "converse.h"
+#include <ctype.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace {
+const int kSizes[] = {64, 4000, 300000};
+const int kNsizes = 3;
+
+struct Msg {
+  CmiMessageHeader header;
+  int pass, senderLaunch, senderPe, sizeIdx;
+};
+struct Red {
+  CmiMessageHeader header;
+  int pass, count;
+};
+
+struct Step {
+  std::vector<int> leave;
+  int join;
+};
+std::vector<Step> g_steps;
+int g_startPes = 0;                    // PEs at the start of the job
+int g_killCoord = 0;                   // -killcoord=<pid of the coordinator>
+int g_stopCoord = 0;                   // -stopcoord=<pid>: it answers no more
+int g_killJoin = 0;                    // -killjoin=<pid of the one that waits>
+std::vector<int> g_launchOf;           // current PE -> launch PE
+int g_launchPe = -1;
+int g_nextLaunch = 0;                  // the next process to join gets this
+int g_got = 0, g_bcast = 0, g_reported = 0;
+int dataH, bcastH, reportH, redH, armH, waitH;
+
+void die(const char *what, int a, int b) {
+  CmiAbort("rescale_shrink: PE %d pass %d: %s (%d, %d)\n", CmiMyPe(),
+           CmiRescalePass(), what, a, b);
+}
+
+// The membership after a step: those that stay, in order.
+std::vector<int> survivorsOf(int n, const std::vector<int> &leave) {
+  std::vector<int> r;
+  for (int p = 0; p < n; p++)
+    if (std::find(leave.begin(), leave.end(), p) == leave.end())
+      r.push_back(p);
+  return r;
+}
+
+// Brings g_launchOf to the membership after a step.
+void apply(const Step &s) {
+  std::vector<int> now;
+  for (int p : survivorsOf((int)g_launchOf.size(), s.leave))
+    now.push_back(g_launchOf[p]);
+  for (int i = 0; i < s.join; i++) now.push_back(g_nextLaunch++);
+  g_launchOf = now;
+}
+
+void sendEmpty(int pe, int h) {
+  void *m = CmiAlloc(sizeof(CmiMessageHeader));
+  CmiSetHandler(m, h);
+  CmiSyncSendAndFree(pe, sizeof(CmiMessageHeader), m);
+}
+
+void check() {
+  if (g_got == CmiNumPes() * kNsizes && g_bcast == 1) sendEmpty(0, reportH);
+}
+
+void dataHandler(void *v) {
+  Msg *m = (Msg *)v;
+  if (m->pass != CmiRescalePass()) die("message of another pass", m->pass, 0);
+  if (m->senderPe < 0 || m->senderPe >= CmiNumPes())
+    die("sender out of range", m->senderPe, CmiNumPes());
+  if (g_launchOf[m->senderPe] != m->senderLaunch)
+    die("message from the wrong process", m->senderLaunch, m->senderPe);
+  const char *p = (const char *)v;
+  for (int i = sizeof(Msg); i < kSizes[m->sizeIdx]; i++)
+    if (p[i] != (char)(m->senderLaunch + m->pass)) die("payload", i, p[i]);
+  CmiFree(v);
+  g_got++;
+  check();
+}
+
+void bcastHandler(void *v) {
+  Msg *m = (Msg *)v;
+  if (m->pass != CmiRescalePass()) die("broadcast of another pass", m->pass, 0);
+  CmiFree(v);
+  if (++g_bcast > 1) die("broadcast arrived twice", g_bcast, 0);
+  check();
+}
+
+void *merge(int *, void *local, void **remote, int n) {
+  for (int i = 0; i < n; i++) ((Red *)local)->count += ((Red *)remote[i])->count;
+  return local;
+}
+
+// PE 0: one report from each PE, and one more for the reduction
+void report() {
+  if (++g_reported < CmiNumPes() + 1) return;
+  if (CmiRescalePass() == (int)g_steps.size()) {
+    CmiPrintf("rescale_shrink: PASS with %d PEs\n", CmiNumPes());
+    CmiExit(0);
+    return;
+  }
+  void *m = CmiAlloc(sizeof(CmiMessageHeader));
+  CmiSetHandler(m, waitH);
+  CmiSyncSendAndFree(0, sizeof(CmiMessageHeader), m);
+}
+// PE 0: starts the next step once the processes it takes in are there
+void waitHandler(void *v) {
+  if (CmiRescaleWaiting() < g_steps[CmiRescalePass()].join) {
+    CmiSyncSendAndFree(0, sizeof(CmiMessageHeader), v);
+    return;
+  }
+  CmiFree(v);
+  for (int pe = CmiNumPes() - 1; pe >= 0; pe--) sendEmpty(pe, armH);
+}
+void reportHandler(void *v) {
+  CmiFree(v);
+  report();
+}
+void redHandler(void *v) {
+  Red *r = (Red *)v;
+  if (r->pass != CmiRescalePass() || r->count != CmiNumPes())
+    die("reduction", r->pass, r->count);
+  CmiFree(v);
+  report();
+}
+
+void armHandler(void *v) {
+  CmiFree(v);
+  const Step &step = g_steps[CmiRescalePass()];
+  const std::vector<int> &leave = step.leave;
+  std::vector<char> avail(CmiNumPes(), 1);
+  for (int p : leave) avail[p] = 0;
+  const char *why = CmiRescaleMembershipRefusal();
+  if (why != nullptr) {
+    if (CmiMyPe() == 0) CmiPrintf("rescale_shrink: refused: %s\n", why);
+    if (CmiMyPe() == 0) CmiExit(0);
+    return;
+  }
+  if (g_killCoord > 0 && CmiMyPe() == 0) {
+    kill(g_killCoord, SIGKILL);
+    while (kill(g_killCoord, 0) == 0) usleep(1000); // until expand.sh reaps it
+    g_killCoord = 0;
+  }
+  if (g_stopCoord > 0 && CmiMyPe() == 0) {
+    kill(g_stopCoord, SIGSTOP);
+    CmiRescaleWaiting(); // asks the coordinator
+    g_stopCoord = 0;
+  }
+  if (g_killJoin > 0) {
+    // The process that waits dies between the request and the rescale point,
+    // which must be postponed. The step is then made without it.
+    if (CmiMyPe() == 0) {
+      kill(g_killJoin, SIGKILL);
+      while (kill(g_killJoin, 0) == 0) usleep(1000); // until expand.sh reaps it
+    }
+    g_killJoin = 0;
+    CmiRescaleRequest(avail.data(), CmiNumPes(),
+                      CmiNumPes() - (int)leave.size() + step.join);
+    CmiSetRescalePending(1);
+    if (ConverseCleanup() != CMI_RESCALE_POSTPONED)
+      die("not postponed for the process that has gone", 0, 0);
+    g_steps[CmiRescalePass()].join = 0;
+  }
+  CmiRescaleRequest(avail.data(), CmiNumPes(),
+                    CmiNumPes() - (int)leave.size() + step.join);
+  CmiSetRescalePending(1);
+  ConverseCleanup();
+  // every queue is empty here, so nothing may postpone this point
+  die("the rescale point was postponed", 0, 0);
+}
+
+void start(int, char **) {
+  dataH = CmiRegisterHandler(dataHandler);
+  bcastH = CmiRegisterHandler(bcastHandler);
+  reportH = CmiRegisterHandler(reportHandler);
+  redH = CmiRegisterHandler(redHandler);
+  armH = CmiRegisterHandler(armHandler);
+  waitH = CmiRegisterHandler(waitHandler);
+  if (CmiRescaleJoining()) return;
+  const int pass = CmiRescalePass();
+  if (pass == 0) {
+    g_launchPe = CmiMyPe();
+    for (int i = 0; i < CmiNumPes(); i++) g_launchOf.push_back(i);
+    g_nextLaunch = CmiNumPes();
+  } else {
+    if (pass == CmiRescaleFirstPass()) {
+      // just joined: repeat the steps of the job so far
+      g_launchOf.clear();
+      for (int i = 0; i < g_startPes; i++) g_launchOf.push_back(i);
+      g_nextLaunch = g_startPes;
+      for (int k = 0; k < pass; k++) apply(g_steps[k]);
+      g_launchPe = g_launchOf[CmiMyPe()];
+      if (CmiMyPe() < CmiRescaleKeptNodes()) die("joined below", CmiMyPe(), 0);
+    } else {
+      const std::vector<int> was = g_launchOf;
+      apply(g_steps[pass - 1]);
+      for (int p = 0; p < (int)was.size(); p++) {
+        const int now = CmiRescaleNewNode(p);
+        const std::vector<int> &l = g_steps[pass - 1].leave;
+        const bool left = std::find(l.begin(), l.end(), p) != l.end();
+        if (left ? now != -1 : now < 0 || g_launchOf[now] != was[p])
+          die("CmiRescaleNewNode", p, now);
+      }
+    }
+    const Step &last = g_steps[pass - 1];
+    if (CmiRescaleMembershipChanged() != (!last.leave.empty() || last.join > 0))
+      die("CmiRescaleMembershipChanged", CmiRescaleMembershipChanged(), 0);
+    if (CmiRescaleKeptNodes() != CmiNumPes() - g_steps[pass - 1].join)
+      die("CmiRescaleKeptNodes", CmiRescaleKeptNodes(), CmiNumPes());
+  }
+  if ((int)g_launchOf.size() != CmiNumPes() ||
+      CmiNumNodes() != CmiNumPes() || CmiMyNode() != CmiMyPe())
+    die("PE count", (int)g_launchOf.size(), CmiNumPes());
+  if (g_launchOf[CmiMyPe()] != g_launchPe) die("my PE", g_launchPe, 0);
+  g_got = g_bcast = g_reported = 0;
+
+  for (int pe = 0; pe < CmiNumPes(); pe++)
+    for (int k = 0; k < kNsizes; k++) {
+      Msg *m = (Msg *)CmiAlloc(kSizes[k]);
+      memset((char *)m + sizeof(CmiMessageHeader), g_launchPe + pass,
+             kSizes[k] - sizeof(CmiMessageHeader));
+      CmiSetHandler(m, dataH);
+      m->pass = pass;
+      m->senderLaunch = g_launchPe;
+      m->senderPe = CmiMyPe();
+      m->sizeIdx = k;
+      CmiSyncSendAndFree(pe, kSizes[k], m);
+    }
+  if (CmiMyPe() == 0) {
+    Msg *m = (Msg *)CmiAlloc(sizeof(Msg));
+    CmiSetHandler(m, bcastH);
+    m->pass = pass;
+    CmiSyncBroadcastAllAndFree(sizeof(Msg), m);
+  }
+  Red *r = (Red *)CmiAlloc(sizeof(Red));
+  CmiSetHandler(r, redH);
+  r->pass = pass;
+  r->count = 1;
+  CmiReduce(r, sizeof(Red), merge);
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  for (int i = 1; i < argc && argv[i][0] != '-' &&
+                  (argv[i][0] != '+' || isdigit(argv[i][1])); i++) {
+    Step s = {{}, 0};
+    char *plus = strchr(argv[i], '+');
+    if (plus != nullptr) {
+      s.join = atoi(plus + 1);
+      *plus = '\0';
+    }
+    for (char *t = strtok(argv[i], ","); t != nullptr; t = strtok(nullptr, ","))
+      s.leave.push_back(atoi(t));
+    g_steps.push_back(s);
+  }
+  for (int i = 1; i < argc; i++)
+    if (strncmp(argv[i], "-start=", 7) == 0) g_startPes = atoi(argv[i] + 7);
+  for (int i = 1; i < argc; i++)
+    if (strncmp(argv[i], "-killcoord=", 11) == 0)
+      g_killCoord = atoi(argv[i] + 11);
+    else if (strncmp(argv[i], "-stopcoord=", 11) == 0)
+      g_stopCoord = atoi(argv[i] + 11);
+    else if (strncmp(argv[i], "-killjoin=", 10) == 0)
+      g_killJoin = atoi(argv[i] + 10);
+  ConverseInitRescalable(argc, argv, (CmiStartFn)start);
+  printf("rescale_shrink: launch PE %d left after rescale %d\n", g_launchPe,
+         CmiRescalePass());
+  return 0;
+}
