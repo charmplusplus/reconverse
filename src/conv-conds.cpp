@@ -165,8 +165,6 @@ static ccd_cond_callbacks &condLists() {
  */
 // Default resolution of .005 seconds aka 5 milliseconds
 #define CCD_DEFAULT_RESOLUTION 5.0e-3
-// lastCheck after CcdCallBacksReset: the next check leaves nSkip as it is
-#define CCD_NO_LAST_CHECK (-1.0)
 
 struct ccd_periodic_callbacks {
   double lastCheck; /*Time of last check*/
@@ -336,7 +334,7 @@ void CcdCallBacks(void) {
      exists, which is what CsdPeriodic()'s second guard exists to prevent. */
   unsigned int nSkip = o->nSkip;
   double elapsed = curWallTime - o->lastCheck;
-  if (o->lastCheck != CCD_NO_LAST_CHECK && elapsed > 0.0) {
+  if (elapsed > 0.0) {
     nSkip = (unsigned int)(nSkip * fmax(0.5, fmin(2.0, o->resolution / elapsed)));
   }
 #define minSkip 1u
@@ -372,6 +370,6 @@ void CcdCallBacksReset(void *ignored) {
      count learned under the old conditions is stale -- check again next
      iteration rather than coasting on it. */
   _ccd_numchecks = o->nSkip = 1;
-  o->lastCheck = CCD_NO_LAST_CHECK; // no clock read: a PE that exchanges
-                                    // messages changes state at every one
+  /* lastCheck stays: a PE that exchanges messages changes state at every one,
+     so no clock read here, and from nSkip 1 the next check gives 1 or 2. */
 }

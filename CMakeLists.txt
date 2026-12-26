@@ -260,7 +260,8 @@ target_compile_features(reconverse PUBLIC cxx_std_17)
 # TLS model makes that a call to __tls_get_addr, and the scheduler loop does
 # dozens per iteration. initial-exec makes it one load. A program that opens
 # the library with dlopen can use it too while the library's thread-local
-# storage is small (about 1 KB; the loader reserves about 1.6 KB for this).
+# storage is small (about 1 KB; glibc reserves about 1.6 KB, shared by all such
+# libraries of the process; see README.md).
 option(RECONVERSE_FAST_SHARED_TLS
   "shared library: initial-exec thread-local variables and direct internal calls" ON)
 if(RECONVERSE_FAST_SHARED_TLS AND BUILD_SHARED_LIBS AND NOT MSVC AND NOT APPLE)

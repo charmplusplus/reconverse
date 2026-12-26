@@ -949,8 +949,8 @@ int CsdScheduler(int maxmsgs);
    calling it again replaces the source, and a null ready removes it. Returns 1,
    or 0 if this scheduler does not poll sources (+old-scheduler,
    +randomized_msgq): use a CcdCallFnAfter timer then.
-   - ready() is called several times per scheduler iteration on an idle PE: it
-     must be cheap and must not block.
+   - ready() is called in every scheduler iteration on an idle PE: it must be
+     cheap and must not block.
    - A ready source gets a turn after one or two messages of the PE's own
      queue, and a source that stays ready takes turns with that queue. It waits
      while messages from other PEs keep arriving.
