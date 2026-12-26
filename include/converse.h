@@ -2041,13 +2041,15 @@ CLINKAGE int CmiThreadQueueSegmentCounts(int urgent, long *allocated, long *recy
 /* Keep this PE's sends off the shared-memory pool until the matching
    CmiIpcEndNetworkOnly(); nestable.
 
-   A layer that follows a one-sided put with a notification needs this. The
-   put crosses the network, but a notification handed to a peer process on
-   this host would go through the pool, which does not wait for the network:
-   it can arrive before the data has landed, and the receiver's callback would
-   run on a buffer that is still stale. Sending the notification over the
-   backend instead leaves it behind the put's local completion, which is the
-   ordering the network path has always relied on.
+   A layer that follows a one-sided put with a notification before the put's
+   data is known to have landed needs this (after CmiIssueRputSignal's
+   acknowledgement, say; CmiIssueRput's comes after the data). The put
+   crosses the network, but a notification handed to a peer process on this
+   host would go through the pool, which does not wait for the network: it can
+   arrive before the data has landed, and the receiver's callback would run on
+   a buffer that is still stale. Sending the notification over the backend
+   instead keeps it on the network with the put, which orders it behind the
+   data where the network orders a send after an earlier write.
 
    Only sends the pool would otherwise have carried are affected: a send to
    this process, to another host, or over CmiRecommendedIpcBlockCutoff() takes

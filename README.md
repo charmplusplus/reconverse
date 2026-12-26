@@ -513,18 +513,20 @@ checks that it does not grow over repeated bursts.
 
 ### Ordering a notification behind a one-sided put
 
-A put issued through the communication backend is still in flight when it
-completes locally: local completion says the source buffer may be reused, not
-that the bytes are visible in the destination process. A notification sent
-straight after it -- "your buffer is filled" -- goes through the pool when the
-destination is a peer process on this host, and the pool does not wait for the
-network, so the notification can overtake the data it is announcing.
+A put issued with `CmiIssueRput` completes locally once its bytes are in the
+destination buffer, so a notification sent from its acknowledgement -- "your
+buffer is filled" -- arrives after the data, through the pool or the network.
+The acknowledgement of `CmiIssueRputSignal` says only that the source buffer
+may be reused; its signal is what says the data has landed. A notification
+sent from that acknowledgement goes through the pool when the destination is a
+peer process on this host, and the pool does not wait for the network, so the
+notification can overtake the data it is announcing.
 
-Reconverse closes this inside the runtime for the two places that put: the
-Converse zerocopy Direct API keeps a put's acknowledgement on the backend
+The Converse zerocopy Direct API keeps a put's acknowledgement on the backend
 (`CommRputLocalHandler`), and a persistent channel to a pool peer sends the
 payload inline rather than putting at all (`writeToBuffer`). A layer that
-issues its own puts has the same problem, and these to fix it with:
+sends a notification before its put is known to have landed can keep the
+notification off the pool with these:
 
 ```c
 void CmiIpcBeginNetworkOnly(void); /* sends from this PE stay on the backend */
