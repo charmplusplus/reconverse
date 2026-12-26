@@ -802,6 +802,12 @@ says whether a fired round's action has yet to start, which
 attachment that have been issued and have not completed locally (puts with
 signal and gets from another process), so that a runtime can wait for an
 object's own transfers before it migrates the object.
+`CmiDeviceCopyNotify(dst, src, n, stream, fn, arg)` issues a copy on a stream
+in the PE's batch of device copies and runs `fn(arg)` on that PE once the copy,
+and the work queued on the stream before it, have completed (n = 0: a wait
+for the stream); `CmiDeviceStagingAcquire(n)` and `CmiDeviceStagingRelease`
+lend the process's pinned buffers, so that a runtime that sends device data
+in its own messages copies it in and out as staged transfers do.
 
 Every build aborts on a put, get or signal through a detached attachment or
 one whose owner ended it, on a put or get through a target whose region or

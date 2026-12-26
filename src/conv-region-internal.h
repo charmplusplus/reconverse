@@ -220,6 +220,7 @@ struct DeviceCopy {
   // other kinds: the transfer's context (conv-region.cpp), which
   // deviceEntryDone uses; handle and rec are null for the owner's entries
   void *net;
+  void (*notify)(void *); // kNotify: run with net (CmiDeviceCopyNotify)
 };
 // What a batch entry's completion does: count a copy that has completed,
 // or issue a network transfer that waited for the stream (design 8.2 (c)).
@@ -228,7 +229,8 @@ struct DeviceCopy {
 // stream, then the get request; kStagedArrival, the owner's copy of a put
 // message into its device region; kStagedReply, the owner's copy out of its
 // device region, then the reply; kStagedGetDone, the reader's copy of the
-// reply into device memory.
+// reply into device memory. kNotify: a copy of the layer above
+// (CmiDeviceCopyNotify), whose function runs.
 enum DeviceCopyKind : uint8_t {
   kDeviceCopy = 0,
   kNetPut,
@@ -237,7 +239,8 @@ enum DeviceCopyKind : uint8_t {
   kStagedGet,
   kStagedArrival,
   kStagedReply,
-  kStagedGetDone
+  kStagedGetDone,
+  kNotify
 };
 
 // Per-PE state, touched only by its PE.
@@ -290,12 +293,12 @@ const CmiDeviceOps *needDeviceOps(const char *call);
 // Issues the copy on stream (aborts if it fails) and adds c to this PE's
 // batch on stream and the stream's device, counted as created for QD (the
 // batch's completion processes it); a batch on another stream or device,
-// and one of 256, gets its completion recorded.
-void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
-                 const DeviceCopy &c);
+// and one of 256, gets its completion recorded. Returns the stream's device.
+int deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
+                const DeviceCopy &c);
 // conv-region.cpp: an entry of a kind other than kDeviceCopy, whose stream's
 // work has completed: issues a network transfer, sends a staged transfer's
-// message, or ends a staged transfer's copy.
+// message, ends a staged transfer's copy, or runs a kNotify entry's function.
 void deviceEntryDone(const DeviceCopy &c);
 // How device puts and gets from this process to t's device region in
 // another process travel where they do not take the IPC path, both the

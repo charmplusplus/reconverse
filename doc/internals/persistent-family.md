@@ -664,6 +664,23 @@ it before then. Charm++'s layer above (G5) assumes in `countItOf` and
 returns; device puts break that assumption and G5 has to count them at
 their completion.
 
+**Copies of the layer above.** `CmiDeviceCopyNotify(dst, src, n, stream,
+fn, arg)` lets a runtime that carries some device transfers itself (Charm++
+under `+region_messages`: a put into an element's device region arrives as
+a message, and the owner copies it in) use the same batches. It calls
+`deviceIssue` with an entry of kind `kNotify` that holds `fn` and `arg`, so
+the copy is issued on the caller's stream at the call, its completion is
+recorded with the batch's, and `batchDone` runs `fn(arg)`
+(`deviceEntryDone`) in the batch's order of entries, on the issuing PE,
+before QD processes the batch. A 0-byte entry is a wait for the work queued
+on the stream. The call returns the stream's device, as `copyAsync` does. No
+other state is kept: the entry has no handle, registration or counter, and
+the caller learns everything from `fn`. Since `batchDone` runs from
+`CmiRegionDevicePoll` and from any call of the table's `poll`, including
+one the layer above makes while it waits for a copy of its own, `fn` must
+not wait for another device completion; Charm++'s only records its context
+and sends itself a message.
+
 ### Host peers: IPC mappings
 
 A device put or get from a host peer copies through this process's IPC
@@ -1023,7 +1040,8 @@ after the call, so it needs to exist only until the batch closes, as on
 every other path.
 
 **Pinned buffers.** The process keeps one pool (`stagingAcquire`,
-`stagingRelease` in `conv-region-device.cpp`), shared by its PEs under a
+`stagingRelease` in `conv-region-device.cpp`; exported to the layer above
+as `CmiDeviceStagingAcquire` and `CmiDeviceStagingRelease`), shared by its PEs under a
 lock (staging is not a hot path; `allocPinned` and `freePinned` run outside
 it), by power-of-two size class from 4 KiB (decision Q109). A released
 buffer is kept if the process's unused buffers, it included, stay within

@@ -74,12 +74,13 @@ void contributePeerRuns(std::vector<std::pair<CounterLine *, CmiAttachmentRec *>
 }
 
 // The completion of one batch, on the PE that issued it: each entry of
-// another kind (a network transfer, a staged transfer's step) goes on
-// (deviceEntryDone), and is ended there or later; each copy's
-// region and counter are checked against its target's generations (a host
-// peer's through the owner's area); each counter is decremented once by the
-// number of the batch's puts it received (design 5.3 (a) and (b) with weight
-// k), and each host peer's region slot counts its puts without a counter;
+// another kind (a network transfer, a staged transfer's step, a copy of the
+// layer above) goes on (deviceEntryDone), in the batch's order, and is ended
+// there or later; each copy's region and counter are checked against its
+// target's generations (a host peer's through the owner's area); each
+// counter is decremented once by the number of the batch's puts it received
+// (design 5.3 (a) and (b) with weight k), and each host peer's region slot
+// counts its puts without a counter;
 // then each local counter; then each copy ends on its handle and
 // registration (as putLocalDone does), and QD processes the copies.
 void batchDone(void *arg) {
@@ -147,15 +148,17 @@ const CmiDeviceOps *needDeviceOps(const char *call) {
   return ops;
 }
 
-void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
-                 const DeviceCopy &c) {
+int deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
+                const DeviceCopy &c) {
   qdCount(1, 0); // the batch entry, processed at the batch's completion
   const CmiDeviceOps *ops = deviceOps();
   // called for 0 bytes too: the table returns the stream's device
   int dev = ops->copyAsync(dst, src, bytes, stream);
   if (dev < 0)
     CmiAbort("%s: a device copy of %zu bytes from %p to %p on stream %p "
-             "failed\n", c.put ? "CmiPut" : "CmiGet", bytes, src, dst, stream);
+             "failed\n",
+             c.kind == kNotify ? "CmiDeviceCopyNotify" : c.put ? "CmiPut" : "CmiGet",
+             bytes, src, dst, stream);
   if (t_open != nullptr && (t_open->stream != stream || t_open->dev != dev))
     closeBatch(ops);
   if (t_open == nullptr) {
@@ -171,9 +174,21 @@ void deviceIssue(void *dst, const void *src, size_t bytes, void *stream,
   }
   t_open->copies.push_back(c);
   if (t_open->copies.size() >= kBatchMax) closeBatch(ops);
+  return dev;
 }
 
 } // namespace cmi_region
+
+int CmiDeviceCopyNotify(void *dst, const void *src, size_t n, void *stream,
+                        void (*fn)(void *), void *arg) {
+  needDeviceOps("CmiDeviceCopyNotify");
+  if (fn == nullptr) CmiAbort("CmiDeviceCopyNotify: fn is NULL\n");
+  DeviceCopy c{};
+  c.kind = kNotify;
+  c.net = arg;
+  c.notify = fn;
+  return deviceIssue(dst, src, n, stream, c);
+}
 
 // ---------------------------------------------------------------------------
 // The process's pinned buffers for staging through host memory (doc/
@@ -258,6 +273,15 @@ void stagingRelease(void *p, size_t n) {
 }
 
 } // namespace cmi_region
+
+void *CmiDeviceStagingAcquire(size_t n) {
+  needDeviceOps("CmiDeviceStagingAcquire");
+  return stagingAcquire(n, "CmiDeviceStagingAcquire");
+}
+
+void CmiDeviceStagingRelease(void *p, size_t n) {
+  if (p != nullptr) stagingRelease(p, n);
+}
 
 void CmiRegionSetDeviceOps(const CmiDeviceOps *ops) {
   if (ops == nullptr || ops->pointerDevice == nullptr ||
