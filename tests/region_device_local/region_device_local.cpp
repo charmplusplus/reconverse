@@ -63,6 +63,15 @@
                one per device
     zero_dev   a 0-byte put on S0 with device 0 current, then a put on S1
                with device 1 current: the first completion is on device 0
+    notify     CmiDeviceCopyNotify, with no region: on one PE, a copy from
+               a pinned buffer (CmiDeviceStagingAcquire) to device memory and
+               a 0-byte wait on stream S, then a 0-byte wait on T, in one
+               handler; their completions held: S's batch has both entries
+               (one completion, closed by T), no function runs and QD
+               counts the three entries; released T's first, the functions
+               run T, then S's in their order (under the mock), each with
+               its entry still counted; the bytes are on the device; the
+               pool gives the released buffer back
     errors     the return codes: a put or get larger than its piece or past
                its end (CMI_REGION_ECAPACITY), a layout
                (CMI_REGION_EUNSUPPORTED), a counter-only target
@@ -80,6 +89,7 @@
     past_alloc      a device region whose last byte is past its allocation
     copy_fails      copyAsync fails
     no_ops_stream   a host put with a stream, no device operations
+    notify_no_ops   CmiDeviceCopyNotify with no device operations installed
     device_src_host, device_dst_host  (error-checking builds) device memory
                     as src of a host put, or dst of a host get
   With `native`, every case exits 77 (skipped) where there are fewer than
@@ -1569,6 +1579,74 @@ void opsChange() {
 }
 } // namespace aborts
 
+// ---------------------------------------------------------------- notify
+namespace notify {
+thread_local void *S, *T, *mem, *pin;
+thread_local std::vector<int> ran; // the tags of the functions run, in order
+void ranFn(void *arg) {
+  int tag = (int)(intptr_t)arg;
+  if (g_created.load() - g_processed.load() < 1)
+    fail("function %d: its entry is no longer counted for QD", tag);
+  if (tag == 1 && !g_native && memcmp(mem, pin, kPiece) != 0)
+    fail("function 1 ran before its copy landed");
+  ran.push_back(tag);
+  if (ran.size() == 3) sendMsg(CmiMyPe(), OP_FINISHED);
+}
+void on(Msg *m) {
+  switch (m->op) {
+  case OP_RUN:
+    S = makeStream(1);
+    T = makeStream(2);
+    mem = devAlloc(kPiece, 0);
+    pin = CmiDeviceStagingAcquire(kPiece);
+    for (int i = 0; i < kPiece; i++) ((unsigned char *)pin)[i] = pat(5, 0, i);
+    t_batchCalls.clear();
+    t_hold = true;
+    CmiDeviceCopyNotify(mem, pin, kPiece, S, ranFn, (void *)1);
+    CmiDeviceCopyNotify(nullptr, nullptr, 0, S, ranFn, (void *)2);
+    CmiDeviceCopyNotify(nullptr, nullptr, 0, T, ranFn, (void *)3);
+    sendMsg(CmiMyPe(), OP_NEXT);
+    break;
+  case OP_NEXT: // the scheduler has recorded T's batch since
+    if (!ran.empty()) fail("%zu functions ran before their completions", ran.size());
+    if (t_held.size() != 2 || t_batchCalls.size() != 2 || t_batchCalls[0].stream != S ||
+        t_batchCalls[0].k != 1 || t_batchCalls[1].stream != T || t_batchCalls[1].k != 0)
+      fail("%zu completions held, %zu recorded; expected S's with 1 copy, then T's",
+           t_held.size(), t_batchCalls.size());
+    if (g_created.load() - g_processed.load() != 3)
+      fail("QD: %ld entries counted, expected 3", g_created.load() - g_processed.load());
+    t_hold = false;
+    release(1);
+    release(0);
+    t_held.clear();
+    break;
+  case OP_FINISHED: {
+    int at[4] = {0, 0, 0, 0}; // each tag's position
+    for (int i = 0; i < 3; i++) at[ran[i]] = i;
+    // S's in their order; under the mock T's, released first, first
+    if (at[1] > at[2] || (!g_native && at[3] != 0))
+      fail("the functions ran %d %d %d", ran[0], ran[1], ran[2]);
+    expectDev(mem, 5, 0, 0, kPiece, "the copy's bytes");
+    CmiDeviceStagingRelease(pin, kPiece);
+    void *again = CmiDeviceStagingAcquire(kPiece);
+    if (again != pin) fail("the pool gave %p, not the released %p", again, pin);
+    CmiDeviceStagingRelease(again, kPiece);
+    sendMsg(0, OP_ACK);
+    break;
+  }
+  case OP_ACK: pass("functions at their batches' completions, QD counted"); break;
+  }
+}
+void start() {
+  g_on = on;
+  sendMsg(npes() - 1, OP_RUN);
+}
+void noOps() {
+  CmiDeviceCopyNotify(nullptr, nullptr, 0, nullptr, ranFn, nullptr);
+  fail("not refused");
+}
+} // namespace notify
+
 // ------------------------------------------------------------------ main
 static void (*g_start)() = nullptr;
 
@@ -1619,6 +1697,8 @@ static const Case kCases[] = {
     {"null_two_devices", devswitch::startNull},
     {"zero_dev", devswitch::startZero},
     {"errors", errors::start},
+    {"notify", notify::start},
+    {"notify_no_ops", notify::noOps},
     {"wrong_device", aborts::wrongDevice},
     {"not_device", aborts::notDevice},
     {"device_as_host", aborts::deviceAsHost},
@@ -1653,7 +1733,8 @@ int main(int argc, char **argv) {
   }
   g_noOps = strcmp(g_mode, "no_ops") == 0 ||
             strcmp(g_mode, "no_ops_stream") == 0 ||
-            strcmp(g_mode, "no_stage_members") == 0;
+            strcmp(g_mode, "no_stage_members") == 0 ||
+            strcmp(g_mode, "notify_no_ops") == 0;
   if (g_start == remote::start) g_on = remote::on; // every process
   g_base = g_native ? CmiDeviceOpsNative() : CmiDeviceOpsMock();
   if (g_base == nullptr) {
