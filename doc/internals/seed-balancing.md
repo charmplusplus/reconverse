@@ -31,11 +31,11 @@ With many processes most of those neighbors are in other processes. So, if there
 
 **Balancing.** The load of a PE is the length of its deque. `balance()` compares it with the average over the PE and its neighbors, rounded up. A PE above the average sends each neighbor below it the difference, within its own surplus and `+cldBatchMax`, and adds what it sent to its record of that neighbor's load. Rounding up lets a PE with a few seeds and idle neighbors send them; the sender keeps at least the average and raises no neighbor above it.
 
-A PE balances with the neighbors in its own process first, and with those in other processes only when it sent nothing here. Between processes it does not compare its own load but that of its group, the average over the PE and its neighbors in its process, rounded up. This is also the load it reports to neighbors in other processes. A PE that is empty for a moment, among others that have seeds, therefore gets seeds from its own process and not over the network. `+cldLocalC 0` turns both off: one graph, and each PE compares its own load with all its neighbors.
+A PE balances with the neighbors in its own process first, and what is then still surplus goes to those in other processes. Between processes it does not compare its own load but that of its group, the average over the PE and its neighbors in its process, rounded up. This is also the load it reports to neighbors in other processes. A PE that is empty for a moment, among others that have seeds, therefore gets seeds from its own process and not over the network. `+cldLocalC 0` turns both off: one graph, and each PE compares its own load with all its neighbors.
 
 `CldTakeSeed` calls `balance()` before it takes a seed, so a PE sends surplus away before it starts a long one. It skips the check if nothing changed since the last one (`balanceDue`).
 
-**Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. A PE that is not above the average sends a neighbor a status when its load differs from the last value it sent there by `+cldStatusDelta`, or has become 0 (at once), but otherwise not sooner than `+cldStatusInterval` after the last one. Both sides count the seeds of a batch as the receiver's: the sender in its record of the receiver's load, and the receiver in its record of what the sender believes. Without the second, a PE that is sent one seed and runs it has no change to report, and the sender keeps believing that it has work. A PE above the average sends no status, so its neighbors may believe its load is lower than it is, and send it seeds.
+**Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. A PE that is not above the average sends a neighbor a status when its load differs from the last value it sent there by `+cldStatusDelta`, or has become 0 (at once), but otherwise not sooner than `+cldStatusInterval` after the last one. Both sides count the seeds of a batch as the receiver's: the sender in its record of the receiver's load, and the receiver in its record of what the sender believes. Without the second, a PE that is sent one seed and runs it has no change to report, and the sender keeps believing that it has work. A check that sends seeds sends no statuses, so the other neighbors may believe the PE has a lower load than it does, and send it seeds. Between processes both sides count a batch as if all of it raised the group's load, which overstates it; the next status corrects that.
 
 Each status and batch carries a number that grows with every report the PE makes, and a report older than the last one applied is ignored. Otherwise two reports that run in the other order would leave an old load in place of 0, and an empty PE sends no other report. Reports from before a rescale are ignored as well.
 
@@ -57,23 +57,24 @@ Each status and batch carries a number that grows with every report the PE makes
 
 In the output of `+cldSeedStats`, the sum of *exported* over the sum of *created* is the mean number of times a seed moved, and the sum of *status* over the sum of *created* is the number of status messages per seed. *remote* counts the exported seeds that went to another process.
 
-`+cldC` trades the cost of status messages against the speed at which seeds spread. The effect of the preference for the own process on two Anvil nodes (256 PEs, 16 per process, one network device per process, benchmarks of charm's `benchmarks/charm++/seedFib`), median of 3 runs, times in seconds:
+More neighbors (`+cldC`, `+cldLocalC`) spread seeds faster and cost more status messages. The effect of the preference for the own process on two Anvil nodes (256 PEs, `+lci_ndevices 16`, the benchmarks in charm's `benchmarks/charm++/seedFib`), median of 3 runs, times in seconds. The first column of each pair was measured before the preference was added, which `+cldLocalC 0` should match:
 
-| | `+cldLocalC 0` | 4 (default) |
-|---|---|---|
-| `seedFib 56 20`, a tree of 126 M chares | 7.71 | 3.22 |
-| moves to another process per seed | 0.25 | 0.004 |
-| chares on the least and most loaded PE | 270 K, 847 K | 470 K, 511 K |
-| `seedFib 56 25`, a tree of 11 M chares | 2.51 | 2.39 |
-| `seedLoop 20 1000`, one PE creates 20 chares of 1 ms per PE | 0.050 | 0.039 |
-| `seedLoop 200 100`, one PE creates 200 chares of 0.1 ms per PE | 0.104 | 0.086 |
+| | 16 PEs per process: without | with | 64 PEs per process: without | with |
+|---|---|---|---|---|
+| `seedFib 56 20`, a tree of 126 M chares | 3.90 | 3.12 | 14.5 | 3.34 |
+| moves to another process per seed | 0.19 | 0.004 | 0.16 | 0.002 |
+| `seedLoop 20 1000`, one PE creates 20 chares of 1 ms per PE | 0.051 | 0.031 | 0.051 | 0.029 |
+| `seedLoop 200 100`, one PE creates 200 chares of 0.1 ms per PE | 0.083 | 0.076 | 0.096 | 0.086 |
+| `seedLoop 3 50000`, one PE creates 3 chares of 50 ms per PE | 0.90 | 0.50 | 0.91 | 0.46 |
 
-With 16 devices per process (`+lci_ndevices 16`) the first row is 3.90 and 3.13. There, `+cldC 4` instead of 6 made no difference to the tree; `+cldC 12` was a little faster in the first loop.
+With one network device per process, `seedFib 56 20` with 16 PEs per process took 7.71 without and 3.22 with it. `+cldLocalC 6` made the loops up to about 10% faster and the tree 3 to 5% slower.
 
 ## Limits of the neighborhood strategy
 
 - Priorities are ignored: a PE takes its seeds in deque order.
 - The load is the number of seeds that wait. A chare that has been constructed no longer counts, so chares with short constructors that do their work later can gather on few PEs. `rand` spreads those better: on the same two nodes, with 8 chares per PE that each live for 10 steps of 1 ms (`seedLoop 8 1000 10`), the busiest PE got about 100 chares, against about 45 with `rand`.
+- Ordinary messages that wait do not count as load either. A PE with many of them and no seeds reports 0 and is sent more seeds. This includes a chare whose constructor sends the chare a message that does the work: PEs run constructors, look idle, and get more.
+- Between processes a PE reports the average of its group, rounded up. An idle PE therefore looks busy to other processes while a neighbor in its own process still has a seed or runs its last one, which can delay the last seeds of a phase by about one seed.
 - Nothing takes a seed back. A seed that a PE holds waits while that PE runs a long entry method, even if other PEs are idle; the PE sends seeds away only between entry methods. With `rand`, a seed for the same process waits in the node queue, which any PE of the process takes from.
 - A PE sends seeds only between entry methods, at most `+cldBatchMax` per neighbor each time. If one entry method creates all the work of a large job, the seeds spread slowly.
 - Placement depends on timing. A Charm++ run recorded with `+record` may not replay if it creates chares on `CK_PE_ANY`.

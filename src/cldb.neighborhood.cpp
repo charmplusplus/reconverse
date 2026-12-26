@@ -47,7 +47,7 @@ static thread_local int nLocal = 0; // the first ones, in this process
 static thread_local std::vector<int> nbrLoad;     // last known load per nbr
 static thread_local std::vector<int> lastSent;    // last load sent per nbr
 
-// Every status and batch reports the sender's load. Two messages from one PE
+// Every status and batch reports the sender's load (see loadFor). Two messages from one PE
 // may run here in the other order, so a report has a number, which grows from
 // one to the next, and one older than the last applied is ignored: a PE that
 // reported 0 has nothing more to say, and an older load applied after it would
@@ -77,9 +77,6 @@ static thread_local int CldStatusHandlerIndex;
 
 // knobs (same values on every PE; parsed from the command line)
 static thread_local int cldC = 6;
-// EXPERIMENT, to be removed
-static thread_local bool idleRoundsDown = false; // +cldIdleRoundsDown
-static thread_local bool nodeGraph = false;      // +cldNodeGraph
 static thread_local int cldLocalC = 4; // 0: no preference for this process
 static thread_local int statusDelta = 2;
 static thread_local double statusInterval = 0.0; // seconds
@@ -114,7 +111,7 @@ struct StatusMsg {
 // packed, as an ALIGN_BYTES record holding the length and then the bytes.
 struct BatchHeader {
   char core[CmiMsgHeaderSizeBytes];
-  LoadReport report; // the sender's load after this export
+  LoadReport report; // the sender's load (loadFor) after this export
   int count;
   int pointers; // whether it holds pointers
 };
@@ -140,8 +137,6 @@ static int loadFor(int i) {
   long sum = myLoad();
   for (int k = 0; k < nLocal; ++k)
     sum += nbrLoad[k];
-  if (idleRoundsDown && seedDeque.empty())
-    return static_cast<int>(sum / (nLocal + 1));
   return static_cast<int>((sum + nLocal) / (nLocal + 1));
 }
 
@@ -167,7 +162,7 @@ static void pushSeed(char *msg, bool top) {
   balanceDue = true;
 }
 
-// This PE's load, for a message to neighbor i.
+// The load to report in a message to neighbor i.
 static LoadReport reportTo(int i) {
   int load = loadFor(i);
   lastSent[i] = load;
@@ -422,8 +417,6 @@ static void parseOptions(char **argv) {
                    "seed balancer: check the balance once per this many seeds");
   seedStats = CmiGetArgFlagDesc(argv, "+cldSeedStats",
                                 "seed balancer: print counts per PE at exit");
-  idleRoundsDown = CmiGetArgFlagDesc(argv, "+cldIdleRoundsDown", "EXPERIMENT");
-  nodeGraph = CmiGetArgFlagDesc(argv, "+cldNodeGraph", "EXPERIMENT");
   importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",
                                 "seed balancer: run the seeds a PE was sent "
                                 "before its own");
@@ -440,7 +433,7 @@ static void parseOptions(char **argv) {
 }
 
 // Vertex me's neighbors in the C-regular graph of N vertices.
-static std::vector<int> graphRow(int N, int C, int me, int seed = CLD_GRAPH_SEED) {
+static std::vector<int> graphRow(int N, int C, int me) {
   std::vector<int> row;
   if (N - 1 <= C) {
     // Too few for a simple C-regular graph: all the others.
@@ -449,7 +442,7 @@ static std::vector<int> graphRow(int N, int C, int me, int seed = CLD_GRAPH_SEED
         row.push_back(p);
     return row;
   }
-  RegularGraph g(N, C, seed);
+  RegularGraph g(N, C, CLD_GRAPH_SEED);
   row = g.neighbors(me);
   for (size_t i = 0; i < row.size(); ++i)
     if (row[i] == me || std::find(row.begin(), row.begin() + i, row[i]) != row.begin() + i)
@@ -463,14 +456,7 @@ static std::vector<int> graphRow(int N, int C, int me, int seed = CLD_GRAPH_SEED
 static void findNeighbors() {
   int me = CmiMyPe();
   int first = CmiNodeFirst(CmiMyNode()), size = CmiNodeSize(CmiMyNode());
-  std::vector<int> all;
-  if (nodeGraph && cldLocalC > 0 && size > 1 && CmiNumNodes() > 1) {
-    int rank = me - first;
-    for (int q : graphRow(CmiNumNodes(), cldC, CmiMyNode(), CLD_GRAPH_SEED + rank))
-      all.push_back(CmiNodeFirst(q) + rank);
-  } else {
-    all = graphRow(CmiNumPes(), cldC, me);
-  }
+  std::vector<int> all = graphRow(CmiNumPes(), cldC, me);
   nbrs.clear();
   nLocal = 0;
   if (cldLocalC > 0 && CmiNumNodes() > 1) {

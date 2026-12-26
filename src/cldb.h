@@ -1,3 +1,5 @@
+#pragma once
+
 #include "converse.h"
 #include <stdio.h>
 #include <thread>

@@ -172,7 +172,7 @@ About 210 identifiers from classic's converse.h have no counterpart. The ones a 
 ### Returning
 
 - **Isomalloc and migratable threads** (AMPI stage 1, charm #4064 with reconverse #298, in review): reconverse gains migratable Cth threads and a CthIsomallocOps hook table; isomalloc itself stays on the Charm++ side (isomalloc.C with a new isomalloc-reconverse.C as libisomalloc, memory.C and memory-os-wrapper.C as the isomalloc memory module), because its context serialization is written against PUP, which sits above reconverse. TCharm and AMPI migrate again and tests/ampi runs its migration tests.
-- **Seed balancers**: a neighborhood-averaging balancer as an opt-in (reconverse #185).
+- **Seed balancers**: a neighborhood-averaging balancer, the default (reconverse #185).
 - **Job-wide abort**: LCI #209 and the reconverse abortAll call, so CmiAbort ends every rank under srun and lcrun.
 - **Stack traces** on CmiAbort and fatal signals, rewritten (reconverse #294), and **Converse futures** (Cfuture), ported (reconverse #295), both for standalone Converse programs and crash reports.
 - **Interoperation with MPI programs** (CharmLibInit): decided 2026-10-20 to return; reconverse #318 with charm #4130 bring it back for MPI_COMM_WORLD only (no sub-communicators).
