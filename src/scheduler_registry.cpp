@@ -67,6 +67,13 @@ void add_handler(QueuePollHandlerFn fn, unsigned period, unsigned phase)
     set_frequency(index, period, phase);
 }
 
+void init_slot_table() {
+    CpvInitialize(QueuePollHandlerFn *, poll_handlers);
+    CpvAccess(poll_handlers) = new QueuePollHandlerFn[SCHED_TABLE_SIZE];
+    CpvInitialize(int*, poll_handler_assigned);
+    CpvAccess(poll_handler_assigned) = new int[SCHED_TABLE_SIZE];
+}
+
 void add_list_of_handlers(const std::vector<std::pair<QueuePollHandlerFn, unsigned int>>& handlers){
     // total frequency
     unsigned int total = 0;
@@ -76,10 +83,6 @@ void add_list_of_handlers(const std::vector<std::pair<QueuePollHandlerFn, unsign
     if(total == 0) return; // nothing to add
     // loop through handlers and add them to the table
     // spread out based on normalized frequency
-    CpvInitialize(QueuePollHandlerFn *, poll_handlers);
-    CpvAccess(poll_handlers) = new QueuePollHandlerFn[SCHED_TABLE_SIZE];
-    CpvInitialize(int*, poll_handler_assigned);
-    CpvAccess(poll_handler_assigned) = new int[SCHED_TABLE_SIZE];
     for(unsigned int i=0; i<SCHED_TABLE_SIZE; i++){
         CpvAccess(poll_handler_assigned)[i] = 0;
         CpvAccess(poll_handlers)[i] = pollNoWork; // ensure valid callable in every slot
