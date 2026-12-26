@@ -31,7 +31,9 @@ The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB
 
 `CldTakeSeed` calls `balance()` before it takes a seed, so a PE sends surplus away before it starts a long one. It skips the check if nothing changed since the last one (`balanceDue`).
 
-**Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. A PE that is not above the average sends a neighbor a status when its load differs from the last value it sent there by `+cldStatusDelta`, or has become 0 (at once), but otherwise not sooner than `+cldStatusInterval` after the last one. Both sides count the seeds of a batch as the receiver's: the sender in its record of the receiver's load, and the receiver in its record of what the sender believes. Without the second, a PE that is sent one seed and runs it has no change to report, and the sender keeps believing that it has work. A PE above the average sends no status, so its neighbors may believe its load is lower than it is.
+**Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. A PE that is not above the average sends a neighbor a status when its load differs from the last value it sent there by `+cldStatusDelta`, or has become 0 (at once), but otherwise not sooner than `+cldStatusInterval` after the last one. Both sides count the seeds of a batch as the receiver's: the sender in its record of the receiver's load, and the receiver in its record of what the sender believes. Without the second, a PE that is sent one seed and runs it has no change to report, and the sender keeps believing that it has work. A PE above the average sends no status, so its neighbors may believe its load is lower than it is, and send it seeds.
+
+Each status and batch carries a number that grows with every report the PE makes, and a report older than the last one applied is ignored. Otherwise two reports that run in the other order would leave an old load in place of 0, and an empty PE sends no other report. Reports from before a rescale are ignored as well.
 
 **Batches.** The seeds for one neighbor travel in one message. To a PE of the same process it holds pointers to them. To another process it holds copies. Each seed is packed before it is copied, with the pack function its info function names, because an unpacked Charm++ envelope holds pointers. The receiver copies each seed out and frees the message, so that a seed that waits does not hold a receive buffer. A message to another process stops growing at 64 KB, but holds at least one seed.
 
@@ -39,7 +41,7 @@ The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB
 
 | Option | Default | Meaning |
 |---|---|---|
-| `+cldC` | 6 | neighbors per PE, an even number from 4 |
+| `+cldC` | 6 | neighbors per PE, an even number from 4 to 64 |
 | `+cldStatusDelta` | 2 | load change that is worth a status message |
 | `+cldStatusInterval` | 0 | least time between two statuses to a neighbor, in microseconds |
 | `+cldBatchMax` | 64 | most seeds in one message |
@@ -48,13 +50,24 @@ The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB
 | `+cldSeedStats` | off | print each PE's counts at exit |
 | `+cldImportTop` | off | for experiments: run seeds from neighbors first |
 
-In the output of `+cldSeedStats`, the sum of *exported* over the sum of *created* is the mean number of times a seed moved.
+In the output of `+cldSeedStats`, the sum of *exported* over the sum of *created* is the mean number of times a seed moved, and the sum of *status* over the sum of *created* is the number of status messages per seed.
+
+`+cldC` trades the cost of status messages against the speed at which seeds spread. On two Anvil nodes (256 PEs, 16 per process, benchmarks of charm's `benchmarks/charm++/seedFib`), times in seconds:
+
+| | `+cldC 4` | 6 | 8 | 12 |
+|---|---|---|---|---|
+| `seedFib 46 20`, a tree of 1 M chares | 0.059 | 0.079 | 0.098 | 0.136 |
+| status messages per seed | 0.6 | 0.9 | 1.2 | 1.7 |
+| `seedLoop 20 1000`, one PE creates 20 chares of 1 ms per PE | 0.078 | 0.050 | 0.041 | 0.034 |
 
 ## Limits of the neighborhood strategy
 
 - Priorities are ignored: a PE takes its seeds in deque order.
-- The load is the number of seeds that wait. A chare that has been constructed no longer counts, so chares with short constructors that do their work later can gather on few PEs. `rand` spreads those better.
+- The load is the number of seeds that wait. A chare that has been constructed no longer counts, so chares with short constructors that do their work later can gather on few PEs. `rand` spreads those better: on the same two nodes, with 8 chares per PE that each live for 10 steps of 1 ms (`seedLoop 8 1000 10`), the busiest PE got about 100 chares, against about 45 with `rand`.
+- Nothing takes a seed back. A seed that a PE holds waits while that PE runs a long entry method, even if other PEs are idle; the PE sends seeds away only between entry methods. With `rand`, a seed for the same process waits in the node queue, which any PE of the process takes from.
 - A PE sends seeds only between entry methods, at most `+cldBatchMax` per neighbor each time. If one entry method creates all the work of a large job, the seeds spread slowly.
 - Placement depends on timing. A Charm++ run recorded with `+record` may not replay if it creates chares on `CK_PE_ANY`.
-- Under `+old-scheduler`, seeds run and move only when the PE's other queues are empty.
+- Under `+old-scheduler`, seeds run and move only when the PE's other queues and the process's node queues are empty.
+- Under the default scheduler, a PE that always has other messages runs seeds only in the iterations that reach a seed slot first, which is at least 7 of 64 with the default weights. The slots of a source are next to each other in the table, so these turns come together. This also holds for a stream of node-level messages that arrives from the network; `CldSeedCount()` helps only against one that is already queued.
+- Under `+randomized_msgq`, a seed that a PE has taken into its pool no longer counts as load and cannot move. Use that option to test, not to time.
 - Every PE is a vertex of its own, and each builds the whole graph at start-up. Neighbors are mostly in other processes when there are many.

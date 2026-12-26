@@ -141,6 +141,21 @@ jobs:
         run: |
           for d in $TEST_DIRS; do TESTRUN_PROCS=2 make -C $d test; done
 
+      # The other seed balancer: megatest creates chares on CK_PE_ANY, whose
+      # envelopes it packs to send to another process. charmc links the
+      # shared libreconverse, so the test programs need no new build.
+      - name: Test the neighborhood seed balancer
+        id: seedlb
+        if: steps.tier.outcome == 'success'
+        continue-on-error: true
+        working-directory: charm
+        run: |
+          B=$PWD/reconverse-linux-x86_64
+          cmake "$B" -DRECONVERSE_SEED_LB=neighborhood
+          make -C "$B" -j4 reconverse
+          make -C tests/charm++/megatest test
+          TESTRUN_PROCS=2 make -C tests/charm++/megatest test
+
       # Turns the outcomes above into the advisory. Succeeds whatever Charm++
       # did, unless Charm++ could not be cloned: then nothing was tested.
       - name: Report (advisory)
@@ -153,11 +168,13 @@ jobs:
           O_TIER: ${{ steps.tier.outcome }}
           O_TEST1: ${{ steps.test1.outcome }}
           O_TEST2: ${{ steps.test2.outcome }}
+          O_SEEDLB: ${{ steps.seedlb.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           failed=""
           for s in "build Charm++:$O_BUILD" "build test tier:$O_TIER" \
-                   "tests, 1 process:$O_TEST1" "tests, 2 processes:$O_TEST2"; do
+                   "tests, 1 process:$O_TEST1" "tests, 2 processes:$O_TEST2" \
+                   "neighborhood seed balancer:$O_SEEDLB"; do
             case "${s##*:}" in failure) failed="$failed ${s%:*};";; esac
           done
           marker='<!-- charm-ci-advisory -->'

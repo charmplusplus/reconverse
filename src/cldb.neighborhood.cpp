@@ -44,6 +44,21 @@ static thread_local std::vector<int> nbrs;        // neighbor PE ids
 static thread_local std::vector<int> nbrLoad;     // last known load per nbr
 static thread_local std::vector<int> lastSent;    // last load sent per nbr
 
+// Every status and batch reports the sender's load. Two messages from one PE
+// may run here in the other order, so a report has a number, which grows from
+// one to the next, and one older than the last applied is ignored: a PE that
+// reported 0 has nothing more to say, and an older load applied after it would
+// stay. A report from before the last rescale is ignored too.
+struct LoadReport {
+  int srcPe;
+  int load;
+  unsigned int number;
+  int pass; // rescales the sender has been through
+};
+static thread_local unsigned int lastNumber = 0;           // of this PE's reports
+static thread_local std::vector<unsigned int> nbrReported; // last applied
+static thread_local int pass = 0;
+
 static thread_local std::vector<double> lastSentTime; // only with an interval
 static thread_local int nextNbr = 0; // where the next export round starts
 // Something changed since the last balance check: the deque, a neighbor's load,
@@ -81,8 +96,7 @@ static thread_local size_t statMaxLoad = 0; // longest deque
 
 struct StatusMsg {
   char core[CmiMsgHeaderSizeBytes];
-  int srcPe;
-  int load;
+  LoadReport report;
 };
 
 // The seeds for one neighbor. Within a process the header is followed by
@@ -90,8 +104,7 @@ struct StatusMsg {
 // packed, as an ALIGN_BYTES record holding the length and then the bytes.
 struct BatchHeader {
   char core[CmiMsgHeaderSizeBytes];
-  int srcPe;
-  int srcLoad; // the sender's load after this export
+  LoadReport report; // the sender's load after this export
   int count;
   int pointers; // whether it holds pointers
 };
@@ -129,11 +142,26 @@ static void pushSeed(char *msg, bool top) {
   balanceDue = true;
 }
 
-// Neighbor i was just told this load, in a status or a batch.
-static void recordSent(int i, int load) {
-  lastSent[i] = load;
+// This PE's load, for a message to neighbor i.
+static LoadReport reportTo(int i) {
+  lastSent[i] = myLoad();
   if (statusInterval > 0)
     lastSentTime[i] = CmiWallTimer();
+  return {CmiMyPe(), myLoad(), ++lastNumber, pass};
+}
+
+// Applies a report. Returns the neighbor's index, or -1 if the report is from
+// before the last rescale. (No PE handles a message between the rescale point
+// and its CldRescale, so none can be from a later pass.)
+static int applyReport(const LoadReport &r) {
+  if (r.pass != pass)
+    return -1;
+  int i = nbrIndexOf(r.srcPe);
+  if (i >= 0 && (int)(r.number - nbrReported[i]) > 0) {
+    nbrReported[i] = r.number;
+    nbrLoad[i] = r.load;
+  }
+  return i;
 }
 
 static void sendStatusIfStale(int i, int load, double now) {
@@ -150,11 +178,9 @@ static void sendStatusIfStale(int i, int load, double now) {
     }
   }
   StatusMsg *m = (StatusMsg *)CmiAlloc(sizeof(StatusMsg));
-  m->srcPe = CmiMyPe();
-  m->load = load;
+  m->report = reportTo(i);
   CmiSetHandler(m, CldStatusHandlerIndex);
   CmiSyncSendAndFree(nbrs[i], sizeof(StatusMsg), (char *)m);
-  recordSent(i, load);
   ++statStatusMsgs;
 }
 
@@ -189,10 +215,12 @@ static void exportBatch(int nbrIdx, int want) {
       int len, queueing, priobits;
       unsigned int *prioptr;
       CldPackFn pfn;
-      CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(CmiGetInfo(msg));
+      int infofn = CmiGetInfo(msg);
+      CldInfoFn ifn = (CldInfoFn)CmiHandlerToFunction(infofn);
       ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
       if (pfn) {
         pfn((void **)&msg);
+        CmiSetInfo(msg, infofn); // it may be a new message
         ifn(msg, &pfn, &len, &queueing, &priobits, &prioptr);
       }
       picked.push_back({msg, len});
@@ -212,8 +240,7 @@ static void exportBatch(int nbrIdx, int want) {
     }
     batch->pointers = 0;
   }
-  batch->srcPe = CmiMyPe();
-  batch->srcLoad = myLoad();
+  batch->report = reportTo(nbrIdx);
   batch->count = count;
   CmiSetHandler(batch, CldSeedBatchHandlerIndex);
   CmiSyncSendAndFree(destPe, (int)bytes, (char *)batch);
@@ -223,7 +250,6 @@ static void exportBatch(int nbrIdx, int want) {
   // Count them as the neighbor's from now on, so that the next check does not
   // send them again. The neighbor does the same to its lastSent.
   nbrLoad[nbrIdx] += count;
-  recordSent(nbrIdx, myLoad());
 }
 
 // Neighborhood averaging (Saletore, DMCC'90, Fig. 3): if this PE is above the
@@ -291,18 +317,15 @@ int CldSeedPollWeight() { return seedWeight; }
 
 static void CldStatusHandler(void *vmsg) {
   StatusMsg *m = static_cast<StatusMsg *>(vmsg);
-  int i = nbrIndexOf(m->srcPe);
-  if (i >= 0)
-    nbrLoad[i] = m->load;
+  applyReport(m->report);
   balanceDue = true;
   CmiFree(m);
 }
 
 static void CldSeedBatchHandler(void *vmsg) {
   BatchHeader *batch = static_cast<BatchHeader *>(vmsg);
-  int i = nbrIndexOf(batch->srcPe);
+  int i = applyReport(batch->report);
   if (i >= 0) {
-    nbrLoad[i] = batch->srcLoad;
     // The sender added these seeds to its record of this PE's load. Without
     // this, a PE that is sent one seed, runs it and is empty again would see
     // no change to report, and the sender would believe it has a seed forever.
@@ -341,7 +364,7 @@ void CldPlaceNodeSeed(void *msg, int infofn) { CldPlaceSeed(msg, infofn); }
 
 static void parseOptions(char **argv) {
   CmiGetArgIntDesc(argv, "+cldC", &cldC,
-                   "seed balancer: neighbors per PE, an even number from 4");
+                   "seed balancer: neighbors per PE, an even number from 4 to 64");
   CmiGetArgIntDesc(argv, "+cldStatusDelta", &statusDelta,
                    "seed balancer: load change that is worth a status message");
   int us = 0;
@@ -364,9 +387,10 @@ static void parseOptions(char **argv) {
                                 "before its own");
   // With 2 neighbors the graph is a set of rings, most often more than one, and
   // seeds would not leave the ring they are created in.
-  if (cldC < 4 || cldC % 2 || statusDelta < 1 || us < 0 || batchMax < 1 ||
+  // Every PE builds the whole graph, which is slow with very many.
+  if (cldC < 4 || cldC > 64 || cldC % 2 || statusDelta < 1 || us < 0 || batchMax < 1 ||
       seedWeight < 1 || balancePeriod < 1)
-    CmiAbort("Seed balancer: +cldC must be even and at least 4, "
+    CmiAbort("Seed balancer: +cldC must be even and from 4 to 64, "
              "+cldStatusInterval at least 0, and +cldStatusDelta, "
              "+cldBatchMax, +cldSeedWeight and +cldBalancePeriod at least 1\n");
 }
@@ -391,11 +415,18 @@ static void findNeighbors() {
   nbrLoad.assign(nbrs.size(), 0);
   lastSent.assign(nbrs.size(), 0);
   lastSentTime.assign(nbrs.size(), 0.0);
+  nbrReported.assign(nbrs.size(), 0);
   nextNbr = 0;
   balanceDue = true;
 }
 
-void CldRescale() { findNeighbors(); }
+// Seeds in this PE's deque stay. Batches that wait in its queues still bring
+// their seeds, but what they and waiting statuses say of loads is ignored: the
+// records start again from 0 on both sides, and PE numbers may have changed.
+void CldRescale() {
+  ++pass;
+  findNeighbors();
+}
 
 void CldModuleInit(char **argv) {
   CldModuleGeneralInit(argv);

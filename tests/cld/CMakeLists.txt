@@ -13,6 +13,8 @@ add_test(NAME seed_tree-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TAR
 add_reconverse_executable(seed_waves seed_waves.cpp)
 add_test(NAME seed_waves-pe2 COMMAND seed_waves 0 20 +pe 2)
 add_test(NAME seed_waves COMMAND seed_waves 0 20 +pe 4)
+# load reports that run in another order than they were sent
+add_test(NAME seed_waves-randomized COMMAND seed_waves 0 200 +pe 4 +randomized_msgq)
 # many seeds in one batch, some of them large
 add_test(NAME seed_waves-flat COMMAND seed_waves 400 5 3000 +pe 4)
 add_test(NAME seed_waves-flat-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_waves> 400 5 3000 +pe 4)

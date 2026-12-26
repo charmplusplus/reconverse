@@ -24,7 +24,7 @@ static int reached(const RegularGraph &g) {
 
 int main() {
   int bad = 0, graphs = 0;
-  for (int C : {4, 6, 8, 16}) {
+  for (int C : {4, 6, 8, 16, 64}) {
     std::vector<int> sizes{1000, 4096, 32768};
     for (int N = C + 2; N <= 300; ++N) sizes.push_back(N);
     for (int N : sizes) {

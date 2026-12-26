@@ -26,14 +26,15 @@ void CldModuleGeneralInit(char **);
 void CldModuleInit(char **argv);
 
 // Take over a message that may run on any PE (CldEnqueue with CLD_ANYWHERE) or
-// in any process (CldNodeEnqueue with CLD_ANYWHERE).
+// in any process (CldNodeEnqueue with CLD_ANYWHERE). Called on a PE's thread.
 void CldPlaceSeed(void *msg, int infofn);
 void CldPlaceNodeSeed(void *msg, int infofn);
 
 // A strategy with a queue of its own is polled by the scheduler like the other
 // message sources (scheduler_take.h): CldTakeSeed removes one seed and returns
-// it, or returns nullptr. Every scheduler loop calls it, also when it is
-// empty, so a strategy can do its balancing there.
+// it, or returns nullptr. A strategy can do its balancing there: a scheduler
+// that finds no other work calls it, also when it is empty. A PE that has other
+// work reaches it less often (doc/internals/seed-balancing.md).
 void *CldTakeSeed();
 
 // Seeds waiting in this PE's queue: work of its own, for the scheduler.

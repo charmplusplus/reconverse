@@ -41,7 +41,7 @@ flowchart TB
     R3["Queues<br/>queue.h, queueing.cpp (Cqs priority queue), concurrentqueue.h (moodycamel MPMC)"]
     R4["Threads (Cth)<br/>threads.cpp (550) on boost fcontext; migratable when an Isomalloc provider is registered"]
     R5["Conditions and timers (Ccd)<br/>conv-conds.cpp (187)"]
-    R6["Seed balancing (Cld)<br/>cldb.cpp, cldb.rand.cpp (187)"]
+    R6["Seed balancing (Cld)<br/>cldb.cpp and one strategy, cldb.rand.cpp by default"]
     R7["Collectives<br/>collectives.cpp (592): broadcast, node broadcast, spanning tree, CmiReduce"]
     R8["Zero-copy RDMA<br/>conv-rdma.cpp, cmirdmautils.cpp (609): Ncpy get/put, registration"]
     R9["Persistent channels<br/>persist-comm.cpp (517)"]
