@@ -7,7 +7,8 @@
 //      priority queue (CsdSchedQueue, which also holds its self-sends) -- into one
 //      per-PE pool, and takes at
 //      most one message from each shared source -- node queue, node priority
-//      queue and, with CMK_TASKQUEUE, the task queue;
+//      queue, the seed balancer's queue and, with CMK_TASKQUEUE, the task
+//      queue;
 //   3. removes a uniformly random message from the pool and runs it.
 // Nothing bypasses the pool: messages the network just delivered, entries
 // Charm++ marks [expedited], and messages a handler re-enqueues (for example
@@ -89,6 +90,8 @@ bool fillPool(std::vector<void *> &pool) {
 #if CMK_TASKQUEUE
   took |= drainInto(pool, 1, CmiTakeTaskQueue);
 #endif
+  // one seed: the rest stay where the seed balancer can move them to other PEs
+  took |= drainInto(pool, 1, CldTakeSeed);
   // this PE's own sources: everything present when the drain starts. A thread
   // queue's size() counts a slot whose message is still being stored, but the
   // take stops at it, so the messages pushed after it wait for a later drain

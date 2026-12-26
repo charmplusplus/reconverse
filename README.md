@@ -55,6 +55,14 @@ Some general options include:
   header reconverse puts in front of each message is unaffected. Startup prints
   `Reconverse> allocator: jemalloc` when this is on.
 
+* **`RECONVERSE_SEED_LB`** (`neighborhood` by default)
+  The seed balancer: where messages that may run on any PE, such as Charm++
+  chares created on `CK_PE_ANY`, run. `rand` sends each to a random PE.
+  `neighborhood` keeps it on the PE that created it until a neighbor in a
+  random graph has less work. Its run-time options (`+cldC`, `+cldSeedStats`
+  and others) and its limits are in
+  [Seed balancing](doc/internals/seed-balancing.md).
+
 * **`RECONVERSE_SHRINK_EXPAND`** (`OFF` by default; Charm++ passes it as `CMK_SHRINK_EXPAND`)
   Lets a program rescale its job without a restart (see
   [No-restart rescale](#no-restart-rescale-reconverse_shrink_expand)). Defines

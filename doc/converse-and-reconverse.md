@@ -41,7 +41,7 @@ flowchart TB
     R3["Queues<br/>queue.h, queueing.cpp (Cqs priority queue), concurrentqueue.h (moodycamel MPMC)"]
     R4["Threads (Cth)<br/>threads.cpp (550) on boost fcontext; migratable when an Isomalloc provider is registered"]
     R5["Conditions and timers (Ccd)<br/>conv-conds.cpp (187)"]
-    R6["Seed balancing (Cld)<br/>cldb.cpp, cldb.rand.cpp (187)"]
+    R6["Seed balancing (Cld)<br/>cldb.cpp and one strategy, cldb.neighborhood.cpp by default"]
     R7["Collectives<br/>collectives.cpp (592): broadcast, node broadcast, spanning tree, CmiReduce"]
     R8["Zero-copy RDMA<br/>conv-rdma.cpp, cmirdmautils.cpp (609): Ncpy get/put, registration"]
     R9["Persistent channels<br/>persist-comm.cpp (517)"]
@@ -86,7 +86,7 @@ What is deliberately not in the picture: no comm thread (progress is a call in e
 | Zero-copy and persistent | Ncpy get/put, device zero-copy, persistent channels, all machine-layer specific. | Same APIs (conv-rdma.h, persistent.h) on the backend's registerMemory, issueRget and issueRput. |
 | Same-host IPC | PXSHM and XPMEM inside the machine layers (netlrts, verbs, gni). | A Converse-level pool, `+ipc`, with shm and xpmem transports, usable by any backend. |
 | Collectives | Spanning-tree broadcast and reductions in the machine-common code; CmiReduce with ID, struct and pup variants. | Spanning-tree broadcast, node broadcast, CmiReduce and CmiNodeReduce with merge functions only. Backend provides a barrier and nothing else. |
-| Seed balancing (Cld) | Many strategies in conv-ldb (rand, neighbor, workstealing, spray, ...). | rand and none; the Cld API is unchanged. Further strategies are a planned re-port (reconverse #185). |
+| Seed balancing (Cld) | Many strategies in conv-ldb (rand, neighbor, workstealing, spray, ...). | neighborhood averaging (default) and rand, chosen when reconverse is configured (`RECONVERSE_SEED_LB`); the Cld API is unchanged. |
 | Topology and affinity | Hostname exchange through charmrun; hwloc-based affinity. | Hosts identified by IP address, exchanged over the network; same `+setcpuaffinity` and `+pemap` options. |
 | CCS | charmrun hosts the server socket and forwards requests. | PE 0 hosts the socket; same CcsRegisterHandler and client library. |
 | Checkpoint and restart | Disk checkpoint, in-memory checkpoint with restart-phase hooks in converse.h. | Disk checkpoint through Charm++ unchanged (tests/charm++/chkpt passes in the Mac sweep). The converse-side in-memory checkpoint hooks are absent. |
@@ -172,7 +172,7 @@ About 210 identifiers from classic's converse.h have no counterpart. The ones a 
 ### Returning
 
 - **Isomalloc and migratable threads** (AMPI stage 1, charm #4064 with reconverse #298, in review): reconverse gains migratable Cth threads and a CthIsomallocOps hook table; isomalloc itself stays on the Charm++ side (isomalloc.C with a new isomalloc-reconverse.C as libisomalloc, memory.C and memory-os-wrapper.C as the isomalloc memory module), because its context serialization is written against PUP, which sits above reconverse. TCharm and AMPI migrate again and tests/ampi runs its migration tests.
-- **Seed balancers**: a re-port of the classic strategies as an opt-in (reconverse #185 plan).
+- **Seed balancers**: a neighborhood-averaging balancer as an opt-in (reconverse #185).
 - **Job-wide abort**: LCI #209 and the reconverse abortAll call, so CmiAbort ends every rank under srun and lcrun.
 - **Stack traces** on CmiAbort and fatal signals, rewritten (reconverse #294), and **Converse futures** (Cfuture), ported (reconverse #295), both for standalone Converse programs and crash reports.
 - **Interoperation with MPI programs** (CharmLibInit): decided 2026-10-20 to return; reconverse #318 with charm #4130 bring it back for MPI_COMM_WORLD only (no sub-communicators).

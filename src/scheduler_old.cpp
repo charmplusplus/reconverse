@@ -4,7 +4,8 @@
 // The body below is a copy of the loops that lived in scheduler.cpp before the
 // queue-registration work. Apart from the two function names, the only changes
 // are the +backend_poll_freq rate handling, the shared-memory IPC drain
-// (CmiSchedulerPollIpc, in both loops) and the +thread_queue_max and
+// (CmiSchedulerPollIpc, in both loops), the seed balancer's queue
+// (takeBeforeIdle) and the +thread_queue_max and
 // +node_queue_max bounds on the thread queue and the two node queues;
 // everything else is untouched on purpose. This is the known-good fallback to
 // compare the registered scheduler against, so please resist tidying it. The
@@ -15,9 +16,19 @@
 #include "converse_internal.h"
 #include "queue.h"
 #include "taskqueue.h"
+#include "cldb.h"
 #include <thread>
 
 CpvExtern(TaskQueue, CsdTaskQueue);
+
+// What runs only when the queues are empty: this PE's tasks, then a seed.
+static inline void *takeBeforeIdle() {
+#if CMK_TASKQUEUE
+  void *task = TaskQueuePopLocal();
+  if (task != nullptr) return task;
+#endif
+  return CldTakeSeed();
+}
 
 /**
  * The main scheduler loop for the Charm++ runtime.
@@ -170,9 +181,8 @@ void CsdSchedulerOld() {
           // process event
           CmiHandleMessage(msg);
         } else {
-          #if CMK_TASKQUEUE
-          // Check local task queue before going idle
-          void *task_msg = TaskQueuePopLocal();
+          // before going idle: a task or a seed
+          void *task_msg = takeBeforeIdle();
           if (task_msg != NULL) {
             if (CmiGetIdle()) {
               CmiSetIdle(false);
@@ -181,7 +191,6 @@ void CsdSchedulerOld() {
             // Found a task in our local queue
             CmiHandleMessage(task_msg);
           } else {
-          #endif
             // the processor is idle
             // if not already idle, set idle and raise condition
             if (!CmiGetIdle()) {
@@ -196,9 +205,7 @@ void CsdSchedulerOld() {
                 CcdRaiseCondition(CcdPROCESSOR_LONG_IDLE);
               }
             }
-          #if CMK_TASKQUEUE
           }
-          #endif
         }
         }        
       } 
@@ -220,9 +227,8 @@ void CsdSchedulerOld() {
           CmiHandleMessage(msg);
 
         } else {
-          #if CMK_TASKQUEUE
-          // Check local task queue before going idle
-          void *task_msg = TaskQueuePopLocal();
+          // before going idle: a task or a seed
+          void *task_msg = takeBeforeIdle();
           if (task_msg != NULL) {
             
             if (CmiGetIdle()) {
@@ -234,7 +240,6 @@ void CsdSchedulerOld() {
             CmiHandleMessage(task_msg);
 
           } else {
-          #endif
             // the processor is idle
             // if not already idle, set idle and raise condition
             if (!CmiGetIdle()) {
@@ -249,9 +254,7 @@ void CsdSchedulerOld() {
                 CcdRaiseCondition(CcdPROCESSOR_LONG_IDLE);
               }
             }
-          #if CMK_TASKQUEUE
           }
-          #endif
         }
       }
     }
@@ -415,9 +418,8 @@ void CsdSchedulePollOld() {
 
         } 
         else {
-          #if CMK_TASKQUEUE
-          //because idle, check task queue
-          void *task_msg = TaskQueuePopLocal();
+          // before going idle: a task or a seed
+          void *task_msg = takeBeforeIdle();
           if (task_msg != NULL) {
           
             if (CmiGetIdle()) {
@@ -431,12 +433,9 @@ void CsdSchedulePollOld() {
           }
           else
           {
-          #endif
             comm_backend::progress();
             break; //break when queues are empty
-          #if CMK_TASKQUEUE
           }
-          #endif
         }
         }
       } 
@@ -459,9 +458,8 @@ void CsdSchedulePollOld() {
 
         } 
         else {
-          #if CMK_TASKQUEUE
-          //because idle, check task queue
-          void *task_msg = TaskQueuePopLocal();
+          // before going idle: a task or a seed
+          void *task_msg = takeBeforeIdle();
           if (task_msg != NULL) {
             
             if (CmiGetIdle()) {
@@ -475,12 +473,9 @@ void CsdSchedulePollOld() {
           }
           else
           {
-          #endif
             comm_backend::progress();
             break; //break when queues are empty
-          #if CMK_TASKQUEUE
           }
-          #endif
         }
       }
     }
