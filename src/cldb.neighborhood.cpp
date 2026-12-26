@@ -125,7 +125,16 @@ static const size_t BATCH_BODY = alignUp(sizeof(BatchHeader));
 // Load bookkeeping helpers
 // ---------------------------------------------------------------------------
 
-static inline int myLoad() { return static_cast<int>(seedDeque.size()); }
+// Messages that wait in this PE's own scheduler queue are work that cannot
+// move: they count as load, but only seeds are sent away.
+static thread_local bool countMessages = false; // EXPERIMENT +cldCountMessages
+static thread_local int queueSeen = 0; // its length at the last balance check
+
+static inline int queueLength() {
+  return countMessages ? QueueSize(CpvAccess(CsdSchedQueue)) : 0;
+}
+static inline int mySeeds() { return static_cast<int>(seedDeque.size()); }
+static inline int myLoad() { return mySeeds() + queueLength(); }
 
 // The load that neighbor i is told, and that is compared with its load. For a
 // neighbor in another process it is the average over this PE and its neighbors
@@ -289,16 +298,16 @@ static bool levelWith(int begin, int end, int &next) {
   for (int i = begin; i < end; ++i)
     sum += nbrLoad[i];
   int avg = static_cast<int>((sum + n) / (n + 1));
-  if (mine <= avg || myLoad() <= avg)
+  if (mine <= avg || myLoad() <= avg || mySeeds() == 0)
     return false;
   // Start at another neighbor each time: a small surplus reaches only the
   // first ones.
   int first = next;
   next = (next + 1) % n;
-  for (int k = 0; k < n && myLoad() > avg; ++k) {
+  for (int k = 0; k < n && myLoad() > avg && mySeeds() > 0; ++k) {
     int i = begin + (first + k) % n;
     if (nbrLoad[i] < avg)
-      exportBatch(i, std::min({avg - nbrLoad[i], myLoad() - avg, batchMax}));
+      exportBatch(i, std::min({avg - nbrLoad[i], myLoad() - avg, mySeeds(), batchMax}));
   }
   return true;
 }
@@ -309,6 +318,7 @@ static bool levelWith(int begin, int end, int &next) {
 static void balance() {
   balanceDue = false;
   takesSinceCheck = 0;
+  queueSeen = queueLength();
   int n = static_cast<int>(nbrs.size());
   bool sentHere = levelWith(0, nLocal, nextLocal);
   bool sentAway = levelWith(nLocal, n, nextRemote);
@@ -327,6 +337,8 @@ static void balance() {
 // The balance check comes before the take, so a PE that is about to run a long
 // seed first sends away what its neighbors lack.
 void *CldTakeSeed() {
+  if (countMessages && queueLength() != queueSeen)
+    balanceDue = true;
   if (balanceDue && (seedDeque.empty() || ++takesSinceCheck >= balancePeriod))
     balance();
   if (seedDeque.empty())
@@ -338,7 +350,7 @@ void *CldTakeSeed() {
   return msg;
 }
 
-int CldSeedCount() { return myLoad(); }
+int CldSeedCount() { return mySeeds(); }
 
 int CldSeedPollWeight() { return seedWeight; }
 
@@ -417,6 +429,7 @@ static void parseOptions(char **argv) {
                    "seed balancer: check the balance once per this many seeds");
   seedStats = CmiGetArgFlagDesc(argv, "+cldSeedStats",
                                 "seed balancer: print counts per PE at exit");
+  countMessages = CmiGetArgFlagDesc(argv, "+cldCountMessages", "EXPERIMENT");
   importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",
                                 "seed balancer: run the seeds a PE was sent "
                                 "before its own");
@@ -513,5 +526,5 @@ void CldCallback() {
               "exported %ld remote %ld batches %ld status %ld longest %zu left %d\n",
               CmiMyPe(), statSeedsLocal, statSeedsExecuted, statSeedsImported,
               statSeedsExported, statSeedsRemote, statBatches, statStatusMsgs, statMaxLoad,
-              myLoad());
+              mySeeds());
 }
