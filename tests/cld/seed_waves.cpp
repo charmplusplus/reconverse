@@ -1,8 +1,9 @@
 // One PE enqueues seeds with CLD_ANYWHERE. When all have run and every PE has
 // gone idle, the next PE does the same, and so on. With as many seeds as PEs and every PE a neighbor
 // of every other, each wave must put exactly one seed on each PE: a PE that
-// wrongly believes an idle neighbor has work keeps seeds for itself. With more
-// seeds, every PE must run some.
+// wrongly believes an idle neighbor has work keeps seeds for itself. With as
+// many seeds as a process has PEs, and other processes, each PE of the process
+// that made them must run one. With more seeds, every PE must run some.
 //
 //   seed_waves <seeds, 0 = number of PEs> <waves> [largest data size]
 #include "converse.h"
@@ -100,11 +101,15 @@ static void ping_handler(void *v) {
 static void pong_handler(void *v) {
   CmiFree(v);
   if (++pongs < CmiNumPes()) return;
-  if (strcmp(CldGetStrategy(), "neighborhood") == 0)
+  if (strcmp(CldGetStrategy(), "neighborhood") == 0) {
+    int home = CmiNodeOf(wave % CmiNumPes());
+    bool fits = nSeeds == CmiMyNodeSize() && nSeeds < CmiNumPes();
     for (int p = 0; p < CmiNumPes(); p++)
-      if (onPe[p] == 0 || (nSeeds == CmiNumPes() && onPe[p] != 1))
+      if (fits ? onPe[p] != (CmiNodeOf(p) == home)
+               : onPe[p] == 0 || (nSeeds == CmiNumPes() && onPe[p] != 1))
         CmiAbort("seed_waves: wave %d: PE %d ran %d of %d seeds", wave, p,
                  onPe[p], nSeeds);
+  }
   if (++wave < nWaves) {
     startWave();
     return;

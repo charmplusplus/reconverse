@@ -32,6 +32,12 @@ if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
   add_test(NAME seed_tree-graph-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_tree> +pe 12 +cldC 4)
   add_test(NAME seed_waves-graph-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_waves> 400 5 3000 +pe 12 +cldC 4)
   add_test(NAME seed_tree-nolocal-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_tree> +pe 4 +cldLocalC 0)
+  # one seed per PE; one wave, since reports between processes can be late
+  add_test(NAME seed_waves-each-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_waves> 0 1 +pe 4)
+  add_test(NAME seed_waves-each-onepe-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 4 $<TARGET_FILE:seed_waves> 0 1 +pe 4)
+  # one seed per PE of a process: none leaves it
+  add_test(NAME seed_waves-stay-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_waves> 2 8 +pe 4)
+  add_test(NAME seed_tree-3proc-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3 $<TARGET_FILE:seed_tree> +pe 6 +cldStatusInterval 100)
   add_test(NAME seed_tree-options COMMAND seed_tree +pe 4 +cldStatusInterval 100
            +cldBalancePeriod 4 +cldSeedWeight 16 +cldBatchMax 3 +cldImportTop)
   add_test(NAME seed_tree-stats COMMAND seed_tree +pe 2 +cldSeedStats)

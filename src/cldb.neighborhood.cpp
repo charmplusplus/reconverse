@@ -63,7 +63,9 @@ static thread_local std::vector<unsigned int> nbrReported; // last applied
 static thread_local int pass = 0;
 
 static thread_local std::vector<double> lastSentTime; // only with an interval
-static thread_local int nextNbr = 0; // moves where an export round starts
+// Where the next export round starts, in this process and in others. Starting
+// at the rank keeps PEs of a process from all choosing the same neighbor.
+static thread_local int nextLocal = 0, nextRemote = 0;
 // Something changed since the last balance check: the deque, a neighbor's load,
 // or a status is being held back. An idle PE calls CldTakeSeed many times per
 // scheduler iteration, and without a change the check has nothing to do.
@@ -75,6 +77,9 @@ static thread_local int CldStatusHandlerIndex;
 
 // knobs (same values on every PE; parsed from the command line)
 static thread_local int cldC = 6;
+// EXPERIMENT, to be removed
+static thread_local bool idleRoundsDown = false; // +cldIdleRoundsDown
+static thread_local bool nodeGraph = false;      // +cldNodeGraph
 static thread_local int cldLocalC = 4; // 0: no preference for this process
 static thread_local int statusDelta = 2;
 static thread_local double statusInterval = 0.0; // seconds
@@ -130,11 +135,13 @@ static inline int myLoad() { return static_cast<int>(seedDeque.size()); }
 // in this process, rounded up, so 0 only if none of them has a seed: a PE that
 // is empty for a moment gets its next seeds from its own process.
 static int loadFor(int i) {
-  if (i < nLocal || nLocal == 0)
+  if (i < nLocal)
     return myLoad();
   long sum = myLoad();
   for (int k = 0; k < nLocal; ++k)
     sum += nbrLoad[k];
+  if (idleRoundsDown && seedDeque.empty())
+    return static_cast<int>(sum / (nLocal + 1));
   return static_cast<int>((sum + nLocal) / (nLocal + 1));
 }
 
@@ -278,43 +285,44 @@ static void exportBatch(int nbrIdx, int want) {
 // PE with fewer seeds than it has neighbors, all idle, computed 0 and sent
 // nothing. Rounded up, the sender keeps at least the average and no neighbor is
 // raised above it, so seeds are not sent back and forth. Returns whether it
-// sent any.
-static bool levelWith(int begin, int end) {
+// sent any: if the load compared and the PE's own are above the average, some
+// neighbor is below it.
+static bool levelWith(int begin, int end, int &next) {
   int n = end - begin;
-  if (n == 0)
-    return false;
   int mine = loadFor(begin);
   long sum = mine;
   for (int i = begin; i < end; ++i)
     sum += nbrLoad[i];
   int avg = static_cast<int>((sum + n) / (n + 1));
-  if (mine <= avg)
+  if (mine <= avg || myLoad() <= avg)
     return false;
-  bool sent = false;
   // Start at another neighbor each time: a small surplus reaches only the
   // first ones.
+  int first = next;
+  next = (next + 1) % n;
   for (int k = 0; k < n && myLoad() > avg; ++k) {
-    int i = begin + (nextNbr + k) % n;
-    if (nbrLoad[i] >= avg)
-      continue;
-    exportBatch(i, std::min({avg - nbrLoad[i], myLoad() - avg, batchMax}));
-    sent = true;
+    int i = begin + (first + k) % n;
+    if (nbrLoad[i] < avg)
+      exportBatch(i, std::min({avg - nbrLoad[i], myLoad() - avg, batchMax}));
   }
-  return sent;
+  return true;
 }
 
-// Neighbors in this process come first. Seeds go to other processes only when
-// no neighbor here is short of work.
+// Neighbors in this process come first; what is then still surplus goes to
+// other processes in the same check, since the next one is only after the seed
+// that this PE takes now.
 static void balance() {
   balanceDue = false;
   takesSinceCheck = 0;
   int n = static_cast<int>(nbrs.size());
-  ++nextNbr;
-  if (levelWith(0, nLocal) || levelWith(nLocal, n))
+  bool sentHere = levelWith(0, nLocal, nextLocal);
+  bool sentAway = levelWith(nLocal, n, nextRemote);
+  if (sentHere || sentAway)
     return;
   double now = statusInterval > 0 ? CmiWallTimer() : 0.0;
+  int group = loadFor(nLocal); // the same for all neighbors in other processes
   for (int i = 0; i < n; ++i)
-    sendStatusIfStale(i, loadFor(i), now);
+    sendStatusIfStale(i, i < nLocal ? myLoad() : group, now);
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +422,8 @@ static void parseOptions(char **argv) {
                    "seed balancer: check the balance once per this many seeds");
   seedStats = CmiGetArgFlagDesc(argv, "+cldSeedStats",
                                 "seed balancer: print counts per PE at exit");
+  idleRoundsDown = CmiGetArgFlagDesc(argv, "+cldIdleRoundsDown", "EXPERIMENT");
+  nodeGraph = CmiGetArgFlagDesc(argv, "+cldNodeGraph", "EXPERIMENT");
   importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",
                                 "seed balancer: run the seeds a PE was sent "
                                 "before its own");
@@ -430,7 +440,7 @@ static void parseOptions(char **argv) {
 }
 
 // Vertex me's neighbors in the C-regular graph of N vertices.
-static std::vector<int> graphRow(int N, int C, int me) {
+static std::vector<int> graphRow(int N, int C, int me, int seed = CLD_GRAPH_SEED) {
   std::vector<int> row;
   if (N - 1 <= C) {
     // Too few for a simple C-regular graph: all the others.
@@ -439,7 +449,7 @@ static std::vector<int> graphRow(int N, int C, int me) {
         row.push_back(p);
     return row;
   }
-  RegularGraph g(N, C, CLD_GRAPH_SEED);
+  RegularGraph g(N, C, seed);
   row = g.neighbors(me);
   for (size_t i = 0; i < row.size(); ++i)
     if (row[i] == me || std::find(row.begin(), row.begin() + i, row[i]) != row.begin() + i)
@@ -453,7 +463,14 @@ static std::vector<int> graphRow(int N, int C, int me) {
 static void findNeighbors() {
   int me = CmiMyPe();
   int first = CmiNodeFirst(CmiMyNode()), size = CmiNodeSize(CmiMyNode());
-  std::vector<int> all = graphRow(CmiNumPes(), cldC, me);
+  std::vector<int> all;
+  if (nodeGraph && cldLocalC > 0 && size > 1 && CmiNumNodes() > 1) {
+    int rank = me - first;
+    for (int q : graphRow(CmiNumNodes(), cldC, CmiMyNode(), CLD_GRAPH_SEED + rank))
+      all.push_back(CmiNodeFirst(q) + rank);
+  } else {
+    all = graphRow(CmiNumPes(), cldC, me);
+  }
   nbrs.clear();
   nLocal = 0;
   if (cldLocalC > 0 && CmiNumNodes() > 1) {
@@ -471,7 +488,10 @@ static void findNeighbors() {
   lastSent.assign(nbrs.size(), 0);
   lastSentTime.assign(nbrs.size(), 0.0);
   nbrReported.assign(nbrs.size(), 0);
-  nextNbr = 0;
+  lastNumber = 0; // the neighbors forget it too; pass tells old reports apart
+  int nRemote = static_cast<int>(nbrs.size()) - nLocal;
+  nextLocal = nLocal > 0 ? CmiMyRank() % nLocal : 0;
+  nextRemote = nRemote > 0 ? CmiMyRank() % nRemote : 0;
   balanceDue = true;
 }
 
