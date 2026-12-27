@@ -15,8 +15,9 @@
 //    processes, the loads of such groups are compared, not single PEs.
 //  - A PE learns its neighbors' loads from the batches and from status
 //    messages. A status is sent when the load has changed by +cldStatusDelta
-//    since the last value sent to that neighbor, or has become 0, and not
-//    sooner than +cldStatusInterval after it.
+//    since the last value sent to that neighbor (more if the PE has many
+//    messages), or has become 0, and not sooner than +cldStatusInterval after
+//    it.
 //
 // Only the owner touches its deque: seeds from a neighbor arrive as an
 // ordinary message whose handler runs on this PE. There are no locks.
@@ -133,17 +134,20 @@ static const size_t BATCH_BODY = alignUp(sizeof(BatchHeader));
 // Load bookkeeping helpers
 // ---------------------------------------------------------------------------
 
-// Messages that wait in this PE's own scheduler queue count as load. They count
-// only until QUIET_AFTER balance checks have seen the queue length change while
-// this PE had no seed. Then, as before the first seed, the PE reports 0, and a
-// program that creates no seeds sends no status messages. If seeds come again,
-// they count again.
+// Messages that wait in this PE's own scheduler queue count as load, from the
+// first seed on this PE. After QUIET_AFTER balance checks that saw the queue
+// length change while the PE had no seed, the PE goes quiet: it keeps the last
+// length until the queue is empty, and then 0 until it has a seed again. So a
+// program that creates no seeds sends no status messages. (If a quiet PE
+// reported 0 with messages waiting, it would be sent seeds, count its messages
+// again, and send the seeds back, over and over.)
 static const int QUIET_AFTER = 256;
 static thread_local int sinceSeed = QUIET_AFTER;
 static thread_local int queueSeen = 0; // queueLength() at the last check
 
 static inline int queueLength() {
-  return sinceSeed < QUIET_AFTER ? QueueSize(CpvAccess(CsdSchedQueue)) : 0;
+  int length = QueueSize(CpvAccess(CsdSchedQueue));
+  return sinceSeed < QUIET_AFTER || length == 0 ? length : queueSeen;
 }
 static inline int mySeeds() { return static_cast<int>(seedDeque.size()); }
 static inline Load myLoad() {
@@ -157,8 +161,13 @@ static inline Load myLoad() {
 // Without messages it is the average load.
 static int levelOf(Load mine, int begin, int end) {
   long seeds = mine.total - mine.messages;
-  for (int i = begin; i < end; ++i)
+  int fewest = mine.messages;
+  for (int i = begin; i < end; ++i) {
     seeds += nbrLoad[i].total - nbrLoad[i].messages;
+    fewest = std::min(fewest, nbrLoad[i].messages);
+  }
+  if (seeds == 0) // not rounded up, so that 0 means that a PE is idle
+    return fewest;
   // Leaving out those above the level lowers it, until none is above.
   long level = std::numeric_limits<int>::max();
   for (;;) {
@@ -478,7 +487,8 @@ static void parseOptions(char **argv) {
                    "those of +cldC, an even number from 4 to 64, or 0 for no "
                    "preference for the own process");
   CmiGetArgIntDesc(argv, "+cldStatusDelta", &statusDelta,
-                   "seed balancer: load change that is worth a status message");
+                   "seed balancer: load change that is worth a status message, "
+                   "or a quarter of the messages in the queue if that is more");
   int us = 0;
   CmiGetArgIntDesc(argv, "+cldStatusInterval", &us,
                    "seed balancer: least time between two status messages to "
@@ -491,7 +501,8 @@ static void parseOptions(char **argv) {
                    "seed balancer: weight of the seed queue in the scheduler's "
                    "slot table");
   CmiGetArgIntDesc(argv, "+cldBalancePeriod", &balancePeriod,
-                   "seed balancer: check the balance once per this many seeds");
+                   "seed balancer: check the balance once per this many seeds "
+                   "taken");
   seedStats = CmiGetArgFlagDesc(argv, "+cldSeedStats",
                                 "seed balancer: print counts per PE at exit");
   importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",

@@ -2,11 +2,13 @@
 // other PEs. One PE has messages that enqueue themselves again, so its queue
 // keeps its length. PE 0 creates seeds in waves.
 //
-// default (2 PEs): the busy PE has more messages than there are seeds. It is
-//   sent seeds, because it does not count its messages before it has had one,
-//   and sends all of them back: PE 0 runs all seeds. Then the busy PE runs many
-//   other messages without a seed, stops counting, and reports 0. In the second
-//   wave it must count its messages again.
+// default (2 PEs): the busy PE has more messages than there are seeds, so PE 0
+//   runs all seeds of each of three waves.
+//   1. The busy PE is sent seeds, because it does not count its messages before
+//      it has had one, and sends all of them back.
+//   2. It first runs many other messages without a seed and goes quiet, but its
+//      queue is not empty: it must be sent none.
+//   3. Its queue is empty for a while and then full again. As in 1.
 // spread: every PE but the busy one must run seeds in each wave after the first.
 // phase: one seed on each PE, then a long phase in which every PE sends the next
 //   one bursts of messages. Its statuses must not grow with the number of
@@ -37,7 +39,9 @@ CpvDeclare(int, drainIdx);
 CpvDeclare(int, startIdx);
 CpvDeclare(int, ranIdx);
 CpvDeclare(int, exitIdx);
+CpvDeclare(int, pingIdx);
 CpvDeclare(int, received); // in the phase
+CpvDeclare(int, stop);     // of the messages that enqueue themselves
 // PE 0 only
 static int ran = 0, wave = 0;
 static std::vector<int> onPe;
@@ -77,7 +81,7 @@ static void sendBurst() {
 }
 static void work_handler(void *v) {
   int kind = ((Msg *)v)->kind;
-  if (kind == BUSY) {
+  if (kind == BUSY && !CpvAccess(stop)) {
     CsdEnqueue(v);
     return;
   }
@@ -103,6 +107,27 @@ static void drain_handler(void *v) {
     CsdEnqueue(make(CpvAccess(workIdx), i == DRAIN - 1 ? LAST : DROP));
 }
 
+static void fill() {
+  for (int i = 0; i < (spread ? 200 : 2 * N); i++)
+    CsdEnqueue(make(CpvAccess(workIdx), BUSY));
+}
+// PE 0 and the busy PE answer each other, while the latter empties its queue and
+// the scheduler comes to every source, also to the seeds.
+static void ping_handler(void *v) {
+  CmiFree(v);
+  if (CmiMyPe() == 0) {
+    sendTo(busyPe(), CpvAccess(pingIdx));
+    return;
+  }
+  CpvAccess(stop) = 1;
+  if (++CpvAccess(received) < 1000) {
+    sendTo(0, CpvAccess(pingIdx));
+    return;
+  }
+  CpvAccess(stop) = 0;
+  fill();
+  sendTo(0, CpvAccess(startIdx));
+}
 static void start_handler(void *v) {
   CmiFree(v);
   ran = 0;
@@ -132,13 +157,15 @@ static void ran_handler(void *v) {
   for (int pe = 1; spread && wave > 0 && pe < CmiNumPes(); pe++)
     if (pe != busyPe() && onPe[pe] == 0)
       CmiAbort("seed_messages: wave %d: idle PE %d ran no seed", wave, pe);
-  if (++wave == (spread ? 4 : 2)) {
+  if (++wave == (spread ? 4 : 3)) {
     CmiPrintf("seed_messages: ok\n");
     exitAll();
   } else if (spread) {
     sendTo(0, CpvAccess(startIdx));
-  } else {
+  } else if (wave == 1) {
     sendTo(busyPe(), CpvAccess(drainIdx)); // its last message starts the wave
+  } else {
+    sendTo(busyPe(), CpvAccess(pingIdx)); // the last one starts the wave
   }
 }
 static void exit_handler(void *v) {
@@ -161,7 +188,11 @@ static void start(int, char **) {
   CpvAccess(startIdx) = CmiRegisterHandler(start_handler);
   CpvAccess(ranIdx) = CmiRegisterHandler(ran_handler);
   CpvAccess(exitIdx) = CmiRegisterHandler(exit_handler);
+  CpvInitialize(int, pingIdx);
   CpvInitialize(int, received);
+  CpvInitialize(int, stop);
+  CpvAccess(stop) = 0;
+  CpvAccess(pingIdx) = CmiRegisterHandler(ping_handler);
   CpvAccess(received) = 0;
   if (spread || phase ? CmiNumPes() < 4 : CmiNumPes() != 2)
     CmiAbort("seed_messages: run with 2 PEs, or spread and phase with 4 or more");
@@ -169,8 +200,7 @@ static void start(int, char **) {
     CldEnqueue(CLD_ANYWHERE, make(CpvAccess(seedIdx)), CpvAccess(infoIdx));
     sendBurst();
   } else if (CmiMyPe() == busyPe()) {
-    for (int i = 0; i < (spread ? 200 : 2 * N); i++)
-      CsdEnqueue(make(CpvAccess(workIdx), BUSY));
+    fill();
     if (none) sendTo(CmiMyPe(), CpvAccess(drainIdx));
     else sendTo(0, CpvAccess(startIdx));
   }
