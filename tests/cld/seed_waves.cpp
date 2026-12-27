@@ -91,7 +91,9 @@ static void ran_handler(void *v) {
 // A PE answers when it next becomes idle. Its scheduler has then called
 // CldTakeSeed with an empty deque, so a status it had to send went before the
 // answer, and within a process they arrive in that order, also at the PE that
-// starts the next wave.
+// starts the next wave. But +randomized_msgq may run the start before a status
+// that arrived earlier. So there are two rounds: a PE that is idle in the second
+// has run every status sent before the end of the first.
 static void idle_fn(void *) {
   CmiSyncSendAndFree(0, sizeof(Msg), make(CpvAccess(pongIdx)));
 }
@@ -102,7 +104,9 @@ static void ping_handler(void *v) {
 
 static void pong_handler(void *v) {
   CmiFree(v);
-  if (++pongs < CmiNumPes()) return;
+  if (++pongs == CmiNumPes())
+    CmiSyncBroadcastAllAndFree(sizeof(Msg), make(CpvAccess(pingIdx)));
+  if (pongs < 2 * CmiNumPes()) return;
   if (strcmp(CldGetStrategy(), "neighborhood") == 0) {
     int home = CmiNodeOf(wave % CmiNumPes());
     bool fits = nSeeds == CmiMyNodeSize() && nSeeds < CmiNumPes();

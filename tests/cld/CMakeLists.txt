@@ -48,23 +48,30 @@ if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
   add_test(NAME seed_messages-old COMMAND seed_messages +pe 2 +old-scheduler)
   add_test(NAME seed_messages-spread COMMAND seed_messages spread +pe 4)
   add_test(NAME seed_messages-spread-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_messages> spread +pe 4)
-  # one batch in the first and third waves, none in the second
-  add_test(NAME seed_messages-quiet COMMAND seed_messages +pe 2 +cldSeedStats)
+  # No period ends, so the busy PE sends one status: its queue is empty before
+  # the third wave. Without it PE 0 sends no batch in that wave.
+  add_test(NAME seed_messages-quiet COMMAND seed_messages +pe 2 +cldSeedStats +cldStatusPeriod 2000000000)
   set_tests_properties(seed_messages-quiet PROPERTIES
-    PASS_REGULAR_EXPRESSION "PE 0: created 120 run 120 imported 40 exported 40 remote 0 batches 2 "
+    PASS_REGULAR_EXPRESSION "PE 1: created 0 run 0 imported 40 exported 40 remote 0 batches 2 status 1 "
     FAIL_REGULAR_EXPRESSION "Reason: ")
-  # 32000 messages per PE after one seed: about 300 statuses, and at most one to
-  # each of 3 neighbors in 256 checks. 1000 or more fail.
-  add_test(NAME seed_messages-phase COMMAND seed_messages phase +pe 4 +cldSeedStats)
+  # Every check is in a new period: the busy PE also tells that its queue grew.
+  add_test(NAME seed_messages-timer COMMAND seed_messages +pe 2 +cldSeedStats +cldStatusPeriod 1)
+  set_tests_properties(seed_messages-timer PROPERTIES
+    PASS_REGULAR_EXPRESSION "PE 1: created 0 run 0 imported 40 exported 40 remote 0 batches 2 status ([2-9]|[1-9][0-9]+) "
+    FAIL_REGULAR_EXPRESSION "Reason: ")
+  # no period ends: only the status sent at once says that a PE is empty
+  add_test(NAME seed_waves-empty COMMAND seed_waves 0 20 +pe 4 +cldStatusPeriod 2000000000)
+  # 32000 messages per PE after one seed, and every check is in a new period
+  add_test(NAME seed_messages-phase COMMAND seed_messages phase +pe 4 +cldSeedStats +cldStatusPeriod 1)
   set_tests_properties(seed_messages-phase PROPERTIES
     PASS_REGULAR_EXPRESSION "PE 0: created 1 run "
     FAIL_REGULAR_EXPRESSION "Reason: ;status [0-9][0-9][0-9][0-9]")
-  add_test(NAME seed_messages-none COMMAND seed_messages none +pe 2 +cldSeedStats)
+  add_test(NAME seed_messages-none COMMAND seed_messages none +pe 2 +cldSeedStats +cldStatusPeriod 1)
   set_tests_properties(seed_messages-none PROPERTIES
     PASS_REGULAR_EXPRESSION "PE 1: created 0 run 0 imported 0 exported 0 remote 0 batches 0 status 0 "
     FAIL_REGULAR_EXPRESSION "Reason: ")
   add_test(NAME seed_tree-options COMMAND seed_tree +pe 4 +cldStatusPeriod 100
-           +cldBalancePeriod 4 +cldSeedWeight 16 +cldBatchMax 3 +cldImportTop)
+           +cldSeedWeight 16 +cldBatchMax 3 +cldImportTop)
   add_test(NAME seed_tree-stats COMMAND seed_tree +pe 2 +cldSeedStats)
   set_tests_properties(seed_tree-stats PROPERTIES
     PASS_REGULAR_EXPRESSION "Seed balancer> PE 1: created [0-9]+ run [0-9]+"
