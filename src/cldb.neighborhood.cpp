@@ -14,10 +14,9 @@
 //  - Neighbors in the PE's own process come first (+cldLocalC). Between
 //    processes, the loads of such groups are compared, not single PEs.
 //  - A PE learns its neighbors' loads from the batches and from status
-//    messages. A status is sent when the load has changed by +cldStatusDelta
-//    since the last value sent to that neighbor (more if the PE has many
-//    messages), or has become 0, and not sooner than +cldStatusInterval after
-//    it.
+//    messages. A PE sends a status, if its load has changed, once in each
+//    +cldStatusPeriod of the clock, so all PEs do it at about the same time, and
+//    at once when it runs low.
 //
 // Only the owner touches its deque: seeds from a neighbor arrive as an
 // ordinary message whose handler runs on this PE. There are no locks.
@@ -71,12 +70,14 @@ static thread_local unsigned int lastNumber = 0;           // of this PE's repor
 static thread_local std::vector<unsigned int> nbrReported; // last applied
 static thread_local int pass = 0;
 
-static thread_local std::vector<double> lastSentTime; // only with an interval
+// The statuses' period, counted from the start of the program, in which this PE
+// last checked the balance.
+static thread_local long lastTick = 0;
 // Where the next export round starts, in this process and in others. Starting
 // at the rank keeps PEs of a process from all choosing the same neighbor.
 static thread_local int nextLocal = 0, nextRemote = 0;
 // Something changed since the last balance check: the deque, the queue length, a
-// neighbor's load, or a status is being held back. An idle PE calls CldTakeSeed many times per
+// neighbor's load, or a new status period began. An idle PE calls CldTakeSeed many times per
 // scheduler iteration, and without a change the check has nothing to do.
 static thread_local bool balanceDue = false;
 static thread_local int takesSinceCheck = 0;
@@ -87,8 +88,9 @@ static thread_local int CldStatusHandlerIndex;
 // knobs (same values on every PE; parsed from the command line)
 static thread_local int cldC = 6;
 static thread_local int cldLocalC = 4; // 0: no preference for this process
-static thread_local int statusDelta = 2;
-static thread_local double statusInterval = 0.0; // seconds
+static thread_local int statusPeriod = 3000; // microseconds
+// A PE with this load or less is running low.
+static constexpr int LOW_LOAD = 1;
 static thread_local int batchMax = 64;
 // A batch to another process also stops growing at this size.
 static constexpr int BATCH_BYTES = 65536;
@@ -229,8 +231,6 @@ static void pushSeed(char *msg, bool top) {
 static LoadReport reportTo(int i) {
   Load load = loadFor(i);
   lastSent[i] = load;
-  if (statusInterval > 0)
-    lastSentTime[i] = CmiWallTimer();
   return {CmiMyPe(), load, ++lastNumber, pass};
 }
 
@@ -248,23 +248,21 @@ static int applyReport(const LoadReport &r) {
   return i;
 }
 
-static void sendStatusIfStale(int i, Load load, double now) {
+static long currentTick() {
+  return static_cast<long>(CmiWallTimer() * 1e6 / statusPeriod);
+}
+
+// Statuses sent at every change cost a tree of small seeds more than they gain:
+// neighbors traded seeds all the time, although all of them had enough. But a PE
+// that runs low says so at once, and again when it is empty: a neighbor that
+// believes it still has a seed counts it in the level and may send nothing.
+static void sendStatusIfStale(int i, Load load, bool newTick) {
   Load last = lastSent[i];
   if (load.total == last.total && load.messages == last.messages)
     return;
-  // Becoming empty is always told, and at once: a neighbor that believes this
-  // PE still has a seed counts it in the average and may send nothing.
-  // With many messages only a change by a quarter of them is worth a status.
-  if (load.total != 0) {
-    int delta = std::max(statusDelta, last.messages / 4);
-    if (std::abs(load.total - last.total) < delta &&
-        std::abs(load.messages - last.messages) < delta)
-      return;
-    if (statusInterval > 0 && now - lastSentTime[i] < statusInterval) {
-      balanceDue = true; // look again, although nothing else may change
-      return;
-    }
-  }
+  bool runsLow = load.total == 0 || (load.total <= LOW_LOAD && last.total > LOW_LOAD);
+  if (!newTick && !runsLow)
+    return;
   StatusMsg *m = (StatusMsg *)CmiAlloc(sizeof(StatusMsg));
   m->report = reportTo(i);
   CmiSetHandler(m, CldStatusHandlerIndex);
@@ -371,7 +369,9 @@ static bool levelWith(int begin, int end, int &next) {
 // Neighbors in this process come first; what is then still surplus goes to
 // other processes in the same check, since the next one is only after the seed
 // that this PE takes now.
-static void balance() {
+static void balance(long tick) {
+  bool newTick = tick != lastTick;
+  lastTick = tick;
   balanceDue = false;
   takesSinceCheck = 0;
   if (queueLength() != queueSeen) {
@@ -382,14 +382,13 @@ static void balance() {
   int n = static_cast<int>(nbrs.size());
   bool sentHere = levelWith(0, nLocal, nextLocal);
   bool sentAway = levelWith(nLocal, n, nextRemote);
-  // Taking the next seed leads to another check. Without one, the neighbors
-  // that got no seeds are told now.
-  if ((sentHere || sentAway) && !seedDeque.empty())
+  // Taking the next seed leads to another check. Without one, or if this is the
+  // period's check, the neighbors that got no seeds are told now.
+  if ((sentHere || sentAway) && !seedDeque.empty() && !newTick)
     return;
-  double now = statusInterval > 0 ? CmiWallTimer() : 0.0;
   Load group = loadFor(nLocal); // the same for all neighbors in other processes
   for (int i = 0; i < n; ++i)
-    sendStatusIfStale(i, i < nLocal ? myLoad() : group, now);
+    sendStatusIfStale(i, i < nLocal ? myLoad() : group, newTick);
 }
 
 // ---------------------------------------------------------------------------
@@ -399,10 +398,11 @@ static void balance() {
 // The balance check comes before the take, so a PE that is about to run a long
 // seed first sends away what its neighbors lack.
 void *CldTakeSeed() {
-  if (queueLength() != queueSeen)
+  long tick = currentTick();
+  if (queueLength() != queueSeen || tick != lastTick)
     balanceDue = true;
   if (balanceDue && (seedDeque.empty() || ++takesSinceCheck >= balancePeriod))
-    balance();
+    balance(tick);
   if (seedDeque.empty())
     return nullptr;
   char *msg = seedDeque.back();
@@ -427,7 +427,7 @@ int CldSeedPollWeight() { return seedWeight; }
 // with its new queue length, the statuses would cause each other.
 static void balanceIfBusy() {
   if (!seedDeque.empty() && queueLength() > 0)
-    balance();
+    balance(currentTick());
 }
 
 static void CldStatusHandler(void *vmsg) {
@@ -486,15 +486,10 @@ static void parseOptions(char **argv) {
                    "seed balancer: neighbors in the PE's own process, besides "
                    "those of +cldC, an even number from 4 to 64, or 0 for no "
                    "preference for the own process");
-  CmiGetArgIntDesc(argv, "+cldStatusDelta", &statusDelta,
-                   "seed balancer: load change that is worth a status message, "
-                   "or a quarter of the messages in the queue if that is more");
-  int us = 0;
-  CmiGetArgIntDesc(argv, "+cldStatusInterval", &us,
-                   "seed balancer: least time between two status messages to "
-                   "a neighbor, in microseconds, except that becoming empty "
-                   "is told at once (default 0: no limit)");
-  statusInterval = us * 1e-6;
+  CmiGetArgIntDesc(argv, "+cldStatusPeriod", &statusPeriod,
+                   "seed balancer: a PE whose load has changed tells its "
+                   "neighbors once in this many microseconds, and at once when "
+                   "it runs low");
   CmiGetArgIntDesc(argv, "+cldBatchMax", &batchMax,
                    "seed balancer: most seeds in one message");
   CmiGetArgIntDesc(argv, "+cldSeedWeight", &seedWeight,
@@ -513,11 +508,10 @@ static void parseOptions(char **argv) {
   // Every PE builds the whole graph, which is slow with very many.
   if (cldLocalC != 0 && (cldLocalC < 4 || cldLocalC > 64 || cldLocalC % 2))
     CmiAbort("Seed balancer: +cldLocalC must be 0, or even and from 4 to 64\n");
-  if (cldC < 4 || cldC > 64 || cldC % 2 || statusDelta < 1 || us < 0 || batchMax < 1 ||
+  if (cldC < 4 || cldC > 64 || cldC % 2 || statusPeriod < 1 || batchMax < 1 ||
       seedWeight < 1 || balancePeriod < 1)
     CmiAbort("Seed balancer: +cldC must be even and from 4 to 64, "
-             "+cldStatusInterval at least 0, and +cldStatusDelta, "
-             "+cldBatchMax, +cldSeedWeight and +cldBalancePeriod at least 1\n");
+             "+cldStatusPeriod, +cldBatchMax, +cldSeedWeight and +cldBalancePeriod at least 1\n");
 }
 
 // Vertex me's neighbors in the C-regular graph of N vertices.
@@ -560,7 +554,6 @@ static void findNeighbors() {
       nbrs.push_back(p);
   nbrLoad.assign(nbrs.size(), Load{0, 0});
   lastSent.assign(nbrs.size(), Load{0, 0});
-  lastSentTime.assign(nbrs.size(), 0.0);
   nbrReported.assign(nbrs.size(), 0);
   lastNumber = 0; // the neighbors forget it too; pass tells old reports apart
   int nRemote = static_cast<int>(nbrs.size()) - nLocal;
@@ -587,9 +580,9 @@ void CldModuleInit(char **argv) {
   findNeighbors();
   if (seedStats && CmiMyPe() == 0)
     CmiPrintf("Seed balancer> neighborhood: %d neighbors (%d preferred, in the "
-              "same process), statusDelta %d, statusInterval %g us, batchMax %d, seedWeight %d, "
+              "same process), statusPeriod %d us, batchMax %d, seedWeight %d, "
               "balancePeriod %d\n",
-              (int)nbrs.size(), nLocal, statusDelta, statusInterval * 1e6, batchMax,
+              (int)nbrs.size(), nLocal, statusPeriod, batchMax,
               seedWeight, balancePeriod);
 }
 
