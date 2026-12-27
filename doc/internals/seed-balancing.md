@@ -37,7 +37,7 @@ A PE balances with the neighbors in its own process first, and what is then stil
 
 `CldTakeSeed` calls `balance()` before it takes a seed, so a PE sends surplus away before it starts a long one. It skips the check if nothing changed since the last one (`balanceDue`). A PE with messages in its queue and seeds also checks when a status or a batch arrives, because the scheduler may come to its seeds only many messages later.
 
-**Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. Both give the messages and the total. A PE that sends no seeds in a check sends a neighbor a status when either differs from the last value it sent there by `+cldStatusDelta`, and by a quarter of the messages reported then, or when the load has become 0 (at once), but otherwise not sooner than `+cldStatusInterval` after the last one. Both sides count the seeds of a batch as the receiver's: the sender in its record of the receiver's load, and the receiver in its record of what the sender believes. Without the second, a PE that is sent one seed and runs it has no change to report, and the sender keeps believing that it has work. A check that sends seeds sends no statuses, unless the PE has no seed left, so the other neighbors may believe the PE has a lower load than it does, and send it seeds. Between processes both sides count a batch as if all of it raised the group's load, which overstates it until the next status.
+**Load information.** A PE learns a neighbor's load from the header of each batch and from status messages. Both give the messages and the total. The statuses follow the clock: in the first check of each period of `+cldStatusPeriod`, a PE sends one to each neighbor for which either number differs from the last value it sent there. The PEs do this at about the same time, because they count the periods from the start of the program, but nothing waits for anything. In between, a PE sends a status only when it runs low: when its load falls to 1 or less, and when it becomes 0. Statuses at every change (of 2 or more) cost more than they gained in a tree of small seeds: neighbors traded seeds all the time, although all had enough. Both sides count the seeds of a batch as the receiver's: the sender in its record of the receiver's load, and the receiver in its record of what the sender believes. Without the second, a PE that is sent one seed and runs it has no change to report, and the sender keeps believing that it has work. A check that sends seeds sends no statuses, unless the PE has no seed left or a period began, so the other neighbors may believe the PE has a lower load than it does, and send it seeds. Between processes both sides count a batch as if all of it raised the group's load, which overstates it until the next status.
 
 Each status and batch carries a number that grows with every report the PE makes, and a report older than the last one applied is ignored. Otherwise two reports that run in the other order would leave an old load in place of 0, and an empty PE sends no other report. Reports from before a rescale are ignored as well.
 
@@ -49,8 +49,7 @@ Each status and batch carries a number that grows with every report the PE makes
 |---|---|---|
 | `+cldC` | 6 | neighbors per PE, an even number from 4 to 64 |
 | `+cldLocalC` | 4 | neighbors in the PE's own process, besides those of `+cldC`, an even number from 4 to 64; 0 for no preference for the own process. No effect with one process |
-| `+cldStatusDelta` | 2 | load change that is worth a status message; more if the PE has many messages |
-| `+cldStatusInterval` | 0 | least time between two statuses to a neighbor, in microseconds |
+| `+cldStatusPeriod` | 3000 | a PE whose load has changed tells its neighbors once in this many microseconds, and at once when it runs low |
 | `+cldBatchMax` | 64 | most seeds in one message |
 | `+cldSeedWeight` | 8 | weight of the seed queue in the slot table. The share of turns is smaller than the weight suggests, because `pollProgress` has most slots |
 | `+cldBalancePeriod` | 1 | check the balance once per this many seeds taken; a busy PE also checks when a status or a batch arrives |
@@ -70,6 +69,17 @@ More neighbors (`+cldC`, `+cldLocalC`) spread seeds faster and cost more status 
 | `seedLoop 3 50000`, one PE creates 3 chares of 50 ms per PE | 0.90 | 0.50 | 0.91 | 0.46 |
 
 With one network device per process, `seedFib 56 20` with 16 PEs per process took 7.71 without and 3.22 with it. `+cldLocalC 6` made the loops up to about 10% faster and the tree 3 to 5% slower.
+
+The effect of counting messages as load and of sending the statuses on a timer, measured in the same way. *Before* counts only seeds and sends a status at every change of 2 or more, both with the preference for the own process:
+
+| | 16 PEs per process: before | now | 64 PEs per process: before | now |
+|---|---|---|---|---|
+| `seedFib 56 20` | 3.11 | 2.85 | 3.33 | 2.88 |
+| status messages per seed | 0.71 | 0.016 | 0.85 | 0.016 |
+| `seedLoop 8 1000 10`, one PE creates 8 chares per PE; each runs 10 messages of 1 ms | 0.79 | 0.10 | 0.67 | 0.10 |
+| `seedLoop 3 50000` | 0.50 | 0.40 | 0.50 | 0.35 |
+
+Messages counted as load, but with a status at every change, made the tree 21 to 25% slower than *before*. With `+cldStatusPeriod 1000` the tree took 2% longer than with 3000; 10000 made little difference.
 
 ## Limits of the neighborhood strategy
 
