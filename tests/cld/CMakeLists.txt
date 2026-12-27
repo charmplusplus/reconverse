@@ -43,6 +43,26 @@ if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
   add_reconverse_executable(seed_messages seed_messages.cpp)
   add_test(NAME seed_messages COMMAND seed_messages +pe 2)
   add_test(NAME seed_messages-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_messages> +pe 2)
+  # The old scheduler takes seeds only when the queue is empty, which it never is
+  # here: a busy PE that did not check when seeds arrive would keep them.
+  add_test(NAME seed_messages-old COMMAND seed_messages +pe 2 +old-scheduler)
+  add_test(NAME seed_messages-spread COMMAND seed_messages spread +pe 4)
+  add_test(NAME seed_messages-spread-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_messages> spread +pe 4)
+  # PE 0 sends seeds in the second wave only if the busy PE reported 0
+  add_test(NAME seed_messages-quiet COMMAND seed_messages +pe 2 +cldSeedStats)
+  set_tests_properties(seed_messages-quiet PROPERTIES
+    PASS_REGULAR_EXPRESSION "PE 0: created 80 run 80 imported 40 exported 40 remote 0 batches 2 "
+    FAIL_REGULAR_EXPRESSION "Reason: ")
+  # 32000 messages per PE after one seed: about 300 statuses, from the changes
+  # that are seen before a PE stops counting. 1000 or more fail.
+  add_test(NAME seed_messages-phase COMMAND seed_messages phase +pe 4 +cldSeedStats)
+  set_tests_properties(seed_messages-phase PROPERTIES
+    PASS_REGULAR_EXPRESSION "PE 0: created 1 run "
+    FAIL_REGULAR_EXPRESSION "Reason: ;status [0-9][0-9][0-9][0-9]")
+  add_test(NAME seed_messages-none COMMAND seed_messages none +pe 2 +cldSeedStats)
+  set_tests_properties(seed_messages-none PROPERTIES
+    PASS_REGULAR_EXPRESSION "PE 1: created 0 run 0 imported 0 exported 0 remote 0 batches 0 status 0 "
+    FAIL_REGULAR_EXPRESSION "Reason: ")
   add_test(NAME seed_tree-options COMMAND seed_tree +pe 4 +cldStatusInterval 100
            +cldBalancePeriod 4 +cldSeedWeight 16 +cldBatchMax 3 +cldImportTop)
   add_test(NAME seed_tree-stats COMMAND seed_tree +pe 2 +cldSeedStats)

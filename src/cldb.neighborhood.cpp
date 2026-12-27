@@ -6,12 +6,13 @@
 //    PE that created it. The PE runs the newest seed first, which walks a
 //    divide-and-conquer tree depth first, and exports the oldest ones, which
 //    are the largest subtrees.
-//  - A PE whose load (seeds in the deque plus messages in its scheduler queue)
-//    is above the average of itself and its
-//    neighbors sends each neighbor below the average its deficit, as one
-//    message holding a batch of seeds.
+//  - The load of a PE is the seeds in its deque plus the messages in its
+//    scheduler queue. A PE above the average of itself and its neighbors sends
+//    each neighbor below it its deficit, as one message holding a batch of
+//    seeds. Only seeds move, so the average is that of the seeds spread on top
+//    of the messages (levelOf).
 //  - Neighbors in the PE's own process come first (+cldLocalC). Between
-//    processes, the averages of such groups are compared, not single PEs.
+//    processes, the loads of such groups are compared, not single PEs.
 //  - A PE learns its neighbors' loads from the batches and from status
 //    messages. A status is sent when the load has changed by +cldStatusDelta
 //    since the last value sent to that neighbor, or has become 0, and not
@@ -33,6 +34,7 @@
 #include <climits>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -45,8 +47,13 @@ const char *CldGetStrategy() { return "neighborhood"; }
 static thread_local std::deque<char *> seedDeque; // top = back, bottom = front
 static thread_local std::vector<int> nbrs;        // neighbor PE ids
 static thread_local int nLocal = 0; // the first ones, in this process
-static thread_local std::vector<int> nbrLoad;     // last known load per nbr
-static thread_local std::vector<int> lastSent;    // last load sent per nbr
+// The work of a PE, or of a process per PE. Messages cannot move, seeds can.
+struct Load {
+  int messages;
+  int total; // messages and seeds
+};
+static thread_local std::vector<Load> nbrLoad;    // last known load per nbr
+static thread_local std::vector<Load> lastSent;   // last load sent per nbr
 
 // Every status and batch reports the sender's load (see loadFor). Two messages from one PE
 // may run here in the other order, so a report has a number, which grows from
@@ -55,7 +62,7 @@ static thread_local std::vector<int> lastSent;    // last load sent per nbr
 // stay. A report from before the last rescale is ignored too.
 struct LoadReport {
   int srcPe;
-  int load;
+  Load load;
   unsigned int number;
   int pass; // rescales the sender has been through
 };
@@ -67,8 +74,8 @@ static thread_local std::vector<double> lastSentTime; // only with an interval
 // Where the next export round starts, in this process and in others. Starting
 // at the rank keeps PEs of a process from all choosing the same neighbor.
 static thread_local int nextLocal = 0, nextRemote = 0;
-// Something changed since the last balance check: the deque, a neighbor's load,
-// or a status is being held back. An idle PE calls CldTakeSeed many times per
+// Something changed since the last balance check: the deque, the queue length, a
+// neighbor's load, or a status is being held back. An idle PE calls CldTakeSeed many times per
 // scheduler iteration, and without a change the check has nothing to do.
 static thread_local bool balanceDue = false;
 static thread_local int takesSinceCheck = 0;
@@ -126,32 +133,64 @@ static const size_t BATCH_BODY = alignUp(sizeof(BatchHeader));
 // Load bookkeeping helpers
 // ---------------------------------------------------------------------------
 
-// Messages that wait in this PE's own scheduler queue are work that cannot
-// move: they count as load, but only seeds are sent away. They count only until
-// the queue has changed QUIET_AFTER times without a new seed on this PE. Then,
-// as before the first seed, the PE reports 0 and a program that creates no
-// seeds sends no status messages. If seeds come again, they count again.
+// Messages that wait in this PE's own scheduler queue count as load. They count
+// only until QUIET_AFTER balance checks have seen the queue length change while
+// this PE had no seed. Then, as before the first seed, the PE reports 0, and a
+// program that creates no seeds sends no status messages. If seeds come again,
+// they count again.
 static const int QUIET_AFTER = 256;
 static thread_local int sinceSeed = QUIET_AFTER;
-static thread_local int queueSeen = 0; // its length at the last such change
+static thread_local int queueSeen = 0; // queueLength() at the last check
 
 static inline int queueLength() {
   return sinceSeed < QUIET_AFTER ? QueueSize(CpvAccess(CsdSchedQueue)) : 0;
 }
 static inline int mySeeds() { return static_cast<int>(seedDeque.size()); }
-static inline int myLoad() { return mySeeds() + queueLength(); }
+static inline Load myLoad() {
+  int messages = queueLength();
+  return {messages, messages + mySeeds()};
+}
+
+// The level that "mine" and neighbors [begin, end) reach if their seeds are
+// spread evenly on top of their messages, rounded up. One whose messages alone
+// are above the level gets no seeds and does not raise the level for the others.
+// Without messages it is the average load.
+static int levelOf(Load mine, int begin, int end) {
+  long seeds = mine.total - mine.messages;
+  for (int i = begin; i < end; ++i)
+    seeds += nbrLoad[i].total - nbrLoad[i].messages;
+  // Leaving out those above the level lowers it, until none is above.
+  long level = std::numeric_limits<int>::max();
+  for (;;) {
+    long sum = seeds, count = 0;
+    auto add = [&](int messages) {
+      if (messages <= level) {
+        sum += messages;
+        ++count;
+      }
+    };
+    add(mine.messages);
+    for (int i = begin; i < end; ++i)
+      add(nbrLoad[i].messages);
+    long next = (sum + count - 1) / count;
+    if (next >= level)
+      return static_cast<int>(level);
+    level = next;
+  }
+}
 
 // The load that neighbor i is told, and that is compared with its load. For a
-// neighbor in another process it is the average over this PE and its neighbors
-// in this process, rounded up, so 0 only if none of them has a seed: a PE that
-// is empty for a moment gets its next seeds from its own process.
-static int loadFor(int i) {
+// neighbor in another process it is the level of this PE and its neighbors in
+// this process, so 0 if none has a seed and one has no messages: a PE that is
+// empty for a moment gets its next seeds from its own process.
+static Load loadFor(int i) {
+  Load load = myLoad();
   if (i < nLocal)
-    return myLoad();
-  long sum = myLoad();
+    return load;
+  int level = levelOf(load, 0, nLocal);
   for (int k = 0; k < nLocal; ++k)
-    sum += nbrLoad[k];
-  return static_cast<int>((sum + nLocal) / (nLocal + 1));
+    load.messages = std::min(load.messages, nbrLoad[k].messages);
+  return {load.messages, level};
 }
 
 static int nbrIndexOf(int pe) {
@@ -179,7 +218,7 @@ static void pushSeed(char *msg, bool top) {
 
 // The load to report in a message to neighbor i.
 static LoadReport reportTo(int i) {
-  int load = loadFor(i);
+  Load load = loadFor(i);
   lastSent[i] = load;
   if (statusInterval > 0)
     lastSentTime[i] = CmiWallTimer();
@@ -200,13 +239,17 @@ static int applyReport(const LoadReport &r) {
   return i;
 }
 
-static void sendStatusIfStale(int i, int load, double now) {
-  if (load == lastSent[i])
+static void sendStatusIfStale(int i, Load load, double now) {
+  Load last = lastSent[i];
+  if (load.total == last.total && load.messages == last.messages)
     return;
   // Becoming empty is always told, and at once: a neighbor that believes this
   // PE still has a seed counts it in the average and may send nothing.
-  if (load != 0) {
-    if (std::abs(load - lastSent[i]) < statusDelta)
+  // With many messages only a change by a quarter of them is worth a status.
+  if (load.total != 0) {
+    int delta = std::max(statusDelta, last.messages / 4);
+    if (std::abs(load.total - last.total) < delta &&
+        std::abs(load.messages - last.messages) < delta)
       return;
     if (statusInterval > 0 && now - lastSentTime[i] < statusInterval) {
       balanceDue = true; // look again, although nothing else may change
@@ -286,34 +329,32 @@ static void exportBatch(int nbrIdx, int want) {
   ++statBatches;
   // Count them as the neighbor's from now on, so that the next check does not
   // send them again. The neighbor does the same to its lastSent.
-  nbrLoad[nbrIdx] += count;
+  nbrLoad[nbrIdx].total += count;
 }
 
 // Neighborhood averaging (Saletore, DMCC'90, Fig. 3) with neighbors
-// [begin, end): if this PE is above the average of itself and them, raise each
-// one below the average toward it. The average is rounded up: rounded down, a
-// PE with fewer seeds than it has neighbors, all idle, computed 0 and sent
-// nothing. Rounded up, the sender keeps at least the average and no neighbor is
-// raised above it, so seeds are not sent back and forth. Returns whether it
-// sent any: if the load compared and the PE's own are above the average, some
-// neighbor is below it.
+// [begin, end): if this PE is above the level of itself and them, raise each
+// one below the level toward it. The level is rounded up: rounded down, a PE
+// with fewer seeds than it has neighbors, all idle, computed 0 and sent nothing.
+// Rounded up, the sender keeps at least the level, or only messages, and no
+// neighbor is raised above it, so seeds are not sent back and forth. Returns
+// whether it sent any: if the load compared and the PE's own are above the level
+// and it has a seed, some neighbor is below it.
 static bool levelWith(int begin, int end, int &next) {
   int n = end - begin;
-  int mine = loadFor(begin);
-  long sum = mine;
-  for (int i = begin; i < end; ++i)
-    sum += nbrLoad[i];
-  int avg = static_cast<int>((sum + n) / (n + 1));
-  if (mine <= avg || myLoad() <= avg || mySeeds() == 0)
+  Load mine = loadFor(begin);
+  int level = levelOf(mine, begin, end);
+  auto spare = [&] { return std::min(myLoad().total - level, mySeeds()); };
+  if (mine.total <= level || spare() <= 0)
     return false;
   // Start at another neighbor each time: a small surplus reaches only the
   // first ones.
   int first = next;
   next = (next + 1) % n;
-  for (int k = 0; k < n && myLoad() > avg && mySeeds() > 0; ++k) {
+  for (int k = 0; k < n && spare() > 0; ++k) {
     int i = begin + (first + k) % n;
-    if (nbrLoad[i] < avg)
-      exportBatch(i, std::min({avg - nbrLoad[i], myLoad() - avg, mySeeds(), batchMax}));
+    if (nbrLoad[i].total < level)
+      exportBatch(i, std::min({level - nbrLoad[i].total, spare(), batchMax}));
   }
   return true;
 }
@@ -324,13 +365,20 @@ static bool levelWith(int begin, int end, int &next) {
 static void balance() {
   balanceDue = false;
   takesSinceCheck = 0;
+  if (queueLength() != queueSeen) {
+    queueSeen = queueLength();
+    if (seedDeque.empty())
+      ++sinceSeed;
+  }
   int n = static_cast<int>(nbrs.size());
   bool sentHere = levelWith(0, nLocal, nextLocal);
   bool sentAway = levelWith(nLocal, n, nextRemote);
-  if (sentHere || sentAway)
+  // Taking the next seed leads to another check. Without one, the neighbors
+  // that got no seeds are told now.
+  if ((sentHere || sentAway) && !seedDeque.empty())
     return;
   double now = statusInterval > 0 ? CmiWallTimer() : 0.0;
-  int group = loadFor(nLocal); // the same for all neighbors in other processes
+  Load group = loadFor(nLocal); // the same for all neighbors in other processes
   for (int i = 0; i < n; ++i)
     sendStatusIfStale(i, i < nLocal ? myLoad() : group, now);
 }
@@ -342,11 +390,8 @@ static void balance() {
 // The balance check comes before the take, so a PE that is about to run a long
 // seed first sends away what its neighbors lack.
 void *CldTakeSeed() {
-  if (sinceSeed < QUIET_AFTER && queueLength() != queueSeen) {
-    queueSeen = queueLength();
-    ++sinceSeed;
+  if (queueLength() != queueSeen)
     balanceDue = true;
-  }
   if (balanceDue && (seedDeque.empty() || ++takesSinceCheck >= balancePeriod))
     balance();
   if (seedDeque.empty())
@@ -368,9 +413,11 @@ int CldSeedPollWeight() { return seedWeight; }
 
 // A PE with messages in its queue calls CldTakeSeed only when the scheduler
 // comes to the seeds, which can be many messages later. It looks at the balance
-// when a report or seeds arrive, so that seeds do not wait behind its messages.
+// when a report or seeds arrive, so that its seeds do not wait behind its
+// messages. A PE without seeds has nothing to send: if it answered each status
+// with its new queue length, the statuses would cause each other.
 static void balanceIfBusy() {
-  if (balanceDue && queueLength() > 0)
+  if (!seedDeque.empty() && queueLength() > 0)
     balance();
 }
 
@@ -389,7 +436,7 @@ static void CldSeedBatchHandler(void *vmsg) {
     // The sender added these seeds to its record of this PE's load. Without
     // this, a PE that is sent one seed, runs it and is empty again would see
     // no change to report, and the sender would believe it has a seed forever.
-    lastSent[i] += batch->count;
+    lastSent[i].total += batch->count;
   }
   char *p = (char *)batch + BATCH_BODY;
   for (int k = 0; k < batch->count; ++k) {
@@ -500,8 +547,8 @@ static void findNeighbors() {
   for (int p : all)
     if (nbrIndexOf(p) < 0)
       nbrs.push_back(p);
-  nbrLoad.assign(nbrs.size(), 0);
-  lastSent.assign(nbrs.size(), 0);
+  nbrLoad.assign(nbrs.size(), Load{0, 0});
+  lastSent.assign(nbrs.size(), Load{0, 0});
   lastSentTime.assign(nbrs.size(), 0.0);
   nbrReported.assign(nbrs.size(), 0);
   lastNumber = 0; // the neighbors forget it too; pass tells old reports apart

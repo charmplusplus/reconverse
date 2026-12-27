@@ -1,31 +1,62 @@
-// Messages that wait on a PE count as its load. PE 1 has as many messages to
-// itself as PE 0 creates seeds, all of the same length. PE 1 should run its
-// messages, and PE 0 nearly all of the seeds. PE 1 reports its messages only
-// after its first seeds, so it is sent half of the seeds, and sends them back.
+// Messages that wait on a PE count as its load, but do not keep seeds from
+// other PEs. One PE has messages that enqueue themselves again, so its queue
+// keeps its length. PE 0 creates seeds in waves.
+//
+// default (2 PEs): the busy PE has more messages than there are seeds. It is
+//   sent seeds, because it does not count its messages before it has had one,
+//   and sends all of them back: PE 0 runs all seeds. Then the busy PE runs many
+//   other messages without a seed, stops counting, and reports 0. In the second
+//   wave it must count its messages again.
+// spread: every PE but the busy one must run seeds in each wave after the first.
+// phase: one seed on each PE, then a long phase in which every PE sends the next
+//   one bursts of messages. Its statuses must not grow with the number of
+//   messages (see the statistics).
+// none: no seeds at all. No status messages may be sent (see the statistics).
 #include "converse.h"
+#include <cstring>
+#include <vector>
 
+enum { BUSY, DROP, LAST, PHASE };
 static const int N = 40;
-static const double LENGTH = 2e-3;
+// The default scheduler comes to the seeds before the queue in 7 of 64
+// iterations, and a PE stops counting after it has seen 256 changes.
+static const int DRAIN = 8000;
+static const int BURST = 32, BURSTS = 1000;
+static bool spread = false, none = false, phase = false;
 
 struct Msg {
   CmiMessageHeader header;
   int pe;
+  int kind;
 };
 
 CpvDeclare(int, seedIdx);
 CpvDeclare(int, infoIdx);
 CpvDeclare(int, workIdx);
+CpvDeclare(int, drainIdx);
 CpvDeclare(int, startIdx);
 CpvDeclare(int, ranIdx);
 CpvDeclare(int, exitIdx);
-static int ran = 0, onPe0 = 0; // PE 0 only
+CpvDeclare(int, received); // in the phase
+// PE 0 only
+static int ran = 0, wave = 0;
+static std::vector<int> onPe;
 
-static Msg *make(int handler) {
+static int busyPe() { return CmiNumPes() / 2; }
+
+static Msg *make(int handler, int kind = DROP) {
   Msg *m = (Msg *)CmiAlloc(sizeof(Msg));
   m->header.messageSize = sizeof(Msg);
   m->pe = CmiMyPe();
+  m->kind = kind;
   CmiSetHandler(m, handler);
   return m;
+}
+static void sendTo(int pe, int handler) {
+  CmiSyncSendAndFree(pe, sizeof(Msg), make(handler));
+}
+static void exitAll() {
+  CmiSyncBroadcastAllAndFree(sizeof(Msg), make(CpvAccess(exitIdx)));
 }
 
 static void info_fn(void *, CldPackFn *pfn, int *len, int *queueing,
@@ -38,33 +69,77 @@ static void info_fn(void *, CldPackFn *pfn, int *len, int *queueing,
   *prioptr = &prio;
 }
 
-static void compute() {
-  for (double end = CmiWallTimer() + LENGTH; CmiWallTimer() < end;)
-    ;
+// Like Charm++, the receiver puts a message in its scheduler queue first.
+static void sendBurst() {
+  for (int i = 0; i < BURST; i++)
+    CmiSyncSendAndFree((CmiMyPe() + 1) % CmiNumPes(), sizeof(Msg),
+                       make(CpvAccess(drainIdx), PHASE));
 }
 static void work_handler(void *v) {
+  int kind = ((Msg *)v)->kind;
+  if (kind == BUSY) {
+    CsdEnqueue(v);
+    return;
+  }
   CmiFree(v);
-  compute();
+  if (kind == PHASE) {
+    if (++CpvAccess(received) % BURST) return;
+    if (CpvAccess(received) == BURST * BURSTS) sendTo(0, CpvAccess(ranIdx));
+    else sendBurst();
+  }
+  if (kind == LAST) {
+    if (none) exitAll();
+    else sendTo(0, CpvAccess(startIdx));
+  }
 }
-static void seed_handler(void *v) {
+static void drain_handler(void *v) {
+  if (((Msg *)v)->kind == PHASE) {
+    CmiSetHandler(v, CpvAccess(workIdx));
+    CsdEnqueue(v);
+    return;
+  }
   CmiFree(v);
-  compute();
-  CmiSyncSendAndFree(0, sizeof(Msg), make(CpvAccess(ranIdx)));
+  for (int i = 0; i < DRAIN; i++)
+    CsdEnqueue(make(CpvAccess(workIdx), i == DRAIN - 1 ? LAST : DROP));
 }
-// on PE 0, when the messages of PE 1 are in its queue
+
 static void start_handler(void *v) {
   CmiFree(v);
+  ran = 0;
+  onPe.assign(CmiNumPes(), 0);
   for (int i = 0; i < N; i++)
     CldEnqueue(CLD_ANYWHERE, make(CpvAccess(seedIdx)), CpvAccess(infoIdx));
 }
+static void seed_handler(void *v) {
+  CmiFree(v);
+  if (phase) return;
+  if (spread) // gives the other PEs time to take part
+    for (double end = CmiWallTimer() + 5e-3; CmiWallTimer() < end;)
+      ;
+  sendTo(0, CpvAccess(ranIdx));
+}
 static void ran_handler(void *v) {
-  if (((Msg *)v)->pe == 0) onPe0++;
+  if (phase) {
+    CmiFree(v);
+    if (++ran == CmiNumPes()) exitAll();
+    return;
+  }
+  onPe[((Msg *)v)->pe]++;
   CmiFree(v);
   if (++ran < N) return;
-  if (onPe0 < 7 * N / 8) // 30 of 40 if messages did not count
-    CmiAbort("seed_messages: PE 0 ran %d of %d seeds", onPe0, N);
-  CmiPrintf("seed_messages: ok, PE 0 ran %d of %d seeds\n", onPe0, N);
-  CmiSyncBroadcastAllAndFree(sizeof(Msg), make(CpvAccess(exitIdx)));
+  if (!spread && onPe[0] != N)
+    CmiAbort("seed_messages: wave %d: PE 0 ran %d of %d seeds", wave, onPe[0], N);
+  for (int pe = 1; spread && wave > 0 && pe < CmiNumPes(); pe++)
+    if (pe != busyPe() && onPe[pe] == 0)
+      CmiAbort("seed_messages: wave %d: idle PE %d ran no seed", wave, pe);
+  if (++wave == (spread ? 4 : 2)) {
+    CmiPrintf("seed_messages: ok\n");
+    exitAll();
+  } else if (spread) {
+    sendTo(0, CpvAccess(startIdx));
+  } else {
+    sendTo(busyPe(), CpvAccess(drainIdx)); // its last message starts the wave
+  }
 }
 static void exit_handler(void *v) {
   CmiFree(v);
@@ -75,23 +150,36 @@ static void start(int, char **) {
   CpvInitialize(int, seedIdx);
   CpvInitialize(int, infoIdx);
   CpvInitialize(int, workIdx);
+  CpvInitialize(int, drainIdx);
   CpvInitialize(int, startIdx);
   CpvInitialize(int, ranIdx);
   CpvInitialize(int, exitIdx);
   CpvAccess(seedIdx) = CmiRegisterHandler(seed_handler);
   CpvAccess(infoIdx) = CldRegisterInfoFn(info_fn);
   CpvAccess(workIdx) = CmiRegisterHandler(work_handler);
+  CpvAccess(drainIdx) = CmiRegisterHandler(drain_handler);
   CpvAccess(startIdx) = CmiRegisterHandler(start_handler);
   CpvAccess(ranIdx) = CmiRegisterHandler(ran_handler);
   CpvAccess(exitIdx) = CmiRegisterHandler(exit_handler);
-  if (CmiNumPes() != 2) CmiAbort("seed_messages: run with 2 PEs");
-  if (CmiMyPe() == 1) {
-    for (int i = 0; i < N; i++) CsdEnqueue(make(CpvAccess(workIdx)));
-    CmiSyncSendAndFree(0, sizeof(Msg), make(CpvAccess(startIdx)));
+  CpvInitialize(int, received);
+  CpvAccess(received) = 0;
+  if (spread || phase ? CmiNumPes() < 4 : CmiNumPes() != 2)
+    CmiAbort("seed_messages: run with 2 PEs, or spread and phase with 4 or more");
+  if (phase) {
+    CldEnqueue(CLD_ANYWHERE, make(CpvAccess(seedIdx)), CpvAccess(infoIdx));
+    sendBurst();
+  } else if (CmiMyPe() == busyPe()) {
+    for (int i = 0; i < (spread ? 200 : 2 * N); i++)
+      CsdEnqueue(make(CpvAccess(workIdx), BUSY));
+    if (none) sendTo(CmiMyPe(), CpvAccess(drainIdx));
+    else sendTo(0, CpvAccess(startIdx));
   }
 }
 
 int main(int argc, char **argv) {
+  spread = argc > 1 && !strcmp(argv[1], "spread");
+  none = argc > 1 && !strcmp(argv[1], "none");
+  phase = argc > 1 && !strcmp(argv[1], "phase");
   ConverseInit(argc, argv, start);
   return 0;
 }
