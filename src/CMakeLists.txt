@@ -4,7 +4,7 @@ target_include_directories(reconverse PRIVATE .)
 # created on CK_PE_ANY). Compiles cldb.<strategy>.cpp.
 set(RECONVERSE_SEED_LB "neighborhood" CACHE STRING
     "Seed balancer: neighborhood or rand")
-set_property(CACHE RECONVERSE_SEED_LB PROPERTY STRINGS neighborhood rand)
+set_property(CACHE RECONVERSE_SEED_LB PROPERTY STRINGS neighborhood rand steal)
 
 target_sources(reconverse PRIVATE conv-conds.cpp convcore.cpp random.cpp 
                 scheduler.cpp scheduler_registry.cpp scheduler_registered.cpp scheduler_randomized.cpp
