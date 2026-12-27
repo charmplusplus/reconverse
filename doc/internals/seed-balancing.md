@@ -5,7 +5,7 @@ A *seed* is a message that may run on any PE: one enqueued with `CldEnqueue(CLD_
 The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB=<name>`, which compiles `src/cldb.<name>.cpp`:
 
 - `neighborhood` (default): seeds stay where they are created until a neighbor needs work. Most of this chapter describes it.
-- `rand`: each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue. It can suit programs in which one PE creates a few long chares (see the limits below).
+- `rand`: each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue. It was slower than `neighborhood` in all the measurements below.
 
 `CldGetStrategy()` returns the name. Messages with a given destination do not depend on the strategy: `src/cldb.cpp` handles them.
 
@@ -73,12 +73,23 @@ The effect of counting messages as load and of sending the statuses on a timer, 
 
 | | 16 PEs per process: before | now | 64 PEs per process: before | now |
 |---|---|---|---|---|
-| `seedFib 56 20` | 3.11 | 2.85 | 3.33 | 2.88 |
-| status messages per seed | 0.71 | 0.016 | 0.85 | 0.016 |
-| `seedLoop 8 1000 10`, one PE creates 8 chares per PE; each runs 10 messages of 1 ms | 0.79 | 0.10 | 0.67 | 0.10 |
-| `seedLoop 3 50000` | 0.50 | 0.40 | 0.50 | 0.35 |
+| `seedFib 56 20` | 3.13 | 2.91 | 3.33 | 2.96 |
+| status messages per seed | 0.72 | 0.033 | 0.84 | 0.035 |
+| `seedLoop 8 1000 10`, one PE creates 8 chares per PE; each runs 10 messages of 1 ms | 0.77 | 0.10 | 0.60 | 0.10 |
+| `seedLoop 3 50000` | 0.50 | 0.40 | 0.45 | 0.35 |
 
-Messages counted as load, but with a status at every change, made the tree 21 to 25% slower than *before*. With `+cldStatusPeriod 1000` the tree took 2% longer than with 3000; 10000 made little difference.
+(Median of 5 runs.) Messages counted as load, but with a status at every change, made the tree 21 to 25% slower than *before*. If only falling to 1 seed or to 0 were told at once, and not every halving, the tree would be 2% faster, but `seedLoop 1 1000 20` and `2 1000 20` slower.
+
+Compared with `rand` (median of 3 runs; `rand` runs the trees with LIFO queues, which is faster for it):
+
+| | 16 PEs per process: rand | neighborhood | 64 PEs per process: rand | neighborhood |
+|---|---|---|---|---|
+| `seedFib 56 20` | 4.54 | 2.91 | 26.0 | 2.96 |
+| `seedFib 56 25`, 11 M chares | 2.55 | 2.39 | 2.75 | 2.42 |
+| `seedLoop 200 100` | 0.103 | 0.063 | 0.130 | 0.071 |
+| `seedLoop 20 1000` | 0.035 | 0.025 | 0.035 | 0.025 |
+| `seedLoop 3 50000` | 0.45 | 0.40 | 0.45 | 0.35 |
+| `seedLoop 8 1000 10` | 0.43 | 0.10 | 0.49 | 0.10 |
 
 ## Limits of the neighborhood strategy
 
