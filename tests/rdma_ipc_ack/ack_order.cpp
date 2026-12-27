@@ -1,13 +1,14 @@
 /* rdma_ipc_ack: a put's destination acknowledgement must not overtake the put.
  *
- * CmiIssueRput sends the payload over the network backend. Local completion of
- * that put only says the source buffer may be reused; it does not say the
- * bytes are visible in the destination process. The acknowledgement that tells
- * the destination "your buffer is filled" then travels as an ordinary Converse
- * message -- and under +ipc, to a peer process on this host, an ordinary
- * message goes through the shared-memory pool, which does not wait for the
- * network. Without the ordering scope in CommRputLocalHandler the ack can
- * arrive first and the receiver reads a buffer the data has not landed in yet.
+ * CmiIssueRput sends the payload over the network backend. The acknowledgement
+ * that tells the destination "your buffer is filled" then travels as an
+ * ordinary Converse message -- and under +ipc, to a peer process on this host,
+ * an ordinary message goes through the shared-memory pool, which does not wait
+ * for the network. Two things keep the ack behind the data: the backend raises
+ * it only once the put's data is delivered (comm_backend::issueRput), and the
+ * ordering scope in CommRputLocalHandler keeps it off the pool. With neither,
+ * the ack can arrive first and the receiver reads a buffer the data has not
+ * landed in yet.
  *
  * Two checks, on every round:
  *
