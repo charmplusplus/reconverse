@@ -77,18 +77,21 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   rescale_expand_test(rescale_expand-repeat-multinode 1 3 "+1 +2 1,2")
   rescale_expand_test(rescale_expand-six-multinode 5 1 "+1 2")
   rescale_expand_test(rescale_expand-mixed-multinode 3 2 "1,2+2 1 +0")
-  # A process that joins binds when it has its PE number, and starts no CCS server
+  # A process that joins binds by its +pemap when it has its PE number, runs
+  # unbound with +setcpuaffinity, and starts no CCS server
   if(RECONVERSE_ENABLE_CPU_AFFINITY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     rescale_expand_test(rescale_expand-pemap-multinode 2 1
-                        "+1 -oncore +pemap 0-2 +showcpuaffinity")
+                        "+1 -oncore -distinct +pemap 0-2 +showcpuaffinity")
     rescale_expand_test(rescale_expand-setcpuaffinity-multinode 2 1
                         "+1 +setcpuaffinity +showcpuaffinity")
     set_tests_properties(rescale_expand-pemap-multinode PROPERTIES
       PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU P#2.*rescale_shrink: PASS"
       FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line")
     set_tests_properties(rescale_expand-setcpuaffinity-multinode PROPERTIES
-      PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU L#.*rescale_shrink: PASS"
-      FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line")
+      PASS_REGULAR_EXPRESSION "newcomer: .setcpuaffinity is not applied.*rescale_shrink: PASS"
+      FAIL_REGULAR_EXPRESSION "set PE 2 |a process that joined failed|no PASS line")
+    # those that stay keep their CPUs
+    rescale_shrink_test(rescale_shrink-pemap-multinode 4 "1 -distinct +pemap 0-3")
   endif()
   rescale_expand_test(rescale_expand-server-multinode 1 1 "+1 ++server-port 0")
   set_tests_properties(rescale_expand-server-multinode PROPERTIES

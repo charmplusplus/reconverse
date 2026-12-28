@@ -161,7 +161,7 @@ void CmiRescaleJoinOptions(char **argv);
 void CmiRescaleStarted(void);
 // conv-topology.cpp
 void CmiRescaleGatherTopology(void);
-// In a process that has joined: the binding its +pemap or +setcpuaffinity asks for.
+// In a process that has joined: binds it by its +pemap, if it has one.
 void CmiRescaleBindJoined(void);
 void CmiReductionsSetPointState(long peCounter, long nodeCounter,
                                 long requestCounter);

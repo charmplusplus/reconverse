@@ -22,6 +22,8 @@
 // -askanyway: requests a removal although it is refused, which aborts.
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
 // its number (Linux; for steps that renumber no process).
+// -distinct: in each pass every PE must be bound to one CPU, and no two to the
+// same one (Linux).
 //
 // A process that leaves returns from ConverseInitRescalable; main then prints
 // "left after rescale K". PE 0 prints "rescale_shrink: PASS".
@@ -70,6 +72,8 @@ bool g_moreHandlers = false;           // -morehandlers
 int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
 bool g_onCore = false;                 // -oncore
+bool g_distinct = false;               // -distinct
+std::vector<int> g_cpus;               // PE 0: the CPU of each report
 int dataH, bcastH, reportH, redH, armH, waitH, queuedH;
 
 void die(const char *what, int a, int b) {
@@ -101,8 +105,25 @@ void sendEmpty(int pe, int h) {
   CmiSyncSendAndFree(pe, sizeof(CmiMessageHeader), m);
 }
 
+// The CPU this PE is bound to, -1 if to none or several.
+int boundCpu() {
+#ifdef __linux__
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  sched_getaffinity(0, sizeof(set), &set);
+  for (int c = 0; CPU_COUNT(&set) == 1 && c < CPU_SETSIZE; c++)
+    if (CPU_ISSET(c, &set)) return c;
+#endif
+  return -1;
+}
+
 void check() {
-  if (g_got == CmiNumPes() * kNsizes && g_bcast == 1) sendEmpty(0, reportH);
+  if (g_got != CmiNumPes() * kNsizes || g_bcast != 1) return;
+  Red *m = (Red *)CmiAlloc(sizeof(Red));
+  CmiSetHandler(m, reportH);
+  m->pass = CmiRescalePass();
+  m->count = boundCpu();
+  CmiSyncSendAndFree(0, sizeof(Red), m);
 }
 
 void dataHandler(void *v) {
@@ -157,6 +178,11 @@ void waitHandler(void *v) {
   for (int pe = CmiNumPes() - 1; pe >= 0; pe--) sendEmpty(pe, armH);
 }
 void reportHandler(void *v) {
+  const int cpu = ((Red *)v)->count;
+  if (g_distinct &&
+      (cpu < 0 || std::find(g_cpus.begin(), g_cpus.end(), cpu) != g_cpus.end()))
+    die("a PE is unbound, or on the CPU of another: CPU", cpu, 0);
+  g_cpus.push_back(cpu);
   CmiFree(v);
   report();
 }
@@ -244,15 +270,8 @@ void armHandler(void *v) {
 void start(int, char **argv) {
   CmiInitCPUAffinity(argv);
   CmiInitCPUTopology(argv);
-#ifdef __linux__
-  if (g_onCore && !CmiRescaleJoining()) {
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    sched_getaffinity(0, sizeof(set), &set);
-    if (CPU_COUNT(&set) != 1 || !CPU_ISSET(CmiMyPe(), &set))
-      die("not bound to the CPU of its number: CPUs", CPU_COUNT(&set), 1);
-  }
-#endif
+  if (g_onCore && !CmiRescaleJoining() && boundCpu() != CmiMyPe())
+    die("not bound to the CPU of its number", boundCpu(), CmiMyPe());
   dataH = CmiRegisterHandler(dataHandler);
   bcastH = CmiRegisterHandler(bcastHandler);
   reportH = CmiRegisterHandler(reportHandler);
@@ -303,6 +322,7 @@ void start(int, char **argv) {
     die("topology: hosts, PEs of host 0", CmiNumPhysicalNodes(),
         CmiNumPesOnPhysicalNode(0));
   g_got = g_bcast = g_reported = 0;
+  g_cpus.clear();
 
   for (int pe = 0; pe < CmiNumPes(); pe++)
     for (int k = 0; k < kNsizes; k++) {
@@ -366,6 +386,8 @@ int main(int argc, char **argv) {
       g_moreHandlers = true;
     else if (strcmp(argv[i], "-askanyway") == 0)
       g_askAnyway = true;
+    else if (strcmp(argv[i], "-distinct") == 0)
+      g_distinct = true;
     else if (strcmp(argv[i], "-oncore") == 0)
       g_onCore = true;
   ConverseInitRescalable(argc, argv, (CmiStartFn)start);

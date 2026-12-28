@@ -830,21 +830,19 @@ static void bindPe(char *pemap, int logical, int show) {
 #endif
 
 #if CMK_SHRINK_EXPAND
-// What a process that is to join was asked to bind to; it has no PE number of
-// the job yet. One PE per process.
+// The +pemap of a process that is to join, empty if none; it has no PE number
+// of the job yet. One PE per process.
 static struct {
-  bool wanted, spread;  // spread: +setcpuaffinity, no pemap
   std::string pemap;
   int logical, show;
 } joinBinding;
 
 void CmiRescaleBindJoined(void) {
 #if defined(CPU_OR)
-  if (joinBinding.wanted)
-    bindPe(joinBinding.spread ? nullptr : &joinBinding.pemap[0],
-           joinBinding.logical, joinBinding.show);
+  if (!joinBinding.pemap.empty())
+    bindPe(&joinBinding.pemap[0], joinBinding.logical, joinBinding.show);
 #endif
-  joinBinding.wanted = false;
+  joinBinding.pemap.clear();
 }
 #endif
 
@@ -916,8 +914,11 @@ void CmiInitCPUAffinity(char **argv) {
     }
 #if CMK_SHRINK_EXPAND
     if (CmiRescaleJoining()) {
-      joinBinding = {true, pemap == NULL, pemap == NULL ? "" : pemap,
-                     pemap_logical_flag, show_affinity_flag};
+      if (pemap != NULL)
+        joinBinding = {pemap, pemap_logical_flag, show_affinity_flag};
+      else
+        CmiError("Reconverse> +newcomer: +setcpuaffinity is not applied; a "
+                 "process that joins runs unbound (+pemap binds it)\n");
       CmiNodeAllBarrier();
       return;
     }
