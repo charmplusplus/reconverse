@@ -481,7 +481,7 @@ static void joinJob() {
   if (rescale_join::registerNewcomer(g_coordinator,
                                      CmiRescaleStartupHandlerCount(),
                                      comm_backend::networkAddress(), &why)) {
-    why = "the job has ended";
+    why = "the job has ended, or the coordinator has gone";
     while ((got = rescale_join::pollAdmitted(&node, &numNodes, &table)) == 0) {
       CsdSchedulePoll();
       usleep(1000);

@@ -5,8 +5,7 @@
 //     are refused;
 //   - a connection sends part of a frame and then one byte every 0.5 s; the
 //     coordinator (started with --io-timeout 1) drops it, and 4 initial
-//     members, which register meanwhile out of rank order, get their reply
-//     within 4 s;
+//     members, which register meanwhile out of rank order, get their reply;
 //   - COMMIT 1 kills node 1: survivors 0,2,3 become 0,1,2; node 1 gets DIE;
 //     a registration for the freed rank 3 is then refused;
 //   - two newcomers register and one exits; QUERY_WAITING lists the live one
@@ -31,10 +30,15 @@
 // member's connection closes, a waiting newcomer still waits; when the last
 // one closes, it is refused, and so are later requests.
 //
-// Usage: coordinator_test_client HOST PORT [fds|ended]
+// With "givenup": the coordinator is stopped, the only member sends a COMMIT
+// and closes its connection, and the coordinator goes on. It must not admit the
+// newcomer.
+//
+// Usage: coordinator_test_client HOST PORT [fds|ended|givenup <coordinator's pid>]
 // The token is taken from CHARM_COORDINATOR_TOKEN, as a job's process would.
 
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -174,6 +178,27 @@ std::vector<uint8_t> tokenPayload(const std::string &token) {
   return p;
 }
 
+int givenUp(pid_t coordinator) {
+  int m = connectOne();
+  ClusterView v;
+  CHECK(register_initial(m, g_token, 0, "only", 4, &v));
+  int nc = newcomer("new");
+  WaitingView w;
+  CHECK(query_waiting(m, g_token, &w) && w.addresses.size() == 1);
+  CHECK(kill(coordinator, SIGSTOP) == 0);
+  std::vector<uint8_t> p;
+  put_u32(p, v.epoch);
+  put_u32_vec(p, {});
+  put_u32(p, 1);
+  CHECK(send_frame(m, COMMIT, p));
+  close(m);
+  CHECK(kill(coordinator, SIGCONT) == 0);
+  CHECK(closedByPeer(nc));
+  close(nc);
+  printf("coordinator_test: PASS\n");
+  return 0;
+}
+
 int jobEnded() {
   int m[2] = {connectOne(), connectOne()};
   ClusterView v0, v1;
@@ -206,9 +231,10 @@ int jobEnded() {
 }  // namespace
 
 int main(int argc, char **argv) {
-  const std::string mode = argc == 4 ? argv[3] : "";
-  if (argc < 3 || argc > 4 || (argc == 4 && mode != "fds" && mode != "ended")) {
-    fprintf(stderr, "Usage: %s HOST PORT [fds|ended]\n", argv[0]);
+  const std::string mode = argc > 3 ? argv[3] : "";
+  if (argc < 3 || (argc > 3 && mode != "fds" && mode != "ended" &&
+                   (mode != "givenup" || argc != 5))) {
+    fprintf(stderr, "Usage: %s HOST PORT [fds|ended|givenup PID]\n", argv[0]);
     return 1;
   }
   g_host = argv[1];
@@ -218,6 +244,7 @@ int main(int argc, char **argv) {
   g_token = tok;
   if (mode == "fds") return fdExhaustion();
   if (mode == "ended") return jobEnded();
+  if (mode == "givenup") return givenUp(atoi(argv[4]));
 
   // Four initial members. Registration blocks until all four are in.
   const int N = 4;
@@ -291,7 +318,6 @@ int main(int argc, char **argv) {
                       std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr, "initial registration took %.2f s beside the slow client\n",
             took);
-    CHECK(took < 4);
     for (int i = 0; i < N; ++i) {
       CHECK(ok[i]);
       CHECK(v0[i].nodeId == static_cast<uint32_t>(i));

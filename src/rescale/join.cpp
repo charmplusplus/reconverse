@@ -22,7 +22,8 @@ using namespace cmi::coord;
 const uint32_t kMagic = 0x52534a32;
 // How often a newcomer asks whether the job has started.
 const int kStartTriesPerSecond = 10;
-// The job aborts if the coordinator does not answer within this time.
+// A process aborts if the coordinator does not answer within this time. The
+// registration of the job has no limit: it waits for all processes.
 const int kAnswerSeconds = 30;
 
 struct Header {
@@ -66,12 +67,20 @@ void connectTo(const std::string &where) {
              strerror(errno));
 }
 
+// After a call to the coordinator that failed; errno was 0 before the call.
+// Aborts if the coordinator did not answer in time. Closes the connection
+// first: the coordinator admits no process for one that has gone.
+void abortIfSilent() {
+  if (errno != EAGAIN && errno != EWOULDBLOCK) return;
+  close();
+  CmiAbort("+coordinator: the coordinator did not answer within %d s\n",
+           kAnswerSeconds);
+}
+
 // The connection has closed: the job goes on, and no process can join it any
-// more. errno is EAGAIN if the wait has timed out instead (set_io_timeout).
+// more.
 void coordinatorGone() {
-  if (errno == EAGAIN || errno == EWOULDBLOCK)
-    CmiAbort("+coordinator: the coordinator did not answer within %d s\n",
-             kAnswerSeconds);
+  abortIfSilent();
   CmiPrintf("Reconverse> +coordinator: the coordinator has gone; no process "
             "can join this job any more\n");
   close();
@@ -116,8 +125,11 @@ void commit(const std::vector<int> &leaving, int joining) {
   if (!cmi::coord::commit(g_fd, g_view,
                           std::vector<uint32_t>(leaving.begin(), leaving.end()),
                           joining, &next, &delta)) {
-    if (joining > 0)
+    if (joining > 0) {
+      abortIfSilent();
+      close();
       CmiAbort("+coordinator: the coordinator refused the rescale\n");
+    }
     coordinatorGone();
     return;
   }
@@ -132,12 +144,15 @@ void commit(const std::vector<int> &leaving, int joining) {
 bool registerNewcomer(const std::string &where, int handlers,
                       const std::vector<char> &addr, std::string *why) {
   connectTo(where);
+  set_io_timeout(g_fd, kAnswerSeconds);
+  errno = 0;
   const std::string a = makeAddress(handlers, addr);
   WaitingView job;
   do {
     if (!query_waiting(g_fd, g_token, &job)) {
-      *why = "the coordinator refused it: the job has ended or the token is "
-             "wrong";
+      abortIfSilent();
+      *why = "the coordinator closed the connection: the job has ended or the "
+             "token is wrong";
       return false;
     }
     if (job.numMembers == 0) usleep(1000000 / kStartTriesPerSecond);
@@ -156,8 +171,11 @@ bool registerNewcomer(const std::string &where, int handlers,
     snprintf(text, sizeof(text), "its network addresses have %zu bytes, and "
              "the job's %zu: use the same network and number of devices",
              addr.size(), job.member0.size() - sizeof(h));
-  else if (!register_newcomer(g_fd, g_token, a.data(), (uint32_t)a.size()))
-    snprintf(text, sizeof(text), "the job has ended");
+  else if (!register_newcomer(g_fd, g_token, a.data(), (uint32_t)a.size())) {
+    abortIfSilent();
+    snprintf(text, sizeof(text), "the job has ended, or the coordinator has "
+             "gone");
+  }
   *why = text;
   return why->empty();
 }

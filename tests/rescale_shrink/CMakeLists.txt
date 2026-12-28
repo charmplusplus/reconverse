@@ -28,6 +28,10 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
   # a message is queued on PE 3 at the rescale point
   rescale_shrink_test(rescale_shrink-queued-multinode 4 "1 -queued=3"
     "postponed: 1 scheduler queues hold messages")
+  if(CMK_TASKQUEUE)
+    rescale_shrink_test(rescale_shrink-queuedtask-multinode 4 "1 -queuedtask=3"
+      "postponed: 1 scheduler queues hold messages")
+  endif()
   # LCI takes the sender's rank from its address, as over efa
   rescale_shrink_test(rescale_shrink-srcrank-multinode 4 "1,3")
   set_tests_properties(rescale_shrink-srcrank-multinode PROPERTIES
@@ -85,6 +89,19 @@ if(TARGET rescale_shrink AND TARGET charm_coordinator)
                    $<TARGET_FILE:charm_coordinator> stopped)
   set_tests_properties(rescale_expand-coordstopped-multinode PROPERTIES TIMEOUT 90
     PASS_REGULAR_EXPRESSION "the coordinator did not answer within 30 s"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # Processes that do not join: the job ends while one waits; one registers
+  # other handlers than the job
+  rescale_expand_test(rescale_expand-notjoined-multinode 2 1 "1 -waitonly")
+  set_tests_properties(rescale_expand-notjoined-multinode PROPERTIES
+    PASS_REGULAR_EXPRESSION "did not join: the job has ended.*rescale_shrink: PASS|rescale_shrink: PASS.*did not join: the job has ended"
+    FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line")
+  add_test(NAME rescale_expand-refused-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1"
+                   $<TARGET_FILE:charm_coordinator> refused)
+  set_tests_properties(rescale_expand-refused-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # The process that waits dies between the request and the rescale point
   add_test(NAME rescale_expand-gonejoin-multinode

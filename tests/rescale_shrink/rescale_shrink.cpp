@@ -14,6 +14,11 @@
 //
 // -queued=<PE>: at the first step that PE has a message in its queue, so the
 // rescale point is postponed; the message must run before the change.
+// -queuedtask=<PE>: the same with a message in its task queue (CMK_TASKQUEUE).
+// -waitonly: the first step waits for one process more than it takes in, which
+// is refused when the job ends.
+// -morehandlers: registers one handler more, so that the process cannot join.
+// -waitexit=<pid>: PE 0 waits for the end of that process before the first step.
 // -askanyway: requests a removal although it is refused, which aborts.
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
 // its number (Linux; for steps that renumber no process).
@@ -58,7 +63,11 @@ std::vector<int> g_launchOf;           // current PE -> launch PE
 int g_launchPe = -1;
 int g_nextLaunch = 0;                  // the next process to join gets this
 int g_got = 0, g_bcast = 0, g_reported = 0;
-int g_queued = -1;                     // -queued=<PE>
+int g_queued = -1;                     // -queued=<PE>, -queuedtask=<PE>
+bool g_queuedTask = false;             // -queuedtask
+bool g_waitOnly = false;               // -waitonly
+bool g_moreHandlers = false;           // -morehandlers
+int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
 bool g_onCore = false;                 // -oncore
 int dataH, bcastH, reportH, redH, armH, waitH, queuedH;
@@ -140,7 +149,7 @@ void report() {
 }
 // PE 0: starts the next step once the processes it takes in are there
 void waitHandler(void *v) {
-  if (CmiRescaleWaiting() < g_steps[CmiRescalePass()].join) {
+  if (CmiRescaleWaiting() < g_steps[CmiRescalePass()].join + (g_waitOnly ? 1 : 0)) {
     CmiSyncSendAndFree(0, sizeof(CmiMessageHeader), v);
     return;
   }
@@ -159,11 +168,13 @@ void redHandler(void *v) {
   report();
 }
 
-// The message that -queued leaves in its PE's queue at the rescale point.
+// The message that -queued leaves in its PE's queue at the rescale point. That
+// PE tries again when it has handled it.
 void queuedHandler(void *v) {
   Red *m = (Red *)v;
   if (m->pass != CmiRescalePass()) die("queued message of another pass", m->pass, 0);
   CmiFree(v);
+  sendEmpty(CmiMyPe(), armH);
 }
 
 void armHandler(void *v) {
@@ -189,6 +200,9 @@ void armHandler(void *v) {
     CmiRescaleWaiting(); // asks the coordinator
     g_stopCoord = 0;
   }
+  if (g_waitExit > 0 && CmiMyPe() == 0)
+    while (kill(g_waitExit, 0) == 0) usleep(1000); // until expand.sh reaps it
+  g_waitExit = 0;
   if (g_killJoin > 0) {
     // The process that waits dies between the request and the rescale point,
     // which must be postponed. The step is then made without it.
@@ -209,16 +223,18 @@ void armHandler(void *v) {
     Red *m = (Red *)CmiAlloc(sizeof(Red));
     CmiSetHandler(m, queuedH);
     m->pass = CmiRescalePass();
-    CmiSyncSendAndFree(CmiMyPe(), sizeof(Red), m);
+    if (g_queuedTask)
+      CsdTaskEnqueue(m);
+    else
+      CmiSyncSendAndFree(CmiMyPe(), sizeof(Red), m);
   }
   CmiRescaleRequest(avail.data(), CmiNumPes(),
                     CmiNumPes() - (int)leave.size() + step.join);
   CmiSetRescalePending(1);
   const int postponed = ConverseCleanup();
   if (g_queued >= 0 && postponed == CMI_RESCALE_POSTPONED) {
-    // once more, when the queued message has been handled
+    if (CmiMyPe() != g_queued) sendEmpty(CmiMyPe(), armH);
     g_queued = -1;
-    sendEmpty(CmiMyPe(), armH);
     return;
   }
   // every queue is empty here, so nothing may postpone this point
@@ -244,6 +260,7 @@ void start(int, char **argv) {
   armH = CmiRegisterHandler(armHandler);
   waitH = CmiRegisterHandler(waitHandler);
   queuedH = CmiRegisterHandler(queuedHandler);
+  if (g_moreHandlers) CmiRegisterHandler(queuedHandler);
   if (CmiRescaleJoining()) return;
   const int pass = CmiRescalePass();
   if (pass == 0) {
@@ -277,7 +294,8 @@ void start(int, char **argv) {
       die("CmiRescaleKeptNodes", CmiRescaleKeptNodes(), CmiNumPes());
   }
   if ((int)g_launchOf.size() != CmiNumPes() ||
-      CmiNumNodes() != CmiNumPes() || CmiMyNode() != CmiMyPe())
+      CmiNumNodes() != CmiNumPes() || CmiMyNode() != CmiMyPe() ||
+      CmiMyPartitionSize() != CmiNumNodes())
     die("PE count", (int)g_launchOf.size(), CmiNumPes());
   if (g_launchOf[CmiMyPe()] != g_launchPe) die("my PE", g_launchPe, 0);
   if (!CmiCpuTopologyEnabled() || CmiNumPhysicalNodes() != 1 ||
@@ -337,6 +355,15 @@ int main(int argc, char **argv) {
       g_killJoin = atoi(argv[i] + 10);
     else if (strncmp(argv[i], "-queued=", 8) == 0)
       g_queued = atoi(argv[i] + 8);
+    else if (strncmp(argv[i], "-queuedtask=", 12) == 0) {
+      g_queued = atoi(argv[i] + 12);
+      g_queuedTask = true;
+    } else if (strncmp(argv[i], "-waitexit=", 10) == 0)
+      g_waitExit = atoi(argv[i] + 10);
+    else if (strcmp(argv[i], "-waitonly") == 0)
+      g_waitOnly = true;
+    else if (strcmp(argv[i], "-morehandlers") == 0)
+      g_moreHandlers = true;
     else if (strcmp(argv[i], "-askanyway") == 0)
       g_askAnyway = true;
     else if (strcmp(argv[i], "-oncore") == 0)

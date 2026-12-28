@@ -277,11 +277,13 @@ class Coordinator {
 
   // poll() says only that a frame has started. The rest must arrive within
   // --io-timeout, however it trickles in, since every other client waits
-  // meanwhile; that bounds the stall one slow client causes. Sends are not
-  // bounded: each goes to a process that is waiting for it.
+  // meanwhile; that bounds the stall one slow client causes. A member has
+  // shown the token, and its frames are not bounded: closing its connection
+  // would take it for gone. Sends are not bounded: each goes to a process that
+  // is waiting for it.
   void handleClient(int fd) {
     bool timedOut = false;
-    Frame f = read_frame(fd, ioTimeout_, &timedOut);
+    Frame f = read_frame(fd, clients_[fd].isMember ? 0 : ioTimeout_, &timedOut);
     if (f.type == 0) {
       if (timedOut)
         refuse(fd, "frame not complete within --io-timeout");
@@ -434,6 +436,8 @@ class Coordinator {
     if (!initialDone_ || !init.isMember)
       return refuse(fd, "COMMIT from a process that is not a member");
     if (reqEpoch != epoch_) return refuse(fd, "COMMIT for another epoch");
+    // It may have given up while this coordinator was stopped.
+    if (!stillOpen(fd)) return refuse(fd, "COMMIT from a member that has gone");
     std::set<uint32_t> killSet;
     for (uint32_t k : kills) {
       if (k >= members_.size() || !killSet.insert(k).second)
