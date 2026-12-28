@@ -1,9 +1,22 @@
 # Rescales that remove and add processes (rescale_shrink.cpp), one PE per
 # process.
-if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI2
-   AND RECONVERSE_LCI_RECONFIGURE)
-  add_reconverse_executable(rescale_shrink rescale_shrink.cpp)
-  string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
+if(NOT RECONVERSE_SHRINK_EXPAND OR CMK_USE_SHMEM OR NOT RECONVERSE_ENABLE_COMM_LCI2)
+  return()
+endif()
+add_reconverse_executable(rescale_shrink rescale_shrink.cpp)
+string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
+if(NOT RECONVERSE_LCI_RECONFIGURE)
+  # An LCI without reconfigure_peers (RECONVERSE_RESCALE_LCI2_TAG empty, or an
+  # installed one): the request to remove a process is refused.
+  add_test(NAME rescale_shrink-refuse-lci-multinode
+           COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:rescale_shrink>
+                   "-DLAUNCHER=${_launcher} -n 2" "-DARGS=1 +pe 2"
+                   "-DEXPECT=rescale_shrink: refused: the communication backend cannot change the set of processes"
+                   -DSTATUS=0
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/../rescale_noop/expect_refusal.cmake)
+  set_tests_properties(rescale_shrink-refuse-lci-multinode PROPERTIES TIMEOUT 60
+                       ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+else()
   # LCI over libfabric; its ibv backend cannot change the set of processes.
   function(rescale_shrink_test name procs steps)
     add_test(NAME ${name}
@@ -29,7 +42,7 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
                        ENVIRONMENT "LCI_ATTR_BACKEND=ofi;LCI_OFI_RANK_FROM_SRC=1")
 endif()
 
-if(TARGET rescale_shrink AND TARGET charm_coordinator)
+if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   # <joining> more processes, started by expand.sh, join the job
   function(rescale_expand_test name procs joining steps)
     add_test(NAME ${name}

@@ -83,7 +83,7 @@ Currently, Reconverse has two communication backends:
   Fetches and builds the pinned LCI commit when no installed LCI is named. `OFF` turns the fetch off: an installed LCI is then looked for wherever CMake looks by default, and without one the LCI backend is left out.
 
 * **`RECONVERSE_AUTOFETCH_LCI2_TAG`** (defaults to the pinned commit hash)
-  The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with.
+  The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with. In a build with `RECONVERSE_SHRINK_EXPAND=ON` the next variable chooses the LCI, unless this one is set to another commit than the pin.
 
 * **`RECONVERSE_RESCALE_LCI2_TAG`** (defaults to a commit of charmplusplus/lci)
   Only with `RECONVERSE_SHRINK_EXPAND=ON`: the commit fetched from https://github.com/charmplusplus/lci instead of the pin, because removing and adding processes needs LCI functions (`reconfigure_peers`) that uiuc-hpc/lci does not have. It is not used when `RECONVERSE_AUTOFETCH_LCI2_TAG` is set to another commit than the pin. Set it to the empty string to fetch the pin itself. With an LCI without these functions a rescale can keep every process, and a request to change them is refused.
@@ -100,7 +100,7 @@ Currently, Reconverse has two communication backends:
 ##### Which LCI is used
 
 Reconverse is tested with one LCI commit, `RECONVERSE_AUTOFETCH_LCI2_TAG` in
-`CMakeLists.txt`, and builds that commit unless told otherwise. In order:
+`CMakeLists.txt` (with `RECONVERSE_SHRINK_EXPAND=ON`, `RECONVERSE_RESCALE_LCI2_TAG`), and builds that commit unless told otherwise. In order:
 
 1. `FETCHCONTENT_SOURCE_DIR_LCI` set: that source tree.
 2. An installed LCI named by `LCI_ROOT` (`-DLCI_ROOT=` or the environment), `-DLCI_DIR=`, or `LCI_DIR` in the environment. Only those locations are searched; if no usable LCI 2 is there, configuring stops with an error.

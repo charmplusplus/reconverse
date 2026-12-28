@@ -43,10 +43,9 @@ option(RECONVERSE_TRY_ENABLE_COMM_LCI2 "whether to enable the LCIv2 backend" ON)
 # then looked for wherever CMake looks by default.
 option(RECONVERSE_AUTOFETCH_LCI2
         "fetch the pinned LCIv2 when no installed LCI is named" ON)
-set(RECONVERSE_AUTOFETCH_LCI2_TAG
-    "92c1b70c8f61856f21ad8e5670af6d1cb4a328af"
+set(_reconverse_lci2_pin "92c1b70c8f61856f21ad8e5670af6d1cb4a328af")
+set(RECONVERSE_AUTOFETCH_LCI2_TAG "${_reconverse_lci2_pin}"
     CACHE STRING "The LCIv2 commit that reconverse pins and fetches")
-set(_reconverse_lci2_pin "92c1b70c8f61856f21ad8e5670af6d1cb4a328af") # the default above
 # A fetched LCI that runs on machines other than the build host (README.md,
 # "Portable LCI build").
 option(RECONVERSE_LCI_PORTABLE
@@ -92,8 +91,9 @@ set(CMK_SHRINK_EXPAND ${RECONVERSE_SHRINK_EXPAND})
 
 # A rescale that changes the processes needs LCI functions (reconfigure_peers)
 # that uiuc-hpc/lci does not have. A build with RECONVERSE_SHRINK_EXPAND
-# fetches this commit from RECONVERSE_LCI2_REPOSITORY instead of the pin above,
-# unless RECONVERSE_AUTOFETCH_LCI2_TAG was set to another commit.
+# fetches this commit of charmplusplus/lci instead of the pin above, unless
+# RECONVERSE_AUTOFETCH_LCI2_TAG was set to another commit. Any build that sets
+# RECONVERSE_AUTOFETCH_LCI2_TAG to this commit fetches it from there too.
 set(RECONVERSE_RESCALE_LCI2_TAG
     "2f1023c3ddd92de1d2a176c4ee0c9d09423f6dad"
     CACHE STRING "The LCIv2 commit of charmplusplus/lci that a RECONVERSE_SHRINK_EXPAND build fetches; empty: RECONVERSE_AUTOFETCH_LCI2_TAG")
@@ -102,6 +102,9 @@ if(RECONVERSE_SHRINK_EXPAND AND RECONVERSE_RESCALE_LCI2_TAG
    AND RECONVERSE_AUTOFETCH_LCI2_TAG STREQUAL _reconverse_lci2_pin)
   # Hides the cache variable; the subdirectories read this one.
   set(RECONVERSE_AUTOFETCH_LCI2_TAG "${RECONVERSE_RESCALE_LCI2_TAG}")
+endif()
+if(RECONVERSE_RESCALE_LCI2_TAG
+   AND RECONVERSE_AUTOFETCH_LCI2_TAG STREQUAL RECONVERSE_RESCALE_LCI2_TAG)
   set(RECONVERSE_LCI2_REPOSITORY https://github.com/charmplusplus/lci.git)
 endif()
 
