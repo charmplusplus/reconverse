@@ -191,6 +191,10 @@ void CmiPushPE(int destRank, int messageSize, void *msg);
 // then builds the pool, and does not return until every process on this host
 // can reach every other's. Both run from converseRunPe, before the user's
 // start function.
+// CmiIpcCliParse removes the same flags, and ++ipcpoolsize/++ipccutoff, from
+// the program's own argv, once per process in ConverseInit, so that a program
+// ConverseInit returns to does not see them; CmiIpcCliInit uses what it read.
+void CmiIpcCliParse(char **argv);
 void CmiIpcCliInit(char **argv);
 void CmiIpcStartup(void);
 int CmiIpcRequested(void);

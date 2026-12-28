@@ -1091,6 +1091,11 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     CmiRescaleRefuseAtStartup();
 #endif
 
+  // The IPC options, out of the program's own argv. After
+  // CmiRescaleStartupRefusal, which reads them from argv, and before the PE
+  // threads copy it.
+  CmiIpcCliParse(argv);
+
   // allocate global arrays
   Cmi_queues = new ConverseQueue<void *> *[Cmi_mynodesize];
   Cmi_urgentQueues = new ConverseQueue<void *> *[Cmi_mynodesize];

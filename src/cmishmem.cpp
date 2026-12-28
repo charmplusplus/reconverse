@@ -592,17 +592,72 @@ void CmiIpcInit(char** argv) {
   if (CmiMyRank() == 0) CsvAccess(ipcMode_) = chooseIpcMode_(nullptr);
 }
 
+// The IPC options as given to the program. Each PE parses its own copy of
+// argv, and removing an option from that copy leaves it in the caller's: a
+// program that ConverseInit returns to with initret (NAMD) would then find
+// +ipc still there and stop on an unknown option. So ConverseInit removes
+// them from the caller's argv here, once per process and before the PE
+// threads start, and the per-PE parsing below falls back to these values.
+namespace {
+struct IpcCliOptions_ {
+  int on, off;
+  char* mode;
+  int poolSizeGiven, cutoffGiven;
+  CmiInt8 poolSize, cutoff;
+};
+IpcCliOptions_ ipcCli_ = {0, 0, nullptr, 0, 0, 0, 0};
+}  // namespace
+
+void CmiIpcCliParse(char** argv) {
+  // Every occurrence goes; the first one counts, as in the per-PE parsing.
+  // No descriptions: that parsing lists the options for +help.
+  while (CmiGetArgFlagDesc(argv, "+ipc", nullptr)) ipcCli_.on = 1;
+  while (CmiGetArgFlagDesc(argv, "+noipc", nullptr)) ipcCli_.off = 1;
+  char* mode = nullptr;
+  while (CmiGetArgStringDesc(argv, "+ipcmode", &mode, nullptr))
+    if (ipcCli_.mode == nullptr) ipcCli_.mode = strdup(mode);
+  CmiInt8 value;
+  while (CmiGetArgLongDesc(argv, "++" CMI_IPC_POOL_SIZE_ARG, &value, nullptr))
+    if (!ipcCli_.poolSizeGiven) {
+      ipcCli_.poolSizeGiven = 1;
+      ipcCli_.poolSize = value;
+    }
+  while (CmiGetArgLongDesc(argv, "++" CMI_IPC_CUTOFF_ARG, &value, nullptr))
+    if (!ipcCli_.cutoffGiven) {
+      ipcCli_.cutoffGiven = 1;
+      ipcCli_.cutoff = value;
+    }
+}
+
+int CmiIpcCliLong_(char** argv, const char* arg, CmiInt8* value,
+                   const char* desc) {
+  if (CmiGetArgLongDesc(argv, arg, value, desc)) return 1;
+  if (strcmp(arg, "++" CMI_IPC_POOL_SIZE_ARG) == 0 && ipcCli_.poolSizeGiven) {
+    *value = ipcCli_.poolSize;
+    return 1;
+  }
+  if (strcmp(arg, "++" CMI_IPC_CUTOFF_ARG) == 0 && ipcCli_.cutoffGiven) {
+    *value = ipcCli_.cutoff;
+    return 1;
+  }
+  return 0;
+}
+
 // Parses the flags that decide whether reconverse itself uses the pool, and
-// consumes them whether or not it does. Runs on every PE.
+// consumes them whether or not it does. Runs on every PE. ConverseInit has
+// normally removed them already (CmiIpcCliParse); what it read counts too.
 void CmiIpcCliInit(char** argv) {
   char* modeArg = nullptr;
   const int on = CmiGetArgFlagDesc(
-      argv, "+ipc", "use shared memory between processes on the same host");
+      argv, "+ipc", "use shared memory between processes on the same host") ||
+      ipcCli_.on;
   const int off = CmiGetArgFlagDesc(argv, "+noipc",
                                     "do not use shared memory between "
-                                    "processes on the same host (default)");
-  CmiGetArgStringDesc(argv, "+ipcmode", &modeArg,
-                      "shared-memory mechanism to use: auto, shm or xpmem");
+                                    "processes on the same host (default)") ||
+      ipcCli_.off;
+  if (!CmiGetArgStringDesc(argv, "+ipcmode", &modeArg,
+                           "shared-memory mechanism to use: auto, shm or xpmem"))
+    modeArg = ipcCli_.mode;
 
   CmiIpcInit(argv);
 
