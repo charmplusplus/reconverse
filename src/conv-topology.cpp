@@ -246,8 +246,8 @@ using namespace CpuTopoDetails;
 
 static std::atomic<bool> cpuTopoSyncHandlerDone{};
 
-// Clears the results of the last gather. Run by rank 0 of each process,
-// between node barriers.
+#if CMK_SHRINK_EXPAND
+// Clears the results of the last gather.
 static void cpuTopoReset()
 {
   topomsg = NULL;
@@ -266,6 +266,7 @@ static void cpuTopoReset()
   done = 0;
   cpuTopoSyncHandlerDone = false;
 }
+#endif
 
 static void cpuTopoSyncWait(std::atomic<bool>& done)
 {
@@ -657,9 +658,8 @@ extern "C" void LrtsInitCpuTopo(char** argv)
  * the start of its next one, so no PE can skip a gather its peers are still
  * running: LrtsInitCpuTopo has a node barrier every PE must reach. */
 /* The flag holds the pass of the last first call, plus one. On a survivor
- * pass the first call runs again: after a no-op rescale it keeps the last
- * answers, and after a membership change it gathers again. See
- * doc/internals/rescale.md, "Topology on a no-op rescale". */
+ * pass the first call registers the handlers again and keeps the answers. See
+ * doc/internals/rescale.md, "Topology on a survivor pass". */
 static std::atomic<int> cpuTopoInitDone{0};
 
 void CmiInitCPUTopology(char** argv)
@@ -672,19 +672,13 @@ void CmiInitCPUTopology(char** argv)
     return;
   }
 #if CMK_SHRINK_EXPAND
-  if (seen != 0 && !_Cmi_rescaleMembershipChanged)
+  if (seen != 0)
   {
     LrtsKeepCpuTopo(argv);
     cpuTopoInitDone.store(pass + 1, std::memory_order_release);
     return;
   }
 #endif
-  if (seen != 0)
-  {
-    CmiNodeAllBarrier();
-    if (CmiMyRank() == 0) cpuTopoReset();
-    CmiNodeAllBarrier();
-  }
   LrtsInitCpuTopo(argv);
   cpuTopoInitDone.store(pass + 1, std::memory_order_release);
 }
@@ -710,7 +704,6 @@ void CmiRescaleGatherTopology(void)
   }
   comm_backend::allreduceSumLong(&all[0].ip, 3 * n);
   cpuTopoReset();
-  if (cpuTopoInitDone.load() != 0) cpuTopoInitDone.store(_Cmi_rescalePass + 1);
   for (const RescaleTopoEntry& e : all)
     if (e.have == 0) return;
   nodeTopoMsg* m = (nodeTopoMsg*)CmiAlloc(sizeof(nodeTopoMsg) + 2 * n * sizeof(int));
@@ -723,6 +716,7 @@ void CmiRescaleGatherTopology(void)
     m->nodes[n + i] =
         bindings.emplace(std::make_pair(all[i].ip, all[i].binding), i).first->second;
   }
+  cpuTopo.numPes = n;
   cpuTopoRecvHandler(m);
 }
 #endif

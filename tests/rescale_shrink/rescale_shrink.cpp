@@ -8,8 +8,13 @@
 // +newcomer. In each pass every PE sends every PE, itself included, one
 // message of each size (small, eager, rendezvous), and contributes to a
 // reduction; PE 0 also broadcasts. A message carries its sender's launch rank
-// and the pass, and the receiver checks both against the membership it
-// computes itself. When PE 0 has every PE's report it starts the next step.
+// and its receiver's, and the pass, and the receiver checks them against the
+// membership it computes itself. In each pass every PE also checks that the
+// topology says all are on one host. When PE 0 has every PE's report it starts the next step.
+//
+// -queued=<PE>: at the first step that PE has a message in its queue, so the
+// rescale point is postponed; the message must run before the change.
+// -askanyway: requests a removal although it is refused, which aborts.
 //
 // A process that leaves returns from ConverseInitRescalable; main then prints
 // "left after rescale K". PE 0 prints "rescale_shrink: PASS".
@@ -30,7 +35,7 @@ const int kNsizes = 3;
 
 struct Msg {
   CmiMessageHeader header;
-  int pass, senderLaunch, senderPe, sizeIdx;
+  int pass, senderLaunch, senderPe, destLaunch, sizeIdx;
 };
 struct Red {
   CmiMessageHeader header;
@@ -50,7 +55,9 @@ std::vector<int> g_launchOf;           // current PE -> launch PE
 int g_launchPe = -1;
 int g_nextLaunch = 0;                  // the next process to join gets this
 int g_got = 0, g_bcast = 0, g_reported = 0;
-int dataH, bcastH, reportH, redH, armH, waitH;
+int g_queued = -1;                     // -queued=<PE>
+bool g_askAnyway = false;              // -askanyway
+int dataH, bcastH, reportH, redH, armH, waitH, queuedH;
 
 void die(const char *what, int a, int b) {
   CmiAbort("rescale_shrink: PE %d pass %d: %s (%d, %d)\n", CmiMyPe(),
@@ -92,6 +99,8 @@ void dataHandler(void *v) {
     die("sender out of range", m->senderPe, CmiNumPes());
   if (g_launchOf[m->senderPe] != m->senderLaunch)
     die("message from the wrong process", m->senderLaunch, m->senderPe);
+  if (m->destLaunch != g_launchPe)
+    die("message for another process", m->destLaunch, g_launchPe);
   const char *p = (const char *)v;
   for (int i = sizeof(Msg); i < kSizes[m->sizeIdx]; i++)
     if (p[i] != (char)(m->senderLaunch + m->pass)) die("payload", i, p[i]);
@@ -146,6 +155,13 @@ void redHandler(void *v) {
   report();
 }
 
+// The message that -queued leaves in its PE's queue at the rescale point.
+void queuedHandler(void *v) {
+  Red *m = (Red *)v;
+  if (m->pass != CmiRescalePass()) die("queued message of another pass", m->pass, 0);
+  CmiFree(v);
+}
+
 void armHandler(void *v) {
   CmiFree(v);
   const Step &step = g_steps[CmiRescalePass()];
@@ -155,6 +171,7 @@ void armHandler(void *v) {
   const char *why = CmiRescaleMembershipRefusal();
   if (why != nullptr) {
     if (CmiMyPe() == 0) CmiPrintf("rescale_shrink: refused: %s\n", why);
+    if (g_askAnyway) CmiRescaleRequest(avail.data(), CmiNumPes(), 1); // aborts
     if (CmiMyPe() == 0) CmiExit(0);
     return;
   }
@@ -174,6 +191,7 @@ void armHandler(void *v) {
     if (CmiMyPe() == 0) {
       kill(g_killJoin, SIGKILL);
       while (kill(g_killJoin, 0) == 0) usleep(1000); // until expand.sh reaps it
+      while (CmiRescaleWaiting() != 0) usleep(1000); // and the coordinator knows
     }
     g_killJoin = 0;
     CmiRescaleRequest(avail.data(), CmiNumPes(),
@@ -183,21 +201,35 @@ void armHandler(void *v) {
       die("not postponed for the process that has gone", 0, 0);
     g_steps[CmiRescalePass()].join = 0;
   }
+  if (g_queued >= 0 && CmiMyPe() == g_queued) {
+    Red *m = (Red *)CmiAlloc(sizeof(Red));
+    CmiSetHandler(m, queuedH);
+    m->pass = CmiRescalePass();
+    CmiSyncSendAndFree(CmiMyPe(), sizeof(Red), m);
+  }
   CmiRescaleRequest(avail.data(), CmiNumPes(),
                     CmiNumPes() - (int)leave.size() + step.join);
   CmiSetRescalePending(1);
-  ConverseCleanup();
+  const int postponed = ConverseCleanup();
+  if (g_queued >= 0 && postponed == CMI_RESCALE_POSTPONED) {
+    // once more, when the queued message has been handled
+    g_queued = -1;
+    sendEmpty(CmiMyPe(), armH);
+    return;
+  }
   // every queue is empty here, so nothing may postpone this point
   die("the rescale point was postponed", 0, 0);
 }
 
-void start(int, char **) {
+void start(int, char **argv) {
+  CmiInitCPUTopology(argv);
   dataH = CmiRegisterHandler(dataHandler);
   bcastH = CmiRegisterHandler(bcastHandler);
   reportH = CmiRegisterHandler(reportHandler);
   redH = CmiRegisterHandler(redHandler);
   armH = CmiRegisterHandler(armHandler);
   waitH = CmiRegisterHandler(waitHandler);
+  queuedH = CmiRegisterHandler(queuedHandler);
   if (CmiRescaleJoining()) return;
   const int pass = CmiRescalePass();
   if (pass == 0) {
@@ -234,6 +266,10 @@ void start(int, char **) {
       CmiNumNodes() != CmiNumPes() || CmiMyNode() != CmiMyPe())
     die("PE count", (int)g_launchOf.size(), CmiNumPes());
   if (g_launchOf[CmiMyPe()] != g_launchPe) die("my PE", g_launchPe, 0);
+  if (!CmiCpuTopologyEnabled() || CmiNumPhysicalNodes() != 1 ||
+      !CmiPeOnSamePhysicalNode(0, CmiNumPes() - 1))
+    die("topology: hosts, PEs of host 0", CmiNumPhysicalNodes(),
+        CmiNumPesOnPhysicalNode(0));
   g_got = g_bcast = g_reported = 0;
 
   for (int pe = 0; pe < CmiNumPes(); pe++)
@@ -245,6 +281,7 @@ void start(int, char **) {
       m->pass = pass;
       m->senderLaunch = g_launchPe;
       m->senderPe = CmiMyPe();
+      m->destLaunch = g_launchOf[pe];
       m->sizeIdx = k;
       CmiSyncSendAndFree(pe, kSizes[k], m);
     }
@@ -284,6 +321,10 @@ int main(int argc, char **argv) {
       g_stopCoord = atoi(argv[i] + 11);
     else if (strncmp(argv[i], "-killjoin=", 10) == 0)
       g_killJoin = atoi(argv[i] + 10);
+    else if (strncmp(argv[i], "-queued=", 8) == 0)
+      g_queued = atoi(argv[i] + 8);
+    else if (strcmp(argv[i], "-askanyway") == 0)
+      g_askAnyway = true;
   ConverseInitRescalable(argc, argv, (CmiStartFn)start);
   printf("rescale_shrink: launch PE %d left after rescale %d\n", g_launchPe,
          CmiRescalePass());

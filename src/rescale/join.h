@@ -1,6 +1,6 @@
-// The connection of a process of the job, and of one that is to join it, to
-// charm_coordinator (coord_client.h). See doc/internals/rescale.md, "Processes
-// that join".
+// The connection of process 0 of the job, and of a process that is to join it,
+// to charm_coordinator (coord_client.h). See doc/internals/rescale.md,
+// "Processes that join".
 #ifndef RECONVERSE_RESCALE_JOIN_H
 #define RECONVERSE_RESCALE_JOIN_H
 
@@ -9,19 +9,20 @@
 
 namespace rescale_join {
 
-// Every process of the job at its start: connects to the coordinator at
-// "host:port" and registers. Returns when all have. handlers is the number of
-// handlers the start function registered, addr this process's network address.
-void registerMember(const std::string &where, int handlers,
-                    const std::vector<char> &addr);
-bool connected();
-// Process 0: asks how many processes wait to join; 0 without a coordinator.
+// Process 0 of the job at its start: connects to the coordinator at
+// "host:port" and registers. handlers is the number of handlers the start
+// function registered, addr this process's network address.
+void registerJob(const std::string &where, int handlers,
+                 const std::vector<char> &addr);
+// The rest is for process 0 until the next comment.
+// How many processes wait to join; 0 without a coordinator.
 int poll();
-// Process 0: the network address of the i-th that waited at the last poll().
+// The network address of the i-th that waited at the last poll().
 std::vector<char> address(int i);
-// Process 0: tells the coordinator that the processes in leaving have left and
-// that the first joining of the last poll() are in the job now.
-void commit(const std::vector<int> &leaving, int joining);
+// Lets the first joining of the last poll() into the job, as the last of its
+// numNodes processes, whose network addresses are in table. Aborts if one has
+// gone.
+void commit(int numNodes, const std::vector<char> &table, int joining);
 
 // A process that joins: registers with the coordinator of the job. False if
 // it cannot join (why says the reason).

@@ -14,16 +14,24 @@ if(NOT RECONVERSE_LCI_RECONFIGURE)
                    "-DEXPECT=rescale_shrink: refused: the communication backend cannot change the set of processes"
                    -DSTATUS=0
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/../rescale_noop/expect_refusal.cmake)
-  set_tests_properties(rescale_shrink-refuse-lci-multinode PROPERTIES TIMEOUT 60
-                       ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  add_test(NAME rescale_shrink-refuse-lci-abort-multinode
+           COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:rescale_shrink>
+                   "-DLAUNCHER=${_launcher} -n 2" "-DARGS=1 -askanyway +pe 2"
+                   "-DEXPECT=CmiRescaleRequest: the communication backend cannot change the set of processes"
+                   -DSTATUS=nonzero
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/../rescale_noop/expect_refusal.cmake)
+  set_tests_properties(rescale_shrink-refuse-lci-multinode
+                       rescale_shrink-refuse-lci-abort-multinode PROPERTIES
+                       TIMEOUT 60 ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
 else()
   # LCI over libfabric; its ibv backend cannot change the set of processes.
+  # a 4th argument: a line that must come before the others
   function(rescale_shrink_test name procs steps)
     add_test(NAME ${name}
              COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:rescale_shrink>
                      "-DLAUNCHER=${_launcher} -n ${procs}"
                      "-DARGS=${steps} +pe ${procs}"
-                     "-DEXPECT=left after rescale 1.*rescale_shrink: PASS|rescale_shrink: PASS.*left after rescale 1"
+                     "-DEXPECT=${ARGV3}.*(left after rescale 1.*rescale_shrink: PASS|rescale_shrink: PASS.*left after rescale 1)"
                      -DSTATUS=0
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/../rescale_noop/expect_refusal.cmake)
     set_tests_properties(${name} PROPERTIES TIMEOUT 60
@@ -36,6 +44,11 @@ else()
   rescale_shrink_test(rescale_shrink-pair-multinode 2 "1")
   rescale_shrink_test(rescale_shrink-renumbertwo-multinode 5 "1,2")
   rescale_shrink_test(rescale_shrink-allbut0-multinode 4 "1,2,3")
+  # a tree with an interior process besides process 0
+  rescale_shrink_test(rescale_shrink-seven-multinode 7 "1 5")
+  # a message is queued on PE 3 at the rescale point
+  rescale_shrink_test(rescale_shrink-queued-multinode 4 "1 -queued=3"
+    "postponed: 1 scheduler queues hold messages")
   # LCI takes the sender's rank from its address, as over efa
   rescale_shrink_test(rescale_shrink-srcrank-multinode 4 "1,3")
   set_tests_properties(rescale_shrink-srcrank-multinode PROPERTIES
@@ -50,16 +63,15 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
                      "${_launcher} -n" $<TARGET_FILE:rescale_shrink> "${steps}"
                      $<TARGET_FILE:charm_coordinator>)
     set_tests_properties(${name} PROPERTIES TIMEOUT 60
-                         FAIL_REGULAR_EXPRESSION "a process that joined failed"
                          ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   endfunction()
   rescale_expand_test(rescale_expand-one-multinode 1 1 "+1")
   rescale_expand_test(rescale_expand-two-multinode 2 2 "+2")
   rescale_expand_test(rescale_expand-replace-multinode 3 1 "1+1")
-  # two that stay are renumbered while one joins: the job and the coordinator
-  # must number them alike; the second step uses the coordinator's table again
+  # two that stay are renumbered while one joins
   rescale_expand_test(rescale_expand-order-multinode 4 2 "1+1 1+1")
   rescale_expand_test(rescale_expand-repeat-multinode 1 3 "+1 +2 1,2")
+  rescale_expand_test(rescale_expand-six-multinode 5 1 "+1 2")
   rescale_expand_test(rescale_expand-mixed-multinode 3 2 "1,2+2 1 +0")
   # The coordinator is lost: the job can still remove processes
   add_test(NAME rescale_expand-coordgone-multinode
@@ -69,13 +81,13 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-coordgone-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "coordinator has gone.*rescale_shrink: PASS"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
-  # The same when it stops answering and its connection stays open
+  # When it stops answering and its connection stays open, the job aborts
   add_test(NAME rescale_expand-coordstopped-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 0 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "1 +0"
                    $<TARGET_FILE:charm_coordinator> stopped)
   set_tests_properties(rescale_expand-coordstopped-multinode PROPERTIES TIMEOUT 90
-    PASS_REGULAR_EXPRESSION "coordinator has gone.*rescale_shrink: PASS"
+    PASS_REGULAR_EXPRESSION "the coordinator did not answer within 30 s"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # The process that waits dies between the request and the rescale point
   add_test(NAME rescale_expand-gonejoin-multinode

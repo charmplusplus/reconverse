@@ -822,7 +822,7 @@ void CmiInitCPUAffinity(char **argv) {
     CmiAssignOnce(&cpuPhyNodeAffinityRecvHandlerIdx, CmiRegisterHandler((CmiHandler)cpuPhyNodeAffinityRecvHandler));
     // A survivor pass keeps the first pass's binding. It calls
     // CmiInitCPUTopology only if the first pass called it here. See
-    // doc/internals/rescale.md, "Topology on a no-op rescale".
+    // doc/internals/rescale.md, "Topology on a survivor pass".
     // Every PE of the process may write it.
     static std::atomic<bool> gatheredTopology{false};
     if (_Cmi_rescalePass > 0) {

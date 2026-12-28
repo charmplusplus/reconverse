@@ -22,7 +22,7 @@ using namespace cmi::coord;
 const uint32_t kMagic = 0x52534a32;
 // How often a newcomer asks whether the job has started.
 const int kStartTriesPerSecond = 10;
-// A coordinator that does not answer the job within this time is lost.
+// The job aborts if the coordinator does not answer within this time.
 const int kAnswerSeconds = 30;
 
 struct Header {
@@ -32,7 +32,6 @@ struct Header {
 
 int g_fd = -1;
 std::string g_token;
-ClusterView g_view;    // process 0: the current membership
 WaitingView g_waiting; // process 0: the last poll()
 
 std::string makeAddress(int handlers, const std::vector<char> &addr) {
@@ -40,13 +39,6 @@ std::string makeAddress(int handlers, const std::vector<char> &addr) {
   std::string s((const char *)&h, sizeof(h));
   s.append(addr.data(), addr.size());
   return s;
-}
-
-void appendNetworkAddress(const std::string &a, std::vector<char> *to) {
-  if (a.size() < sizeof(Header))
-    CmiAbort("+coordinator: a process registered an address of %zu bytes\n",
-             a.size());
-  to->insert(to->end(), a.begin() + sizeof(Header), a.end());
 }
 
 void connectTo(const std::string &where) {
@@ -66,8 +58,12 @@ void connectTo(const std::string &where) {
              strerror(errno));
 }
 
-// The job goes on; no process can join it any more.
+// The connection has closed: the job goes on, and no process can join it any
+// more. errno is EAGAIN if the wait has timed out instead (set_io_timeout).
 void coordinatorGone() {
+  if (errno == EAGAIN || errno == EWOULDBLOCK)
+    CmiAbort("+coordinator: the coordinator did not answer within %d s\n",
+             kAnswerSeconds);
   CmiPrintf("Reconverse> +coordinator: the coordinator has gone; no process "
             "can join this job any more\n");
   close();
@@ -76,51 +72,38 @@ void coordinatorGone() {
 
 } // namespace
 
-void registerMember(const std::string &where, int handlers,
-                    const std::vector<char> &addr) {
+void registerJob(const std::string &where, int handlers,
+                 const std::vector<char> &addr) {
   connectTo(where);
   const std::string a = makeAddress(handlers, addr);
-  if (!register_initial(g_fd, g_token, CmiMyNode(), a.data(),
-                        (uint32_t)a.size(), &g_view) ||
-      (int)g_view.members.size() != CmiNumNodes())
-    CmiAbort("+coordinator %s: process %d of %d could not register: check "
-             "charm_coordinator's --initial-size, its token and its output\n",
-             where.c_str(), CmiMyNode(), CmiNumNodes());
-  if (CmiMyNode() != 0) g_view = ClusterView();
+  if (!register_job(g_fd, g_token, a.data(), (uint32_t)a.size()))
+    CmiAbort("+coordinator %s: the job could not register: check "
+             "charm_coordinator's token and its output\n", where.c_str());
   set_io_timeout(g_fd, kAnswerSeconds);
 }
 
-bool connected() { return g_fd >= 0; }
-
 int poll() {
   if (g_fd < 0) return 0;
+  errno = 0;
   if (!query_waiting(g_fd, g_token, &g_waiting)) coordinatorGone();
-  return (int)g_waiting.addresses.size();
+  return (int)g_waiting.waiting.size();
 }
 
 std::vector<char> address(int i) {
-  std::vector<char> r;
-  appendNetworkAddress(g_waiting.addresses[i], &r);
-  return r;
+  const std::string &a = g_waiting.waiting[i].address;
+  if (a.size() < sizeof(Header))
+    CmiAbort("+coordinator: a process registered an address of %zu bytes\n",
+             a.size());
+  return std::vector<char>(a.begin() + sizeof(Header), a.end());
 }
 
-void commit(const std::vector<int> &leaving, int joining) {
-  ClusterView next;
-  Delta delta;
-  if (!cmi::coord::commit(g_fd, g_view,
-                          std::vector<uint32_t>(leaving.begin(), leaving.end()),
-                          joining, &next, &delta)) {
-    if (joining > 0)
-      CmiAbort("+coordinator: the coordinator refused the rescale\n");
-    coordinatorGone();
-    return;
-  }
-  bool same = (int)delta.added.size() == joining;
-  for (int i = 0; same && i < joining; i++)
-    same = delta.added[i].address == g_waiting.addresses[i];
-  if (!same)
-    CmiAbort("ConverseCleanup: a process that was to join has gone\n");
-  g_view = std::move(next);
+void commit(int numNodes, const std::vector<char> &table, int joining) {
+  std::vector<uint32_t> ids;
+  for (int i = 0; i < joining; i++) ids.push_back(g_waiting.waiting[i].id);
+  if (!cmi::coord::commit(g_fd, (uint32_t)numNodes, table.data(),
+                          (uint32_t)table.size(), ids))
+    CmiAbort("ConverseCleanup: a process that was to join, or the "
+             "coordinator, has gone\n");
 }
 
 bool registerNewcomer(const std::string &where, int handlers,
@@ -134,11 +117,11 @@ bool registerNewcomer(const std::string &where, int handlers,
              "wrong";
       return false;
     }
-    if (job.numMembers == 0) usleep(1000000 / kStartTriesPerSecond);
-  } while (job.numMembers == 0);
+    if (!job.started) usleep(1000000 / kStartTriesPerSecond);
+  } while (!job.started);
   Header h = {0, 0};
-  if (job.member0.size() >= sizeof(h))
-    memcpy(&h, job.member0.data(), sizeof(h));
+  if (job.address0.size() >= sizeof(h))
+    memcpy(&h, job.address0.data(), sizeof(h));
   char text[200] = "";
   if (h.magic != kMagic)
     snprintf(text, sizeof(text), "the job runs another version of Converse");
@@ -146,10 +129,10 @@ bool registerNewcomer(const std::string &where, int handlers,
     snprintf(text, sizeof(text), "it registered %d handlers at its start, and "
              "process 0 of the job %d: use the same program and options, and "
              "register none in a mainchare", handlers, h.handlers);
-  else if (job.member0.size() != a.size())
+  else if (job.address0.size() != a.size())
     snprintf(text, sizeof(text), "its network addresses have %zu bytes, and "
              "the job's %zu: use the same network and number of devices",
-             addr.size(), job.member0.size() - sizeof(h));
+             addr.size(), job.address0.size() - sizeof(h));
   else if (!register_newcomer(g_fd, g_token, a.data(), (uint32_t)a.size()))
     snprintf(text, sizeof(text), "the job has ended");
   *why = text;
@@ -159,12 +142,13 @@ bool registerNewcomer(const std::string &where, int handlers,
 int pollAdmitted(int *node, int *numNodes, std::vector<char> *table) {
   struct pollfd p = {g_fd, POLLIN, 0};
   if (::poll(&p, 1, 0) <= 0) return 0;
-  ClusterView v;
-  if (!await_integrate(g_fd, &v)) return -1;
-  *node = (int)v.nodeId;
-  *numNodes = (int)v.members.size();
-  table->clear();
-  for (const Member &m : v.members) appendNetworkAddress(m.address, table);
+  uint32_t id = 0, n = 0;
+  std::string t;
+  if (!await_integrate(g_fd, &id, &n, &t)) return -1;
+  close();
+  *node = (int)id;
+  *numNodes = (int)n;
+  table->assign(t.begin(), t.end());
   return 1;
 }
 

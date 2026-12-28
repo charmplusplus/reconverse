@@ -362,7 +362,7 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
       CmiAbort("CmiRescaleRequest: process 0 must stay\n");
     const char *why = CmiRescaleMembershipRefusal();
     if (why != nullptr) CmiAbort("CmiRescaleRequest: %s\n", why);
-    // Those that stay keep their order, as in the coordinator (protocol.h).
+    // Those that stay keep their order.
     for (int i = 0; i < numOldNodes; i++)
       if (availVector == nullptr || availVector[i]) g_survivors.push_back(i);
   }
@@ -422,13 +422,10 @@ static std::vector<std::vector<char>> newcomerAddresses() {
   return r;
 }
 
-// Process 0, when no message of the old set of processes is left: commits the
-// change to the coordinator, which tells the processes that join.
-static void commitChange(const std::vector<char> &) {
-  std::vector<int> leaving;
-  for (int i = 0; i < (int)g_newNodeOf.size(); i++)
-    if (g_newNodeOf[i] < 0) leaving.push_back(i);
-  rescale_join::commit(leaving, g_joining);
+// Process 0, when no message of the old set of processes is left: lets the
+// processes that join into the job. table has the addresses of all.
+static void admitNewcomers(const std::vector<char> &table) {
+  rescale_join::commit(g_keptNodes + g_joining, table, g_joining);
 }
 
 // The first collective of the old and the new processes: process 0 gives the
@@ -510,8 +507,9 @@ void CmiRescaleStarted(void) {
   if (g_coordinator.empty()) return;
   const char *why = CmiRescaleMembershipRefusal();
   if (why != nullptr) CmiAbort("+coordinator: %s\n", why);
-  rescale_join::registerMember(g_coordinator, CmiRescaleStartupHandlerCount(),
-                               comm_backend::networkAddress());
+  if (CmiMyNode() == 0)
+    rescale_join::registerJob(g_coordinator, CmiRescaleStartupHandlerCount(),
+                              comm_backend::networkAddress());
 }
 
 int ConverseCleanup(void) {
@@ -651,9 +649,8 @@ int ConverseCleanup(void) {
     for (int i = 0; i < g_keptNodes; i++) g_newNodeOf[g_survivors[i]] = i;
     const int newNode = g_newNodeOf[myNode];
     comm_backend::reconfigure(g_survivors, newNode, newcomerAddresses(),
-                              rescale_join::connected() && myNode == 0
-                                  ? commitChange
-                                  : nullptr);
+                              g_joining > 0 && myNode == 0 ? admitNewcomers
+                                                           : nullptr);
     if (g_joining > 0 && newNode >= 0) shareState(newNode);
     g_survivors.clear();
     g_joining = 0;

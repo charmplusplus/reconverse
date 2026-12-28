@@ -3,12 +3,12 @@
 # starts the coordinator, runs the steps on <procs> processes and starts
 # <joining> more that join the job. With a 7th argument, "gone", process 0
 # kills the coordinator before the first step; with "stopped" it
-# stops it, so that nothing answers; with "gonejoin" the
+# stops it, so that nothing answers and the job must abort; with "gonejoin" the
 # joining process is started first, and process 0 kills it before the rescale.
 procs=$1 joining=$2 launcher=$3 prog=$4 steps=$5 coord=$6
 CHARM_COORDINATOR_TOKEN=test-$$; export CHARM_COORDINATOR_TOKEN
 dir=$(mktemp -d) || exit 1
-$coord --port 0 --initial-size $procs 2> $dir/coord &
+$coord --port 0 2> $dir/coord &
 cpid=$!
 trap 'kill -9 $cpid; wait $cpid 2>/dev/null; cat $dir/coord; rm -rf "$dir"' EXIT
 port=
@@ -26,7 +26,7 @@ gonejoin)
   at="$at -killjoin=$!"
   joining=0 ;;
 esac
-$launcher $procs $prog $steps -start=$procs $at +pe $procs &
+$launcher $procs $prog $steps -start=$procs $at +pe $procs > $dir/job 2>&1 &
 job=$!
 pids=
 i=0
@@ -36,6 +36,8 @@ while [ $i -lt $joining ]; do
 done
 wait $job
 status=$?
+cat $dir/job
+grep -q "rescale_shrink: PASS" $dir/job || { echo "no PASS line"; status=1; }
 for p in $pids; do
   [ $status -eq 0 ] || kill $p 2>/dev/null
   wait $p || { echo "a process that joined failed"; [ $status -ne 0 ] || status=1; }

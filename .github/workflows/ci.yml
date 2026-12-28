@@ -164,6 +164,25 @@ jobs:
               ctest --test-dir build-rescale --extra-verbose --timeout 120
             fi
 
+      # The same option with the LCI of the other builds, which cannot change
+      # the set of processes: a request to do so is refused.
+      - name: RECONVERSE_SHRINK_EXPAND=ON with an LCI that cannot change the processes
+        shell: bash
+        run: |
+            cmake \
+                -Bbuild-rescale-plain \
+                -GNinja \
+                -DCMAKE_BUILD_TYPE=Debug \
+                -DRECONVERSE_AUTOFETCH_LCI2=ON \
+                -DRECONVERSE_RESCALE_LCI2_TAG= \
+                -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
+                -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
+                -DRECONVERSE_SHRINK_EXPAND=ON \
+                .
+            grep -x 'RECONVERSE_LCI_RECONFIGURE:INTERNAL=OFF' build-rescale-plain/CMakeCache.txt
+            cmake --build build-rescale-plain --target rescale_shrink
+            ctest --test-dir build-rescale-plain --extra-verbose --no-tests=error --timeout 60 -R '^rescale_shrink-refuse'
+
   build-and-test-lcw:
     runs-on: ubuntu-latest
     env:

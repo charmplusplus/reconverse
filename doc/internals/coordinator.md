@@ -1,10 +1,25 @@
 # The shrink/expand coordinator
 
-This chapter covers parts of `charm_coordinator` (`tools/coordinator/coordinator.cpp`), the process that holds the membership of a job that can shrink and expand. It describes how the coordinator handles running out of file descriptors and the limits on its options. The wire protocol is in `src/rescale/protocol.h`.
+This chapter covers `charm_coordinator` (`tools/coordinator/coordinator.cpp`), through which a process joins a running job. The runtime's side is in [rescale.md](rescale.md), "Processes that join". The frames are in `src/rescale/protocol.h`, and the client calls in `src/rescale/coord_client.h`.
+
+## The protocol
+
+Only process 0 of the job and the processes that wait to join have a connection. The coordinator keeps the address of process 0 and the list of those that wait. It does not hold the membership of the job: process 0 decides it, and sends it with the change.
+
+| Message | From | Answer |
+|---|---|---|
+| `REGISTER_JOB` (token, address) | process 0, once | a reply |
+| `REGISTER_NEWCOMER` (token, address) | a process that wants to join | a reply; later `INTEGRATE` |
+| `QUERY_WAITING` (token) | process 0, or a process before it registers | whether the job has registered, the address of process 0, and the id and address of each process that waits, in order of registration |
+| `COMMIT` (number of processes after the change, table of addresses, ids of those to admit) | process 0 | whether it was done. If so, each one named has been sent `INTEGRATE` (its number, the number of processes, the table); they get the last numbers, in the order of the ids. If one of them no longer waits, none is admitted |
+
+- The job has ended when the connection of process 0 closes. The coordinator then closes the connections of those that wait, and refuses every later request.
+- A request is refused by closing its connection; the coordinator prints the reason.
+- The second word of a frame holds `kProtocolVersion` and the message type. A frame of another version is refused as an unknown message. Raise the version with every incompatible change.
 
 ## Out of file descriptors
 
-The coordinator keeps one TCP connection per process of the job. At startup it raises its open-file soft limit to the hard limit, and it exits if that limit leaves fewer than `--initial-size` + 16 descriptors. A job can still reach the limit later, for example when newcomers connect during an expand.
+At startup the coordinator raises its open-file soft limit to the hard limit. It can still run out of descriptors, when more processes wait to join than the limit allows.
 
 When `accept()` fails with `EMFILE` or `ENFILE`, the connection stays in the listener's queue:
 
@@ -22,4 +37,4 @@ It prints "out of file descriptors" once each time it runs out, not once per ref
 ## Limits on the options
 
 - `--io-timeout S` bounds how long a client may take to send a whole frame once it has started one. S must be a finite number greater than 0 and at most 86400 (one day). Anything else, including `0`, `nan` and `inf`, is rejected at startup with the usage message; there is no setting that never drops a client.
-- `kMaxFrameBytes` bounds every frame in both directions. A membership message the coordinator would send is built first. If it is larger than this bound (64 MiB; a membership message holds about `kMaxFrameBytes / (8 + address bytes)` members, about 16,000 with 4 KiB addresses, see `src/rescale/protocol.h`), the coordinator closes the connections it was meant for and prints a line naming the message type, the number of members and the size. It does not send a frame the clients would reject.
+- `kMaxFrameBytes` (64 MiB) bounds every frame in both directions, and `kMaxAddressBytes` an address.
