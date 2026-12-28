@@ -136,6 +136,7 @@ class Coordinator {
   int listenFd_ = -1;
   uint32_t epoch_ = 0;
   bool initialDone_ = false;  // every initial process has registered
+  bool jobEnded_ = false;     // ... and every member's connection has closed
 
   std::unordered_map<int, Client> clients_;  // fd -> state
   std::unordered_map<uint32_t, int> memberFd_;  // nodeId -> fd
@@ -250,12 +251,18 @@ class Coordinator {
     LOG("close fd=%d", fd);
     auto it = clients_.find(fd);
     if (it != clients_.end()) {
-      if (it->second.isMember) memberFd_.erase(it->second.nodeId);
+      const bool wasMember = it->second.isMember;
+      if (wasMember) memberFd_.erase(it->second.nodeId);
       if (it->second.isPending) {
         auto pit = std::find(pendingFds_.begin(), pendingFds_.end(), fd);
         if (pit != pendingFds_.end()) pendingFds_.erase(pit);
       }
       clients_.erase(it);
+      if (wasMember && initialDone_ && memberFd_.empty()) {
+        jobEnded_ = true;
+        LOG("the job has ended (%zu newcomers waiting)", pendingFds_.size());
+        while (!pendingFds_.empty()) closeClient(pendingFds_.front());
+      }
     }
     ::close(fd);
     fdsReported_ = false;
@@ -287,6 +294,7 @@ class Coordinator {
       case REGISTER_INITIAL: handleRegisterInitial(fd, r); break;
       case REGISTER_NEWCOMER: handleRegisterNewcomer(fd, r); break;
       case COMMIT: handleCommit(fd, r); break;
+      case QUERY_WAITING: handleQueryWaiting(fd, r); break;
       default: refuse(fd, "unknown message type"); break;
     }
   }
@@ -354,7 +362,8 @@ class Coordinator {
 
     if (memberFd_.size() == initialSize_) {
       initialDone_ = true;
-      LOG("all initial ranks registered, replying");
+      fprintf(stderr, "[coord] all %u initial ranks have registered\n",
+              initialSize_);
       std::vector<int> fds;
       std::vector<uint32_t> ids;
       for (const auto &m : members_) {
@@ -371,6 +380,7 @@ class Coordinator {
     Client &c = clients_[fd];
     if (!r.done()) return refuse(fd, "malformed REGISTER_NEWCOMER");
     if (token != token_) return refuse(fd, "REGISTER_NEWCOMER with a wrong token");
+    if (jobEnded_) return refuse(fd, "REGISTER_NEWCOMER after the job ended");
     if (c.isMember || c.isPending) return refuse(fd, "REGISTER_NEWCOMER repeated");
     if (address.size() > kMaxAddressBytes)
       return refuse(fd, "REGISTER_NEWCOMER address longer than kMaxAddressBytes");
@@ -390,6 +400,26 @@ class Coordinator {
     ssize_t n = ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
     return n > 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
                                errno == EINTR));
+  }
+
+  void handleQueryWaiting(int fd, Reader &r) {
+    std::string token = r.bytes();
+    if (!r.done()) return refuse(fd, "malformed QUERY_WAITING");
+    if (token != token_) return refuse(fd, "QUERY_WAITING with a wrong token");
+    if (jobEnded_) return refuse(fd, "QUERY_WAITING after the job ended");
+    const std::deque<int> waiting = pendingFds_;
+    for (int w : waiting)
+      if (!stillOpen(w)) closeClient(w);
+    std::vector<uint8_t> buf;
+    put_u32(buf, initialDone_ ? static_cast<uint32_t>(members_.size()) : 0);
+    const std::string first = initialDone_ ? members_[0].address : std::string();
+    put_bytes(buf, first.data(), static_cast<uint32_t>(first.size()));
+    put_u32(buf, static_cast<uint32_t>(pendingFds_.size()));
+    for (int w : pendingFds_) {
+      const std::string &a = clients_[w].address;
+      put_bytes(buf, a.data(), static_cast<uint32_t>(a.size()));
+    }
+    send(fd, QUERY_WAITING_REPLY, buf);
   }
 
   void handleCommit(int fd, Reader &r) {

@@ -141,6 +141,9 @@ extern int backend_poll_thread; // every backend_poll_thread threads will call p
 // Ends this process with status 1 during startup: the backend, then the exit
 // hook with 1 (convcore.cpp).
 void CmiStartupExit(void);
+// A job of one process starts the network backend too: others may join it, or
+// it joins another job.
+extern bool _Cmi_rescaleKeepNetwork;
 #if CMK_SHRINK_EXPAND
 // This run may rescale. Set by ConverseInitRescalable.
 extern bool _Cmi_rescalable;
@@ -150,8 +153,16 @@ void CmiCheckNumberedHandler(int n);
 void CmiRescaleSaveStart(char **argv);
 // This PE's start function has returned on the current pass (convcore.cpp).
 extern thread_local bool _Cmi_startFnReturned;
-// The last rescale changed the membership. Always false in this version.
+// The last rescale changed the membership.
 extern bool _Cmi_rescaleMembershipChanged;
+// Processes that join (rescale.cpp): their options, read before the backend
+// starts, and what follows the first pass's start function.
+void CmiRescaleJoinOptions(char **argv);
+void CmiRescaleStarted(void);
+// conv-topology.cpp
+void CmiRescaleGatherTopology(void);
+void CmiReductionsSetPointState(long peCounter, long nodeCounter,
+                                long requestCounter);
 // Exit against the rescale point (convcore.cpp, rescale.cpp).
 extern std::atomic<bool> _Cmi_exitStarted;
 void CmiRescaleExitVote(void);
@@ -168,6 +179,15 @@ void CmiRescaleAmCounts(long *sent, long *arrived);
 void CmiRescaleCountAmSent(void);
 void CmiRescaleCountAmArrived(void);
 void CmiRescaleSubtractAmCounts(long sent, long arrived);
+// This PE's scheduler queues that hold a message, its node's included
+// (convcore.cpp).
+int CmiRescaleNonemptyQueues(void);
+// A process that left the job at the rescale point: ends Converse here without
+// waiting for the others, and returns (convcore.cpp).
+void CmiRescaleLeave(void);
+// Sets this process's place in the job after a membership change
+// (convcore.cpp).
+void CmiRescaleSetNodes(int myNode, int numNodes);
 void CmiReductionsPointState(long *openPe, long *openNode, long *peCounter,
                              long *nodeCounter, long *requestCounter);
 #endif

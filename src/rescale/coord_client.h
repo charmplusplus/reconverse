@@ -128,6 +128,30 @@ inline bool await_integrate(int fd, ClusterView *out) {
   return f.type == INTEGRATE && detail::read_view(f, out);
 }
 
+// What QUERY_WAITING returns.
+struct WaitingView {
+  uint32_t numMembers = 0;  // 0 before every initial process has registered
+  std::string member0;      // the address of member 0
+  std::vector<std::string> addresses;  // waiting newcomers, first to join first
+};
+
+inline bool query_waiting(int fd, const std::string &token, WaitingView *out) {
+  std::vector<uint8_t> p;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
+  if (!send_frame(fd, QUERY_WAITING, p)) return false;
+  Frame f = read_frame(fd);
+  if (f.type != QUERY_WAITING_REPLY) return false;
+  Reader r(f.payload);
+  WaitingView v;
+  v.numMembers = r.u32();
+  v.member0 = r.bytes();
+  const uint32_t n = r.u32();
+  for (uint32_t i = 0; i < n && r.ok(); ++i) v.addresses.push_back(r.bytes());
+  if (!r.done()) return false;
+  *out = std::move(v);
+  return true;
+}
+
 // Commits a rescale: the members in kills (old ids) leave, and up to take
 // waiting newcomers join (fewer if fewer are waiting; delta->added says how
 // many did). view is the caller's current membership. On success out is the

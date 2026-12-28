@@ -24,6 +24,15 @@
 //      newcomer and DIE {} to each killed member. The job delivers the Delta
 //      to its other survivors itself.
 //
+// A member, or a process that may register as a newcomer:
+//   -> QUERY_WAITING { token }
+//   <- QUERY_WAITING_REPLY { number of members, address of member 0, count,
+//      address of each waiting newcomer in registration order }
+//      0 members and an empty address before the job has started.
+//
+// When the last member's connection has closed, the job has ended: waiting
+// newcomers and later requests are refused.
+//
 // The new membership after a COMMIT (apply_member_delta in wire.h): the old
 // members minus the killed ones, renumbered 0..S-1 in old-id order, then up
 // to take waiting newcomers as S..S+k-1 in registration order. The epoch goes
@@ -56,6 +65,8 @@ enum MsgType : uint32_t {
   COMMIT = 6,
   COMMIT_REPLY = 7,
   DIE = 8,
+  QUERY_WAITING = 9,
+  QUERY_WAITING_REPLY = 10,
 };
 
 constexpr uint32_t kHeaderBytes = 8;  // totalLen + type

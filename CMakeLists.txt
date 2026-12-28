@@ -46,6 +46,7 @@ option(RECONVERSE_AUTOFETCH_LCI2
 set(RECONVERSE_AUTOFETCH_LCI2_TAG
     "92c1b70c8f61856f21ad8e5670af6d1cb4a328af"
     CACHE STRING "The LCIv2 commit that reconverse pins and fetches")
+set(_reconverse_lci2_pin "92c1b70c8f61856f21ad8e5670af6d1cb4a328af") # the default above
 # A fetched LCI that runs on machines other than the build host (README.md,
 # "Portable LCI build").
 option(RECONVERSE_LCI_PORTABLE
@@ -88,6 +89,21 @@ if(CMK_SHRINK_EXPAND)
   set(RECONVERSE_SHRINK_EXPAND ON)
 endif()
 set(CMK_SHRINK_EXPAND ${RECONVERSE_SHRINK_EXPAND})
+
+# A rescale that changes the processes needs LCI functions (reconfigure_peers)
+# that uiuc-hpc/lci does not have. A build with RECONVERSE_SHRINK_EXPAND
+# fetches this commit from RECONVERSE_LCI2_REPOSITORY instead of the pin above,
+# unless RECONVERSE_AUTOFETCH_LCI2_TAG was set to another commit.
+set(RECONVERSE_RESCALE_LCI2_TAG
+    "2f1023c3ddd92de1d2a176c4ee0c9d09423f6dad"
+    CACHE STRING "The LCIv2 commit of charmplusplus/lci that a RECONVERSE_SHRINK_EXPAND build fetches; empty: RECONVERSE_AUTOFETCH_LCI2_TAG")
+set(RECONVERSE_LCI2_REPOSITORY https://github.com/uiuc-hpc/lci.git)
+if(RECONVERSE_SHRINK_EXPAND AND RECONVERSE_RESCALE_LCI2_TAG
+   AND RECONVERSE_AUTOFETCH_LCI2_TAG STREQUAL _reconverse_lci2_pin)
+  # Hides the cache variable; the subdirectories read this one.
+  set(RECONVERSE_AUTOFETCH_LCI2_TAG "${RECONVERSE_RESCALE_LCI2_TAG}")
+  set(RECONVERSE_LCI2_REPOSITORY https://github.com/charmplusplus/lci.git)
+endif()
 
 # Coverage builds (Charm++'s --coverage): CmiAbort writes reconverse's clang
 # profile before it aborts, which would otherwise skip the profile runtime's

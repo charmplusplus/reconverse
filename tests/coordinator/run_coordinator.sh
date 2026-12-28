@@ -1,9 +1,9 @@
 #!/bin/sh
 # Arguments: COORDINATOR TEST_CLIENT
-# Runs the test client three times, each time against a coordinator of its own
+# Runs the test client four times, each time against a coordinator of its own
 # on an OS-chosen port: the protocol run (4 initial members, --io-timeout 1),
-# the descriptor run (1 member, open-file limit 32), and the descriptor run
-# with --io-timeout 0.0005. Each coordinator is
+# the descriptor run (1 member, open-file limit 32), the descriptor run
+# with --io-timeout 0.0005, and the run where the job ends (2 members). Each coordinator is
 # killed afterwards (it serves until killed), and its output must show every
 # refusal the client expects, for the reason expected.
 coord=$1; client=$2
@@ -44,6 +44,7 @@ for why in "REGISTER_INITIAL with a wrong token" \
            "COMMIT kills its own initiator" \
            "COMMIT from a process that is not a member" \
            "unknown message type" \
+           "QUERY_WAITING with a wrong token" \
            "malformed REGISTER_NEWCOMER" \
            "REGISTER_INITIAL address longer than kMaxAddressBytes" \
            "REGISTER_NEWCOMER address longer than kMaxAddressBytes" \
@@ -64,6 +65,11 @@ run short-timeout 32 fds --initial-size 1 --io-timeout 0.0005
 if grep -qF "frame not complete within --io-timeout" "$out"; then
   echo "short-timeout: a frame was refused with --io-timeout 0.0005"; rc=1
 fi
+rm -f "$out"
+
+run ended "" ended --initial-size 2
+expect "QUERY_WAITING after the job ended"
+expect "REGISTER_NEWCOMER after the job ended"
 rm -f "$out"
 
 # must_not_start DESC COMMAND...: fails the test unless COMMAND exits within

@@ -74,6 +74,19 @@ void CmiReductionsPointState(long *openPe, long *openNode, long *peCounter,
                               CmiReductionID_requestOffset) /
              CmiReductionID_multiplier);
 }
+
+// Sets the three counters of a process that joins to those of the job.
+void CmiReductionsSetPointState(long peCounter, long nodeCounter,
+                                long requestCounter) {
+  CpvAccess(_reduction_counter) =
+      (CmiReductionID)(CmiReductionID_globalOffset +
+                       peCounter * CmiReductionID_multiplier);
+  CsvAccess(_node_reduction_counter)
+      .store((CmiNodeReductionID)nodeCounter);
+  CpvAccess(_reduction_request_counter) =
+      (CmiReductionID)(CmiReductionID_requestOffset +
+                       requestCounter * CmiReductionID_multiplier);
+}
 #endif
 
 /************* Broadcasts ***************/
