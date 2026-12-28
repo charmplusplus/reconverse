@@ -1197,6 +1197,7 @@ static void converseResumePe(int rank) {
   Cmi_passArgv[rank] = argv;
   _Cmi_startFnReturned = false;
   CmiNodeBarrier();
+  CmiRescaleBindJoined();
 
   Cmi_startfn(CmiGetArgc(argv), argv);
   _Cmi_startFnReturned = true;

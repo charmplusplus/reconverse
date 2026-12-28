@@ -15,11 +15,14 @@
 // -queued=<PE>: at the first step that PE has a message in its queue, so the
 // rescale point is postponed; the message must run before the change.
 // -askanyway: requests a removal although it is refused, which aborts.
+// -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
+// its number (Linux; for steps that renumber no process).
 //
 // A process that leaves returns from ConverseInitRescalable; main then prints
 // "left after rescale K". PE 0 prints "rescale_shrink: PASS".
 #include "converse.h"
 #include <ctype.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +60,7 @@ int g_nextLaunch = 0;                  // the next process to join gets this
 int g_got = 0, g_bcast = 0, g_reported = 0;
 int g_queued = -1;                     // -queued=<PE>
 bool g_askAnyway = false;              // -askanyway
+bool g_onCore = false;                 // -oncore
 int dataH, bcastH, reportH, redH, armH, waitH, queuedH;
 
 void die(const char *what, int a, int b) {
@@ -222,7 +226,17 @@ void armHandler(void *v) {
 }
 
 void start(int, char **argv) {
+  CmiInitCPUAffinity(argv);
   CmiInitCPUTopology(argv);
+#ifdef __linux__
+  if (g_onCore && !CmiRescaleJoining()) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    sched_getaffinity(0, sizeof(set), &set);
+    if (CPU_COUNT(&set) != 1 || !CPU_ISSET(CmiMyPe(), &set))
+      die("not bound to the CPU of its number: CPUs", CPU_COUNT(&set), 1);
+  }
+#endif
   dataH = CmiRegisterHandler(dataHandler);
   bcastH = CmiRegisterHandler(bcastHandler);
   reportH = CmiRegisterHandler(reportHandler);
@@ -325,6 +339,8 @@ int main(int argc, char **argv) {
       g_queued = atoi(argv[i] + 8);
     else if (strcmp(argv[i], "-askanyway") == 0)
       g_askAnyway = true;
+    else if (strcmp(argv[i], "-oncore") == 0)
+      g_onCore = true;
   ConverseInitRescalable(argc, argv, (CmiStartFn)start);
   printf("rescale_shrink: launch PE %d left after rescale %d\n", g_launchPe,
          CmiRescalePass());
