@@ -1062,8 +1062,9 @@ to join, the start function runs once before that, with
 `CmiRescaleJoining()` nonzero: it registers its handlers and starts nothing,
 and it runs again when the process has joined. `CmiRescaleKeptNodes()` is
 the number of processes that were in the job before. A process that joins
-applies `+pemap` and `+setcpuaffinity` when it has its PE number. The others
-keep their CPUs, so it can share one with them. It ignores `++server` and
+applies `+pemap` when it has its PE number. The others keep their CPUs, so
+that CPU can be one that another process holds. With `+setcpuaffinity` alone it
+runs unbound. It ignores `++server` and
 `++server-port`, with a warning: process 0 has the CCS server.
 
 `CmiRescaleMembershipRefusal()` returns `NULL` when the run can remove
