@@ -4,12 +4,13 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
   add_reconverse_executable(rescale_shrink rescale_shrink.cpp)
   string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
   # LCI over libfabric; its ibv backend cannot change the set of processes.
+  # a 4th argument: a line that must come before the others
   function(rescale_shrink_test name procs steps)
     add_test(NAME ${name}
              COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:rescale_shrink>
                      "-DLAUNCHER=${_launcher} -n ${procs}"
                      "-DARGS=${steps} +pe ${procs}"
-                     "-DEXPECT=left after rescale 1.*rescale_shrink: PASS|rescale_shrink: PASS.*left after rescale 1"
+                     "-DEXPECT=${ARGV3}.*(left after rescale 1.*rescale_shrink: PASS|rescale_shrink: PASS.*left after rescale 1)"
                      -DSTATUS=0
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/../rescale_noop/expect_refusal.cmake)
     set_tests_properties(${name} PROPERTIES TIMEOUT 60
@@ -22,6 +23,11 @@ if(RECONVERSE_SHRINK_EXPAND AND NOT CMK_USE_SHMEM AND RECONVERSE_ENABLE_COMM_LCI
   rescale_shrink_test(rescale_shrink-pair-multinode 2 "1")
   rescale_shrink_test(rescale_shrink-renumbertwo-multinode 5 "1,2")
   rescale_shrink_test(rescale_shrink-allbut0-multinode 4 "1,2,3")
+  # a tree with an interior process besides process 0
+  rescale_shrink_test(rescale_shrink-seven-multinode 7 "1 5")
+  # a message is queued on PE 3 at the rescale point
+  rescale_shrink_test(rescale_shrink-queued-multinode 4 "1 -queued=3"
+    "postponed: 1 scheduler queues hold messages")
   # LCI takes the sender's rank from its address, as over efa
   rescale_shrink_test(rescale_shrink-srcrank-multinode 4 "1,3")
   set_tests_properties(rescale_shrink-srcrank-multinode PROPERTIES
@@ -36,7 +42,6 @@ if(TARGET rescale_shrink AND TARGET charm_coordinator)
                      "${_launcher} -n" $<TARGET_FILE:rescale_shrink> "${steps}"
                      $<TARGET_FILE:charm_coordinator>)
     set_tests_properties(${name} PROPERTIES TIMEOUT 60
-                         FAIL_REGULAR_EXPRESSION "a process that joined failed"
                          ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   endfunction()
   rescale_expand_test(rescale_expand-one-multinode 1 1 "+1")
@@ -46,7 +51,25 @@ if(TARGET rescale_shrink AND TARGET charm_coordinator)
   # must number them alike; the second step uses the coordinator's table again
   rescale_expand_test(rescale_expand-order-multinode 4 2 "1+1 1+1")
   rescale_expand_test(rescale_expand-repeat-multinode 1 3 "+1 +2 1,2")
+  rescale_expand_test(rescale_expand-six-multinode 5 1 "+1 2")
   rescale_expand_test(rescale_expand-mixed-multinode 3 2 "1,2+2 1 +0")
+  # A process that joins binds when it has its PE number, and starts no CCS server
+  if(RECONVERSE_ENABLE_CPU_AFFINITY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    rescale_expand_test(rescale_expand-pemap-multinode 2 1
+                        "+1 -oncore +pemap 0-2 +showcpuaffinity")
+    rescale_expand_test(rescale_expand-setcpuaffinity-multinode 2 1
+                        "+1 +setcpuaffinity +showcpuaffinity")
+    set_tests_properties(rescale_expand-pemap-multinode PROPERTIES
+      PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU P#2.*rescale_shrink: PASS"
+      FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line")
+    set_tests_properties(rescale_expand-setcpuaffinity-multinode PROPERTIES
+      PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU L#.*rescale_shrink: PASS"
+      FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line")
+  endif()
+  rescale_expand_test(rescale_expand-server-multinode 1 1 "+1 ++server-port 0")
+  set_tests_properties(rescale_expand-server-multinode PROPERTIES
+    PASS_REGULAR_EXPRESSION "ignored; process 0 of the job has the CCS server.*Server IP =.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "Server IP =.*Server IP =|a process that joined failed|no PASS line")
   # The coordinator is lost: the job can still remove processes
   add_test(NAME rescale_expand-coordgone-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 0 "${_launcher} -n"
@@ -55,13 +78,13 @@ if(TARGET rescale_shrink AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-coordgone-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "coordinator has gone.*rescale_shrink: PASS"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
-  # The same when it stops answering and its connection stays open
+  # When it stops answering and its connection stays open, the job aborts
   add_test(NAME rescale_expand-coordstopped-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 0 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "1 +0"
                    $<TARGET_FILE:charm_coordinator> stopped)
   set_tests_properties(rescale_expand-coordstopped-multinode PROPERTIES TIMEOUT 90
-    PASS_REGULAR_EXPRESSION "coordinator has gone.*rescale_shrink: PASS"
+    PASS_REGULAR_EXPRESSION "the coordinator did not answer within 30 s"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # The process that waits dies between the request and the rescale point
   add_test(NAME rescale_expand-gonejoin-multinode

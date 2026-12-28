@@ -22,7 +22,7 @@ using namespace cmi::coord;
 const uint32_t kMagic = 0x52534a32;
 // How often a newcomer asks whether the job has started.
 const int kStartTriesPerSecond = 10;
-// A coordinator that does not answer the job within this time is lost.
+// The job aborts if the coordinator does not answer within this time.
 const int kAnswerSeconds = 30;
 
 struct Header {
@@ -66,8 +66,12 @@ void connectTo(const std::string &where) {
              strerror(errno));
 }
 
-// The job goes on; no process can join it any more.
+// The connection has closed: the job goes on, and no process can join it any
+// more. errno is EAGAIN if the wait has timed out instead (set_io_timeout).
 void coordinatorGone() {
+  if (errno == EAGAIN || errno == EWOULDBLOCK)
+    CmiAbort("+coordinator: the coordinator did not answer within %d s\n",
+             kAnswerSeconds);
   CmiPrintf("Reconverse> +coordinator: the coordinator has gone; no process "
             "can join this job any more\n");
   close();
@@ -94,6 +98,7 @@ bool connected() { return g_fd >= 0; }
 
 int poll() {
   if (g_fd < 0) return 0;
+  errno = 0;
   if (!query_waiting(g_fd, g_token, &g_waiting)) coordinatorGone();
   return (int)g_waiting.addresses.size();
 }
@@ -107,6 +112,7 @@ std::vector<char> address(int i) {
 void commit(const std::vector<int> &leaving, int joining) {
   ClusterView next;
   Delta delta;
+  errno = 0;
   if (!cmi::coord::commit(g_fd, g_view,
                           std::vector<uint32_t>(leaving.begin(), leaving.end()),
                           joining, &next, &delta)) {

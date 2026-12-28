@@ -311,7 +311,11 @@ int CmiRescaleNonemptyQueues(void) {
          (Cmi_urgentQueues[r]->empty() ? 0 : 1) +
          (CmiNodeQueue->empty() ? 0 : 1) +
          (QueueEmpty(CpvAccess(CsdSchedQueue)) ? 0 : 1) +
-         (QueueEmpty(CsvAccess(CsdNodeQueue)) ? 0 : 1);
+         (QueueEmpty(CsvAccess(CsdNodeQueue)) ? 0 : 1)
+#if CMK_TASKQUEUE
+         + (CpvAccess(CsdTaskQueue)->head == CpvAccess(CsdTaskQueue)->tail ? 0 : 1)
+#endif
+      ;
 }
 
 void CmiRescaleSetNodes(int myNode, int numNodes) {
@@ -1193,6 +1197,7 @@ static void converseResumePe(int rank) {
   Cmi_passArgv[rank] = argv;
   _Cmi_startFnReturned = false;
   CmiNodeBarrier();
+  CmiRescaleBindJoined();
 
   Cmi_startfn(CmiGetArgc(argv), argv);
   _Cmi_startFnReturned = true;
@@ -1211,6 +1216,7 @@ static void ConverseInitSurvivor(CmiStartFn fn) {
   Cmi_npes = Cmi_mynodesize * Cmi_numnodes;
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
   // one partition: a run with several cannot rescale
+  _partitionInfo.partitionSize[0] = Cmi_numnodes;
   _Cmi_numnodes_global = Cmi_numnodes;
   _Cmi_mynode_global = Cmi_mynode;
   _Cmi_numpes_global = Cmi_npes;
