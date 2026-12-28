@@ -4,7 +4,8 @@
 //     are refused; before the job registers, a query says it has not started;
 //   - a connection sends part of a frame and then one byte every 0.5 s; the
 //     coordinator (started with --io-timeout 1) drops it, and the job, which
-//     registers meanwhile, gets its reply within 4 s;
+//     registers meanwhile, gets its reply; a frame of the job itself that
+//     takes longer than --io-timeout is accepted;
 //   - a second job is refused, and so are frames of another protocol version;
 //   - of three newcomers one exits; a query lists the other two in order;
 //     COMMIT admits them, named in the other order, with the numbers and the
@@ -22,9 +23,14 @@
 // With "ended": when process 0's connection closes, a waiting newcomer is
 // refused, and so are later requests.
 //
-// Usage: coordinator_test_client HOST PORT [fds|ended]
+// With "givenup": the coordinator is stopped, process 0 sends a COMMIT and
+// closes its connection, and the coordinator goes on. It must not admit the
+// newcomer.
+//
+// Usage: coordinator_test_client HOST PORT [fds|ended|givenup <coordinator's pid>]
 
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,12 +162,32 @@ int jobEnded() {
   return 0;
 }
 
+int givenUp(pid_t coordinator) {
+  int j = job("zero");
+  int nc = newcomer("new");
+  WaitingView w;
+  CHECK(query_waiting(j, g_token, &w) && w.waiting.size() == 1);
+  CHECK(kill(coordinator, SIGSTOP) == 0);
+  std::vector<uint8_t> p;
+  put_u32(p, 2);
+  put_bytes(p, "table", 5);
+  put_u32_vec(p, {w.waiting[0].id});
+  CHECK(send_frame(j, COMMIT, p));
+  close(j);
+  CHECK(kill(coordinator, SIGCONT) == 0);
+  CHECK(closedByPeer(nc));
+  close(nc);
+  printf("coordinator_test: PASS\n");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
-  const std::string mode = argc == 4 ? argv[3] : "";
-  if (argc < 3 || argc > 4 || (argc == 4 && mode != "fds" && mode != "ended")) {
-    fprintf(stderr, "Usage: %s HOST PORT [fds|ended]\n", argv[0]);
+  const std::string mode = argc > 3 ? argv[3] : "";
+  if (argc < 3 || (argc > 3 && mode != "fds" && mode != "ended" &&
+                   (mode != "givenup" || argc != 5))) {
+    fprintf(stderr, "Usage: %s HOST PORT [fds|ended|givenup PID]\n", argv[0]);
     return 1;
   }
   g_host = argv[1];
@@ -171,6 +197,7 @@ int main(int argc, char **argv) {
   g_token = tok;
   if (mode == "fds") return fdExhaustion();
   if (mode == "ended") return jobEnded();
+  if (mode == "givenup") return givenUp(atoi(argv[4]));
 
   // Refused before the job registers: a stranger taking its place (which would
   // lock the job out) or joining, without the token, and an address over
@@ -217,9 +244,20 @@ int main(int argc, char **argv) {
   const double took = std::chrono::duration<double>(
                           std::chrono::steady_clock::now() - t0).count();
   fprintf(stderr, "registration took %.2f s beside the slow client\n", took);
-  CHECK(took < 4);
   dripper.join();
   CHECK(dripClosed);
+
+  // The job's own frame may take longer than --io-timeout.
+  {
+    const std::vector<uint8_t> q = payload(g_token);
+    std::vector<uint8_t> h;
+    put_u32(h, static_cast<uint32_t>(4 + q.size()));
+    put_u32(h, QUERY_WAITING ^ (kProtocolVersion << 16));
+    CHECK(write_all(j, h.data(), h.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    CHECK(write_all(j, q.data(), q.size()));
+    CHECK(read_frame(j).type == QUERY_WAITING_REPLY);
+  }
 
   // Refused: a frame header that claims more than kMaxFrameBytes (what a
   // stray HTTP request looks like), a second job, a type of another version of

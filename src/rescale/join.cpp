@@ -22,7 +22,7 @@ using namespace cmi::coord;
 const uint32_t kMagic = 0x52534a32;
 // How often a newcomer asks whether the job has started.
 const int kStartTriesPerSecond = 10;
-// The job aborts if the coordinator does not answer within this time.
+// A process aborts if the coordinator does not answer within this time.
 const int kAnswerSeconds = 30;
 
 struct Header {
@@ -56,14 +56,24 @@ void connectTo(const std::string &where) {
   if (g_fd < 0)
     CmiAbort("+coordinator %s: cannot connect: %s\n", where.c_str(),
              strerror(errno));
+  set_io_timeout(g_fd, kAnswerSeconds);
+  errno = 0;
+}
+
+// After a call to the coordinator that failed; errno was 0 before the call.
+// Aborts if the coordinator did not answer in time. Closes the connection
+// first: the coordinator admits no process for one that has gone.
+void abortIfSilent() {
+  if (errno != EAGAIN && errno != EWOULDBLOCK) return;
+  close();
+  CmiAbort("+coordinator: the coordinator did not answer within %d s\n",
+           kAnswerSeconds);
 }
 
 // The connection has closed: the job goes on, and no process can join it any
-// more. errno is EAGAIN if the wait has timed out instead (set_io_timeout).
+// more.
 void coordinatorGone() {
-  if (errno == EAGAIN || errno == EWOULDBLOCK)
-    CmiAbort("+coordinator: the coordinator did not answer within %d s\n",
-             kAnswerSeconds);
+  abortIfSilent();
   CmiPrintf("Reconverse> +coordinator: the coordinator has gone; no process "
             "can join this job any more\n");
   close();
@@ -76,10 +86,11 @@ void registerJob(const std::string &where, int handlers,
                  const std::vector<char> &addr) {
   connectTo(where);
   const std::string a = makeAddress(handlers, addr);
-  if (!register_job(g_fd, g_token, a.data(), (uint32_t)a.size()))
+  if (!register_job(g_fd, g_token, a.data(), (uint32_t)a.size())) {
+    abortIfSilent();
     CmiAbort("+coordinator %s: the job could not register: check "
              "charm_coordinator's token and its output\n", where.c_str());
-  set_io_timeout(g_fd, kAnswerSeconds);
+  }
 }
 
 int poll() {
@@ -100,10 +111,14 @@ std::vector<char> address(int i) {
 void commit(int numNodes, const std::vector<char> &table, int joining) {
   std::vector<uint32_t> ids;
   for (int i = 0; i < joining; i++) ids.push_back(g_waiting.waiting[i].id);
-  if (!cmi::coord::commit(g_fd, (uint32_t)numNodes, table.data(),
-                          (uint32_t)table.size(), ids))
-    CmiAbort("ConverseCleanup: a process that was to join, or the "
-             "coordinator, has gone\n");
+  errno = 0;
+  if (cmi::coord::commit(g_fd, (uint32_t)numNodes, table.data(),
+                         (uint32_t)table.size(), ids))
+    return;
+  abortIfSilent();
+  close();
+  CmiAbort("ConverseCleanup: a process that was to join, or the "
+           "coordinator, has gone\n");
 }
 
 bool registerNewcomer(const std::string &where, int handlers,
@@ -113,8 +128,9 @@ bool registerNewcomer(const std::string &where, int handlers,
   WaitingView job;
   do {
     if (!query_waiting(g_fd, g_token, &job)) {
-      *why = "the coordinator refused it: the job has ended or the token is "
-             "wrong";
+      abortIfSilent();
+      *why = "the coordinator closed the connection: the job has ended, the "
+             "token is wrong, or it is of another version of Converse";
       return false;
     }
     if (!job.started) usleep(1000000 / kStartTriesPerSecond);
@@ -133,8 +149,11 @@ bool registerNewcomer(const std::string &where, int handlers,
     snprintf(text, sizeof(text), "its network addresses have %zu bytes, and "
              "the job's %zu: use the same network and number of devices",
              addr.size(), job.address0.size() - sizeof(h));
-  else if (!register_newcomer(g_fd, g_token, a.data(), (uint32_t)a.size()))
-    snprintf(text, sizeof(text), "the job has ended");
+  else if (!register_newcomer(g_fd, g_token, a.data(), (uint32_t)a.size())) {
+    abortIfSilent();
+    snprintf(text, sizeof(text), "the job has ended, or the coordinator has "
+             "gone");
+  }
   *why = text;
   return why->empty();
 }

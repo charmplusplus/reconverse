@@ -36,5 +36,5 @@ It prints "out of file descriptors" once each time it runs out, not once per ref
 
 ## Limits on the options
 
-- `--io-timeout S` bounds how long a client may take to send a whole frame once it has started one. S must be a finite number greater than 0 and at most 86400 (one day). Anything else, including `0`, `nan` and `inf`, is rejected at startup with the usage message; there is no setting that never drops a client.
+- `--io-timeout S` bounds how long a client may take to send a whole frame once it has started one. It does not apply to process 0. The coordinator serves one client at a time, so a client that sends part of a frame, also one without the token, stalls the others for up to S. Keep S well below the 30 s after which the job aborts for lack of an answer. S must be a finite number greater than 0 and at most 86400 (one day). Anything else, including `0`, `nan` and `inf`, is rejected at startup with the usage message; there is no setting that never drops a client.
 - `kMaxFrameBytes` (64 MiB) bounds every frame in both directions, and `kMaxAddressBytes` an address.

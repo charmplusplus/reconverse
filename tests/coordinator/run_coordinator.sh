@@ -1,9 +1,9 @@
 #!/bin/sh
 # Arguments: COORDINATOR TEST_CLIENT
-# Runs the test client four times, each time against a coordinator of its own
+# Runs the test client five times, each time against a coordinator of its own
 # on an OS-chosen port: the protocol run (--io-timeout 1), the descriptor run
-# (open-file limit 32), the descriptor run with --io-timeout 0.0005, and the run
-# where the job ends. Each coordinator is killed afterwards (it serves until
+# (open-file limit 32), the descriptor run with --io-timeout 0.0005, the run
+# where the job ends, and the run where it gives up during a commit. Each coordinator is killed afterwards (it serves until
 # killed), and its output must show every refusal the client expects, for the
 # reason expected.
 coord=$1; client=$2
@@ -25,6 +25,7 @@ run() {
     sleep 0.1; i=$((i+1))
   done
   if [ -z "$port" ]; then echo "$name: coordinator never printed its port:"; cat "$out"; kill -9 $cpid 2>/dev/null; rc=1; return; fi
+  [ "$mode" = givenup ] && mode="givenup $cpid"
   "$client" 127.0.0.1 "$port" $mode || rc=1
   kill -0 $cpid 2>/dev/null || { echo "$name: coordinator exited during the test"; rc=1; }
   kill -9 $cpid 2>/dev/null
@@ -67,6 +68,9 @@ rm -f "$out"
 run ended "" ended
 expect "QUERY_WAITING after the job ended"
 expect "REGISTER_NEWCOMER after the job ended"
+rm -f "$out"
+
+run givenup "" givenup
 rm -f "$out"
 
 # must_not_start DESC COMMAND...: fails the test unless COMMAND exits within

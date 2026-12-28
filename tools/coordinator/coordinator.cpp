@@ -239,11 +239,13 @@ class Coordinator {
 
   // poll() says only that a frame has started. The rest must arrive within
   // --io-timeout, however it trickles in, since every other client waits
-  // meanwhile; that bounds the stall one slow client causes. Sends are not
-  // bounded: each goes to a process that is waiting for it.
+  // meanwhile; that bounds the stall one slow client causes. Process 0 has
+  // shown the token, and its frames are not bounded: closing its connection
+  // would end the job. Sends are not bounded: each goes to a process that is
+  // waiting for it.
   void handleClient(int fd) {
     bool timedOut = false;
-    Frame f = read_frame(fd, ioTimeout_, &timedOut);
+    Frame f = read_frame(fd, fd == jobFd_ ? 0 : ioTimeout_, &timedOut);
     if (f.type == 0) {
       if (timedOut)
         refuse(fd, "frame not complete within --io-timeout");
