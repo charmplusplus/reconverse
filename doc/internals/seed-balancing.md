@@ -104,7 +104,7 @@ A program without seeds pays nothing that shows: `pingpong` between two nodes, o
 - A PE that had no seed since its queue was last empty reports 0, although it may have messages. If a neighbor then creates seeds, the PE is sent some, counts its messages, and sends the seeds back: one extra round trip.
 - A quiet PE whose queue gets shorter, but not empty, still looks as busy as before.
 - Between processes a PE reports the level of its group, rounded up. An idle PE therefore looks busy to other processes while a neighbor in its own process still has a seed or runs its last one, which can delay the last seeds of a phase by about one seed.
-- A chare created alone on `CK_PE_ANY` stays on its creator, since the level is rounded up. `rand` puts it on any PE.
+- A chare created alone on `CK_PE_ANY` stays on its creator, since the level is rounded up, unless messages wait on that PE. `rand` puts it on any PE.
 - A quiet PE does not follow the clock, so its first check after a quiet time always counts as the first of a period. A load that lasts for one message is then told and taken back, once per quiet time.
 - Nothing takes a seed back. A seed that a PE holds waits while that PE runs a long entry method, even if other PEs are idle; it can send seeds away only between entry methods. With `rand`, a seed for the same process waits in the node queue, which any PE of the process takes from.
 - A PE sends seeds only between entry methods, and only to its neighbors. If one entry method creates all the work of a large job, the seeds need several steps to reach the PEs far from it in the graph, and an entry method's length can pass between two steps.

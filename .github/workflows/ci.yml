@@ -55,14 +55,6 @@ jobs:
             cmake --build build --target all
             ctest --test-dir build --extra-verbose --timeout 60
 
-      # Regions and counters without error checking: the tests of early
-      # contributions racing the re-arm, which error-checking builds abort
-      # on (design 4.2), and the refusals every build must make. The second
-      # and third lines of the pattern add the cases of CmiCounterContribute,
-      # CmiCounterLanded, CmiCounterMove, CmiCounterCreateFrom and
-      # CmiAttachmentInFlight; and a few device-region cases (the mock
-      # operations), with the same-host IPC path. Only the four region test
-      # programs are built.
       # neighborhood, the default strategy, is tested above
       - name: Random seed balancer
         shell: bash
@@ -79,6 +71,14 @@ jobs:
             cmake --build build-seedlb --target cld_test seed_tree seed_waves seed_graph
             ctest --test-dir build-seedlb --extra-verbose --timeout 60 -R '^(cld|seed_)'
 
+      # Regions and counters without error checking: the tests of early
+      # contributions racing the re-arm, which error-checking builds abort
+      # on (design 4.2), and the refusals every build must make. The second
+      # and third lines of the pattern add the cases of CmiCounterContribute,
+      # CmiCounterLanded, CmiCounterMove, CmiCounterCreateFrom and
+      # CmiAttachmentInFlight; and a few device-region cases (the mock
+      # operations), with the same-host IPC path. Only the four region test
+      # programs are built.
       - name: Region tests without error checking
         shell: bash
         run: |
