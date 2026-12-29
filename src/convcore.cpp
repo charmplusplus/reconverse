@@ -429,6 +429,10 @@ void converseRunPe(int rank, int everReturn) {
   * rank 0 calls it from CharmLibExit, joins them, and returns to the user.
   */
 
+  // The caller (initret, interop) gets argv without the options the PEs
+  // consumed. Every rank copied argv before the node barriers above.
+  if (rank == 0) for (int i = 0; (Cmi_argv[i] = CmiMyArgv[i]) != nullptr; i++) {}
+
   if(!everReturn)
   {
 #if CMK_SHRINK_EXPAND
@@ -1090,11 +1094,6 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   if (_Cmi_rescalable)
     CmiRescaleRefuseAtStartup();
 #endif
-
-  // The IPC options, out of the program's own argv. After
-  // CmiRescaleStartupRefusal, which reads them from argv, and before the PE
-  // threads copy it.
-  CmiIpcCliParse(argv);
 
   // allocate global arrays
   Cmi_queues = new ConverseQueue<void *> *[Cmi_mynodesize];

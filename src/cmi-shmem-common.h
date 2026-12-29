@@ -195,11 +195,6 @@ inline static void initIpcShared_(ipc_shared_* shared) {
   new (shared) ipc_shared_(begin, end);
 }
 
-// ++ipcpoolsize and ++ipccutoff: from argv if they are still there, else as
-// CmiIpcCliParse read them from the program's own argv (cmishmem.cpp).
-int CmiIpcCliLong_(char** argv, const char* arg, CmiInt8* value,
-                   const char* desc);
-
 inline void initSegmentSize_(char** argv) {
   using namespace cmi::ipc;
   CpvInitialize(std::size_t, kRecommendedCutoff);
@@ -208,13 +203,13 @@ inline void initSegmentSize_(char** argv) {
 
   CmiInt8 value;
   auto flag =
-      CmiIpcCliLong_(argv, "++" CMI_IPC_POOL_SIZE_ARG, &value, CMI_IPC_POOL_SIZE_DESC);
+      CmiGetArgLongDesc(argv, "++" CMI_IPC_POOL_SIZE_ARG, &value, CMI_IPC_POOL_SIZE_DESC);
   CpvAccess(kSegmentSizeGiven) = flag ? 1 : 0;
   // without ++ipcpoolsize, sizeSegmentForHost_ grows this once the host's
   // layout is known; the default cutoff below only ever needs the minimum
   CpvAccess(kSegmentSize) = flag ? (std::size_t)value : kDefaultSegmentSize;
   CmiEnforceMsg(CpvAccess(kSegmentSize), "segment size must be non-zero!");
-  if (CmiIpcCliLong_(argv, "++" CMI_IPC_CUTOFF_ARG, &value, CMI_IPC_CUTOFF_DESC)) {
+  if (CmiGetArgLongDesc(argv, "++" CMI_IPC_CUTOFF_ARG, &value, CMI_IPC_CUTOFF_DESC)) {
     auto bin = whichBin_((std::size_t)value);
     CmiEnforceMsg(bin < kNumCutOffPoints, "ipc cutoff out of range!");
     // A block holds the message and its headers, so a cutoff in the largest
