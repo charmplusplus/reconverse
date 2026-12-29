@@ -97,7 +97,8 @@ void issueRget(int rank, const void *local_buf, size_t size, mr_t local_mr,
                void* remote_buf, void *rmr, CompHandler localComp, void *user_context);
 /**
  * @brief Issue a remote put operation, to remote_disp bytes past the base
- * the owner gave getRMR. Thread-safe.
+ * the owner gave getRMR. localComp runs once the data is in the target
+ * buffer, so a message sent from it arrives after the data. Thread-safe.
  */
 void issueRput(int rank, const void *local_buf, size_t size, mr_t local_mr,
                uintptr_t remote_disp, void *rmr, CompHandler localComp, void *user_context);

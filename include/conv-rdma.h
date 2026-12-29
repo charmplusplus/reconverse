@@ -117,20 +117,19 @@ int CmiRegisterRputSignalKind(CmiRputSignalHandler handler, void *ctx);
  * signal together in one Converse message to destPe, which copies the data
  * and then raises the handler: copy-based RDMA (+nordma, or a backend without
  * RMA), a backend without put with signal, or +lci_no_put_signal. That needs
- * no ordering between two operations, and costs a copy at each end. It is
- * never a put followed by a message after the put's local completion: an
- * injected put (LCI) completes locally when it is posted, so such a message
- * could overtake the data. */
+ * no ordering between two operations, and costs a copy at each end. */
 int CmiIsPutSignalCapable(void);
 
 /* CmiIssueRput, then the handler of `kind` with (destPe, signal) in the
  * process of ncpyOpInfo->destPe once the data has landed. destPe must be in
  * that process, and the destination buffer must be registered (the put goes
  * to the buffer's own address, as CmiIssueRput's does). The initiator's
- * acknowledgement is CmiIssueRput's: the Direct API ack handler on local
- * completion. Within a process the data is copied and the handler is called
- * from inside this call. A put of 0 bytes between processes is Converse's
- * message with the signal, whatever CmiIsPutSignalCapable() says. */
+ * acknowledgement is the Direct API ack handler, as for CmiIssueRput, but
+ * between processes it means only that the source may be reused: the
+ * destination learns of the data from the signal, not from the ack. Within a
+ * process the data is copied and the handler is called from inside this call.
+ * A put of 0 bytes between processes is Converse's message with the signal,
+ * whatever CmiIsPutSignalCapable() says. */
 void CmiIssueRputSignal(NcpyOperationInfo *ncpyOpInfo, int destPe, int kind,
                         uint16_t signal);
 

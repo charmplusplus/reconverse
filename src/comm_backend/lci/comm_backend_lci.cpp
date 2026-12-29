@@ -928,10 +928,13 @@ CommBackendLCI::PostResult CommBackendLCI::postOp(PendingOp &op) {
                  .user_context(args)();
     break;
   case PendingOp::PUT:
+    // network: completes once the data is delivered, never in this call
+    // (no inject); see doc/internals/comm-backend.md, "Completion of a put"
     status = lci::post_put_x(op.rank, buf, op.size, m_local_comp,
                              op.remote_disp, op.rmr)
                  .mr(mr)
                  .device(m_devices[op.dev])
+                 .comp_semantic(lci::comp_semantic_t::network)
                  .user_context(args)();
     break;
   }
@@ -939,6 +942,11 @@ CommBackendLCI::PostResult CommBackendLCI::postOp(PendingOp &op) {
     abortPostFailed(kKind[op.kind], buf, op.size, op.rank, e,
                     op.kind != PendingOp::AM);
   }
+  if (op.kind == PendingOp::PUT && status.is_done())
+    CmiAbort("LCI backend: a put of %zu bytes to process %d completed in its "
+             "post call, so the message sent from its completion could reach "
+             "the target before the data (doc/internals/comm-backend.md, "
+             "\"Completion of a put\")\n", op.size, op.rank);
   if (status.is_posted()) return PostResult::posted;  // the callback frees args
   if (rdv) detail::rdvInflightSub(op.rank);
   if (!status.is_retry()) {
