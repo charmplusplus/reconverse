@@ -1031,6 +1031,7 @@ destructors do not run, so the handler must not hold, for example, a
 void CmiRescaleRequest(const char *availVector, int numOldNodes,
                        int targetNumNodes);
 const char *CmiRescaleMembershipRefusal(void);
+const char *CmiRescaleJoinRefusal(void);
 int CmiRescaleMembershipChanged(void);
 int CmiRescaleNewNode(int oldNode);
 ```
@@ -1050,14 +1051,16 @@ process has left the job and must not call Converse again. In the others
 the PE and process numbers can change, so a program that keeps such numbers
 translates them with `CmiRescaleNewNode`.
 
-A message in a scheduler queue postpones a rescale that removes processes,
+A message in a scheduler queue postpones a rescale that removes or adds processes,
 so the program reaches the rescale point when every message has been
 handled.
 
 Processes can also be added. Start `charm_coordinator --port P`
 (it is built with Reconverse), the job with
 `+coordinator <host>:P`, and later, on any host that can reach both, the same
-program with the same options, `+pe 1` and `+newcomer`. The coordinator and
+program with the same options, `+pe 1` and `+newcomer`. The coordinator serves
+one job and keeps running after it ends, so the script that started it must stop
+it. The coordinator and
 all processes need the same `CHARM_COORDINATOR_TOKEN` in their environment. `CmiRescaleWaiting()` on
 process 0 returns how many wait, and a target of the number that stay plus
 `k` takes in `k` of them; they get the last numbers. In a process that is
@@ -1076,7 +1079,11 @@ run of one process, or a communication backend that cannot change the set of
 processes. It needs LCI with its libfabric (OFI) backend, which
 `LCI_ATTR_BACKEND=ofi` selects where LCI's default is another one, and an LCI
 that has `reconfigure_peers`. `CmiRescaleRequest` aborts with this reason, when
-process 0 is to leave, and when the target is below the number that stay. While
+process 0 is to leave, and when the target is below the number that stay.
+`CmiRescaleJoinRefusal()` is the same for a request that adds processes. Its
+further reasons are a job without `+coordinator`, and a handler registered after
+the first pass's start function: a process that joins runs the start function
+only and would give the next handler that number. While
 fewer processes wait to join than the target needs, the rescale point is
 postponed.
 
@@ -1146,7 +1153,8 @@ Code above Converse must:
   first pass, up to the end of the start function, or keep them. Each
   registration gets the index it got on the first pass. A different function
   at an index, or fewer registrations by the end of the start function,
-  aborts the run. Later registrations are appended as usual;
+  aborts the run. Later registrations are appended as usual, but no process
+  can join after one;
 - call `CmiNumberHandler` only on an index that `CmiRegisterHandler`
   returned;
 - not register Ccd callbacks again (they are kept);

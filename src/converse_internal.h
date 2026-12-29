@@ -149,6 +149,8 @@ extern bool _Cmi_rescaleKeepNetwork;
 extern bool _Cmi_rescalable;
 // Handler-table replay on a survivor pass (convcore.cpp).
 void CmiHandlerCheckStartupReplay(void);
+// Handlers of this PE that the first pass's start function did not register.
+int CmiRescaleLateHandlerCount(void);
 void CmiCheckNumberedHandler(int n);
 void CmiRescaleSaveStart(char **argv);
 // This PE's start function has returned on the current pass (convcore.cpp).

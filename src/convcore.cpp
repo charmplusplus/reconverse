@@ -1869,6 +1869,11 @@ int CmiRescaleStartupHandlerCount(void) {
   if (!_Cmi_startFnReturned) return (int)CmiGetHandlerTable()->size() - base;
   return Cmi_handlerStartupCount[rank] - base;
 }
+
+int CmiRescaleLateHandlerCount(void) {
+  return (int)CmiGetHandlerTable()->size() -
+         Cmi_handlerStartupCount[CmiMyRank()];
+}
 #endif
 
 //decrement to enqueue
