@@ -77,7 +77,7 @@ static thread_local long lastTick = 0;
 // at the rank keeps PEs of a process from all choosing the same neighbor.
 static thread_local int nextLocal = 0, nextRemote = 0;
 // Something changed since the last balance check: the deque, the queue length, a
-// neighbor's load, or a new status period began with a status owed. An idle PE calls CldTakeSeed many times per
+// neighbor's load, or a new status period began. An idle PE calls CldTakeSeed many times per
 // scheduler iteration, and without a change the check has nothing to do.
 static thread_local bool balanceDue = false;
 // Whether the last check left a neighbor with an old load, to be told in the
@@ -393,14 +393,14 @@ static void balance(long tick) {
 // ---------------------------------------------------------------------------
 
 // The balance check comes before the take, so a PE that is about to run a long
-// seed first sends away what its neighbors lack. The clock is read only if there
-// is something to do or to tell: an idle PE calls this between progress polls.
+// seed first sends away what its neighbors lack. In a program without seeds this
+// returns before it reads the clock: an idle PE calls it between progress polls.
 void *CldTakeSeed() {
-  if (balanceDue || statusOwed || queueLength() != queueSeen) {
-    long tick = currentTick();
-    if (balanceDue || queueLength() != queueSeen || tick != lastTick)
-      balance(tick);
-  }
+  if (!balanceDue && !statusOwed && sinceSeed >= QUIET_AFTER && queueSeen == 0)
+    return nullptr; // quiet, with a load of 0 that every neighbor knows
+  long tick = currentTick();
+  if (balanceDue || queueLength() != queueSeen || tick != lastTick)
+    balance(tick);
   if (seedDeque.empty())
     return nullptr;
   char *msg = seedDeque.back();
