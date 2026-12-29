@@ -1,6 +1,7 @@
 // ConverseInit with initret returns to the caller on rank 0, which goes on to
-// parse its own argv (NAMD). The IPC options must be gone from it, and the run
-// must have honored them. ctest passes +pe, the IPC options, one of
+// parse its own argv (NAMD). The options the PEs consumed must be gone from it,
+// and the run must have honored the IPC ones. ctest passes +pe, the options,
+// one of
 //   -expect-cutoff <bytes>   the pool is up with this cutoff
 //   -expect-off              there is no pool
 // and "keep", which must survive.
@@ -14,8 +15,9 @@ static void otherRanks(int argc, char **argv) {}
 int main(int argc, char **argv) {
   ConverseInit(argc, argv, otherRanks, 1, 1);
 
-  static const char *const gone[] = {"+ipc", "+noipc", "+ipcmode",
-                                     "++ipcpoolsize", "++ipccutoff"};
+  static const char *const gone[] = {
+      "+ipc",       "+noipc",        "+ipcmode",       "++ipcpoolsize",
+      "++ipccutoff", "+stacksize",   "++server-port",  "+show_cpu_topology"};
   for (int i = 1; argv[i] != nullptr; i++)
     for (const char *opt : gone)
       if (strncmp(argv[i], opt, strlen(opt)) == 0)
