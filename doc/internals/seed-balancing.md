@@ -93,6 +93,8 @@ Compared with `rand` (median of 3 runs; `rand` runs the trees with LIFO queues, 
 
 The tables before this one are from before a check sent the whole deficit. Until then it sent a neighbor at most one batch, so a small `+cldBatchMax` showed what one creator does with many more PEs: `seedLoop 3 50000` with `+cldBatchMax 2` took 0.55 (16 PEs per process) and 0.50 (64), and now takes 0.35 and 0.25.
 
+Sending the whole deficit moves more seeds when many wait, because several PEs can raise the same neighbor in one check, and it then sends some on. With seeds created on every PE, a random number of 0 to 1000 per PE and 0 to 0.2 ms each, a seed moved 9.7 times instead of 6.6 (16 PEs per process) and 6.5 instead of 4.3 (64), at the same time to finish within the noise: 0.054 s against 0.053, and 0.055 against 0.054. The ideal is 0.048, and `rand` took 0.056 and 0.070.
+
 A program without seeds pays nothing that shows: `pingpong` between two nodes, one PE each and one network device, has a roundtrip of 6.16 us for array elements and 5.99 us for groups, against 6.11 and 6.00 with `rand` (median of 5 runs, which differ by up to 0.07).
 
 ## Limits of the neighborhood strategy
