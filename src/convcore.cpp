@@ -1056,6 +1056,21 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
              Cmi_numnodes - 1, Cmi_numnodes == 2 ? "" : "es");
   }
 
+  // Classic Converse options with nothing to act on here. They are removed, so
+  // that they neither reach the program nor stop it.
+  char *commap = nullptr;
+  bool commapGiven = false, idlepollGiven = false;
+  while (CmiGetArgStringDesc(argv, "+commap", &commap,
+                             "ignored: there are no communication threads"))
+    commapGiven = true;
+  while (CmiGetArgFlagDesc(argv, "+idlepoll", "ignored: idle PEs never sleep"))
+    idlepollGiven = true;
+  if (Cmi_mynode == 0 && commapGiven)
+    printf("Reconverse> +commap ignored: there are no communication threads to "
+           "bind.\n");
+  if (Cmi_mynode == 0 && idlepollGiven)
+    printf("Reconverse> +idlepoll ignored: idle PEs never sleep.\n");
+
   Cmi_argv = argv;
   Cmi_startfn = fn;
   // CharmLibInterOperate is not reset here: CharmBeginInit sets it before
