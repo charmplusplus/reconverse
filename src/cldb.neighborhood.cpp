@@ -77,9 +77,12 @@ static thread_local long lastTick = 0;
 // at the rank keeps PEs of a process from all choosing the same neighbor.
 static thread_local int nextLocal = 0, nextRemote = 0;
 // Something changed since the last balance check: the deque, the queue length, a
-// neighbor's load, or a new status period began. An idle PE calls CldTakeSeed many times per
+// neighbor's load, or a new status period began with a status owed. An idle PE calls CldTakeSeed many times per
 // scheduler iteration, and without a change the check has nothing to do.
 static thread_local bool balanceDue = false;
+// Whether the last check left a neighbor with an old load, to be told in the
+// next period.
+static thread_local bool statusOwed = false;
 
 static thread_local int CldSeedBatchHandlerIndex;
 static thread_local int CldStatusHandlerIndex;
@@ -253,17 +256,19 @@ static long currentTick() {
 // neighbor that believes this PE has many more seeds than it has counts them in
 // the level, and may send nothing, also to others. The next check may be a long
 // seed away. So a load that has halved, or become 0, is told at once.
-static void sendStatusIfStale(int i, Load load, bool newTick) {
+// Returns whether the neighbor is still owed a status.
+static bool sendStatusIfStale(int i, Load load, bool newTick) {
   Load last = lastSent[i];
   if (load.total == last.total && load.messages == last.messages)
-    return;
+    return false;
   if (!newTick && load.total > last.total / 2)
-    return;
+    return true;
   StatusMsg *m = (StatusMsg *)CmiAlloc(sizeof(StatusMsg));
   m->report = reportTo(i);
   CmiSetHandler(m, CldStatusHandlerIndex);
   CmiSyncSendAndFree(nbrs[i], sizeof(StatusMsg), (char *)m);
   ++statStatusMsgs;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +359,9 @@ static void levelWith(int begin, int end, int &next) {
   next = (next + 1) % n;
   for (int k = 0; k < n && spare() > 0; ++k) {
     int i = begin + (first + k) % n;
-    if (nbrLoad[i].total < level)
+    // The whole deficit, in as many batches as it takes: the next check may be
+    // a long seed away.
+    while (nbrLoad[i].total < level && spare() > 0)
       exportBatch(i, std::min({level - nbrLoad[i].total, spare(), batchMax}));
   }
 }
@@ -375,8 +382,10 @@ static void balance(long tick) {
   levelWith(0, nLocal, nextLocal);
   levelWith(nLocal, n, nextRemote);
   Load group = loadFor(nLocal); // the same for all neighbors in other processes
+  statusOwed = false;
   for (int i = 0; i < n; ++i)
-    sendStatusIfStale(i, i < nLocal ? myLoad() : group, newTick);
+    if (sendStatusIfStale(i, i < nLocal ? myLoad() : group, newTick))
+      statusOwed = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -384,13 +393,14 @@ static void balance(long tick) {
 // ---------------------------------------------------------------------------
 
 // The balance check comes before the take, so a PE that is about to run a long
-// seed first sends away what its neighbors lack.
+// seed first sends away what its neighbors lack. The clock is read only if there
+// is something to do or to tell: an idle PE calls this between progress polls.
 void *CldTakeSeed() {
-  long tick = currentTick();
-  if (queueLength() != queueSeen || tick != lastTick)
-    balanceDue = true;
-  if (balanceDue)
-    balance(tick);
+  if (balanceDue || statusOwed || queueLength() != queueSeen) {
+    long tick = currentTick();
+    if (balanceDue || queueLength() != queueSeen || tick != lastTick)
+      balance(tick);
+  }
   if (seedDeque.empty())
     return nullptr;
   char *msg = seedDeque.back();

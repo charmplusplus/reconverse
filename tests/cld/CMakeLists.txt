@@ -70,6 +70,9 @@ if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
   set_tests_properties(seed_messages-none PROPERTIES
     PASS_REGULAR_EXPRESSION "PE 1: created 0 run 0 imported 0 exported 0 remote 0 batches 0 status 0 "
     FAIL_REGULAR_EXPRESSION "Reason: ")
+  # one check sends a neighbor all it lacks, here in 7 batches
+  add_reconverse_executable(seed_burst seed_burst.cpp)
+  add_test(NAME seed_burst COMMAND seed_burst +pe 2 +cldBatchMax 3)
   add_test(NAME seed_tree-options COMMAND seed_tree +pe 4 +cldStatusPeriod 100
            +cldSeedWeight 16 +cldBatchMax 3 +cldImportTop)
   add_test(NAME seed_tree-stats COMMAND seed_tree +pe 2 +cldSeedStats)
