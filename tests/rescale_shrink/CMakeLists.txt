@@ -49,6 +49,12 @@ else()
   # a message is queued on PE 3 at the rescale point
   rescale_shrink_test(rescale_shrink-queued-multinode 4 "1 -queued=3"
     "postponed: 1 scheduler queues hold messages")
+  # seeds: rand has none waiting, and does not promise every PE one
+  if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
+    rescale_shrink_test(rescale_shrink-queuedseed-multinode 4 "3 -queuedseed=3"
+      "postponed: 1 scheduler queues hold messages")
+    rescale_shrink_test(rescale_shrink-seeds-multinode 4 "2 1 -seeds")
+  endif()
   if(CMK_TASKQUEUE)
     rescale_shrink_test(rescale_shrink-queuedtask-multinode 4 "1 -queuedtask=3"
       "postponed: 1 scheduler queues hold messages")
@@ -77,6 +83,10 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   rescale_expand_test(rescale_expand-repeat-multinode 1 3 "+1 +2 1,2")
   rescale_expand_test(rescale_expand-six-multinode 5 1 "+1 2")
   rescale_expand_test(rescale_expand-mixed-multinode 3 2 "1,2+2 1 +0")
+  # those that join at the second step have been through fewer rescales
+  if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
+    rescale_expand_test(rescale_expand-seeds-multinode 1 3 "+1 +2 1,2 -seeds")
+  endif()
   # A process that joins binds by its +pemap when it has its PE number, runs
   # unbound with +setcpuaffinity, and starts no CCS server
   if(RECONVERSE_ENABLE_CPU_AFFINITY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

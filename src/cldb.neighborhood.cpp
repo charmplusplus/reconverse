@@ -561,7 +561,7 @@ static void findNeighbors() {
 // their seeds, but what they and waiting statuses say of loads is ignored: the
 // records start again from 0 on both sides, and PE numbers may have changed.
 void CldRescale() {
-  ++pass;
+  pass = CmiRescalePass(); // not a count: a process that joined missed some
   findNeighbors();
 }
 

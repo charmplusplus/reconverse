@@ -311,7 +311,8 @@ int CmiRescaleNonemptyQueues(void) {
          (Cmi_urgentQueues[r]->empty() ? 0 : 1) +
          (CmiNodeQueue->empty() ? 0 : 1) +
          (QueueEmpty(CpvAccess(CsdSchedQueue)) ? 0 : 1) +
-         (QueueEmpty(CsvAccess(CsdNodeQueue)) ? 0 : 1)
+         (QueueEmpty(CsvAccess(CsdNodeQueue)) ? 0 : 1) +
+         (CldSeedCount() == 0 ? 0 : 1)
 #if CMK_TASKQUEUE
          + (CpvAccess(CsdTaskQueue)->head == CpvAccess(CsdTaskQueue)->tail ? 0 : 1)
 #endif
