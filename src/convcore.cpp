@@ -429,6 +429,10 @@ void converseRunPe(int rank, int everReturn) {
   * rank 0 calls it from CharmLibExit, joins them, and returns to the user.
   */
 
+  // The caller (initret, interop) gets argv without the options the PEs
+  // consumed. Every rank copied argv before the node barriers above.
+  if (rank == 0) for (int i = 0; (Cmi_argv[i] = CmiMyArgv[i]) != nullptr; i++) {}
+
   if(!everReturn)
   {
 #if CMK_SHRINK_EXPAND
@@ -1055,6 +1059,21 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
              "use one seed everywhere.\n",
              Cmi_numnodes - 1, Cmi_numnodes == 2 ? "" : "es");
   }
+
+  // Classic Converse options with nothing to act on here. They are removed, so
+  // that they neither reach the program nor stop it.
+  char *commap = nullptr;
+  bool commapGiven = false, idlepollGiven = false;
+  while (CmiGetArgStringDesc(argv, "+commap", &commap,
+                             "ignored: there are no communication threads"))
+    commapGiven = true;
+  while (CmiGetArgFlagDesc(argv, "+idlepoll", "ignored: idle PEs never sleep"))
+    idlepollGiven = true;
+  if (Cmi_mynode == 0 && commapGiven)
+    printf("Reconverse> +commap ignored: there are no communication threads to "
+           "bind.\n");
+  if (Cmi_mynode == 0 && idlepollGiven)
+    printf("Reconverse> +idlepoll ignored: idle PEs never sleep.\n");
 
   Cmi_argv = argv;
   Cmi_startfn = fn;
