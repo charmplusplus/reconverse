@@ -429,6 +429,10 @@ void converseRunPe(int rank, int everReturn) {
   * rank 0 calls it from CharmLibExit, joins them, and returns to the user.
   */
 
+  // The caller (initret, interop) gets argv without the options the PEs
+  // consumed. Every rank copied argv before the node barriers above.
+  if (rank == 0) for (int i = 0; (Cmi_argv[i] = CmiMyArgv[i]) != nullptr; i++) {}
+
   if(!everReturn)
   {
 #if CMK_SHRINK_EXPAND
