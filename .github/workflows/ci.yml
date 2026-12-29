@@ -169,7 +169,7 @@ jobs:
                 .
             cmake --build build-rescale --target all
             r='rescale_noop|^startup|^args|runtime_modes|^exit_|^abort_|^broadcast|^within-node-bcast|^reduction'
-            r+='|^physical_nodes|^partitions|^ipc|^persistent|^region_counter_mixed|^megarecon|^ccs|^interop_flush'
+            r+='|^physical_nodes|^partitions|^ipc|^persistent|^region_counter_mixed|^megarecon|^ccs|^interop_flush|^cld|^seed_'
             if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
               ctest --test-dir build-rescale --extra-verbose --timeout 120 -R "$r"
             else
