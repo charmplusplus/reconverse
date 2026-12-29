@@ -371,7 +371,8 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
  * ------------------------------------------------------------------------- */
 void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
 
-/* A rescale keeps every process (a no-op) or removes some of them.
+/* A rescale keeps every process (a no-op), removes some of them, adds others
+   that wait to join, or both.
    Every process calls
 
      CmiRescaleRequest(availVector, CmiNumNodes(), targetNumNodes);
@@ -409,6 +410,10 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
 /* NULL when a rescale may remove or add processes; otherwise why it cannot (not to be
    freed). */
 const char *CmiRescaleMembershipRefusal(void);
+/* The same for a rescale that adds processes. Also refused: a job started
+   without +coordinator, and one where this PE has registered a handler that the
+   first pass's start function did not, which a process that joins lacks. */
+const char *CmiRescaleJoinRefusal(void);
 /* On and after a survivor pass: whether the last rescale changed the set of
    processes, and the current number of the process that was oldNode before it
    (-1 if it left). */

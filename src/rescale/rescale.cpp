@@ -321,6 +321,20 @@ const char *CmiRescaleMembershipRefusal(void) {
   return nullptr;
 }
 
+const char *CmiRescaleJoinRefusal(void) {
+  const char *why = CmiRescaleMembershipRefusal();
+  if (why != nullptr) return why;
+  if (g_coordinator.empty())
+    return "the job was started without +coordinator <host>:<port>, so no "
+           "process can join it";
+  if (CmiRescaleLateHandlerCount() != 0)
+    return "a Converse handler was registered after the start function, or on a "
+           "later pass only; a process that joins does not have it and would "
+           "give other handlers its number: register every handler in the start "
+           "function, on every pass";
+  return nullptr;
+}
+
 int CmiRescaleNewNode(int oldNode) {
   if (g_newNodeOf.empty()) return oldNode;
   if (oldNode < 0 || oldNode >= (int)g_newNodeOf.size()) return -1;
@@ -359,7 +373,8 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
   if (targetNumNodes != numOldNodes || kept != numOldNodes) {
     if (availVector != nullptr && !availVector[0])
       CmiAbort("CmiRescaleRequest: process 0 must stay\n");
-    const char *why = CmiRescaleMembershipRefusal();
+    const char *why = g_joining > 0 ? CmiRescaleJoinRefusal()
+                                    : CmiRescaleMembershipRefusal();
     if (why != nullptr) CmiAbort("CmiRescaleRequest: %s\n", why);
     // Those that stay keep their order, as in the coordinator (protocol.h).
     for (int i = 0; i < numOldNodes; i++)
@@ -689,6 +704,8 @@ void CmiRescaleRequest(const char *availVector, int numOldNodes,
 }
 
 const char *CmiRescaleMembershipRefusal(void) { return CmiRescaleRefusal(); }
+
+const char *CmiRescaleJoinRefusal(void) { return CmiRescaleRefusal(); }
 
 int CmiRescaleNewNode(int oldNode) { return oldNode; }
 

@@ -106,6 +106,23 @@ if(TARGET rescale_shrink AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-refused-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # A handler registered after the start function: a request that only removes
+  # processes is carried out, one that adds some aborts
+  add_test(NAME rescale_expand-latehandler-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 0 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1 +1 -latehandler -nowait"
+                   $<TARGET_FILE:charm_coordinator>)
+  set_tests_properties(rescale_expand-latehandler-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "continuing with 2 processes.*CmiRescaleRequest: a Converse handler was registered after the start function"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  add_test(NAME rescale_expand-nocoordinator-multinode
+           COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:rescale_shrink>
+                   "-DLAUNCHER=${_launcher} -n 2" "-DARGS=+1 -nowait +pe 2"
+                   "-DEXPECT=CmiRescaleRequest: the job was started without .coordinator"
+                   -DSTATUS=nonzero
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/../rescale_noop/expect_refusal.cmake)
+  set_tests_properties(rescale_expand-nocoordinator-multinode PROPERTIES
+                       TIMEOUT 60 ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # The process that waits dies between the request and the rescale point
   add_test(NAME rescale_expand-gonejoin-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 1 "${_launcher} -n"

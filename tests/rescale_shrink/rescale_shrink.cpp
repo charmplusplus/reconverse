@@ -19,6 +19,9 @@
 // is refused when the job ends.
 // -morehandlers: registers one handler more, so that the process cannot join.
 // -waitexit=<pid>: PE 0 waits for the end of that process before the first step.
+// -latehandler: every PE registers a handler after the start function of the first
+// pass, so a request that adds a process aborts.
+// -nowait: requests a step without waiting for the processes that it takes in.
 // -askanyway: requests a removal although it is refused, which aborts.
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
 // its number (Linux; for steps that renumber no process).
@@ -68,6 +71,8 @@ int g_got = 0, g_bcast = 0, g_reported = 0;
 int g_queued = -1;                     // -queued=<PE>, -queuedtask=<PE>
 bool g_queuedTask = false;             // -queuedtask
 bool g_waitOnly = false;               // -waitonly
+bool g_noWait = false;                 // -nowait
+bool g_lateHandler = false;            // -latehandler
 bool g_moreHandlers = false;           // -morehandlers
 int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
@@ -170,7 +175,8 @@ void report() {
 }
 // PE 0: starts the next step once the processes it takes in are there
 void waitHandler(void *v) {
-  if (CmiRescaleWaiting() < g_steps[CmiRescalePass()].join + (g_waitOnly ? 1 : 0)) {
+  if (!g_noWait &&
+      CmiRescaleWaiting() < g_steps[CmiRescalePass()].join + (g_waitOnly ? 1 : 0)) {
     CmiSyncSendAndFree(0, sizeof(CmiMessageHeader), v);
     return;
   }
@@ -216,6 +222,8 @@ void armHandler(void *v) {
     if (CmiMyPe() == 0) CmiExit(0);
     return;
   }
+  if (g_lateHandler && CmiRescalePass() == 0)
+    CmiRegisterHandler(queuedHandler);
   if (g_killCoord > 0 && CmiMyPe() == 0) {
     kill(g_killCoord, SIGKILL);
     while (kill(g_killCoord, 0) == 0) usleep(1000); // until expand.sh reaps it
@@ -384,6 +392,10 @@ int main(int argc, char **argv) {
       g_waitOnly = true;
     else if (strcmp(argv[i], "-morehandlers") == 0)
       g_moreHandlers = true;
+    else if (strcmp(argv[i], "-nowait") == 0)
+      g_noWait = true;
+    else if (strcmp(argv[i], "-latehandler") == 0)
+      g_lateHandler = true;
     else if (strcmp(argv[i], "-askanyway") == 0)
       g_askAnyway = true;
     else if (strcmp(argv[i], "-distinct") == 0)
