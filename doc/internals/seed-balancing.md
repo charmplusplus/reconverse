@@ -86,10 +86,14 @@ Compared with `rand` (median of 3 runs; `rand` runs the trees with LIFO queues, 
 |---|---|---|---|---|
 | `seedFib 56 20` | 4.54 | 2.91 | 26.0 | 2.96 |
 | `seedFib 56 25`, 11 M chares | 2.55 | 2.39 | 2.75 | 2.42 |
-| `seedLoop 200 100` | 0.103 | 0.063 | 0.130 | 0.071 |
+| `seedLoop 200 100` | 0.103 | 0.062 | 0.130 | 0.067 |
 | `seedLoop 20 1000` | 0.035 | 0.025 | 0.035 | 0.025 |
-| `seedLoop 3 50000` | 0.45 | 0.40 | 0.45 | 0.35 |
+| `seedLoop 3 50000` | 0.45 | 0.35 | 0.45 | 0.25 |
 | `seedLoop 8 1000 10` | 0.43 | 0.10 | 0.49 | 0.10 |
+
+The tables before this one are from before a check sent the whole deficit. Until then it sent a neighbor at most one batch, so a small `+cldBatchMax` showed what one creator does with many more PEs: `seedLoop 3 50000` with `+cldBatchMax 2` took 0.55 (16 PEs per process) and 0.50 (64), and now takes 0.35 and 0.25.
+
+A program without seeds pays nothing that shows: `pingpong` between two nodes, one PE each and one network device, has a roundtrip of 6.16 us for array elements and 5.99 us for groups, against 6.11 and 6.00 with `rand` (median of 5 runs, which differ by up to 0.07).
 
 ## Limits of the neighborhood strategy
 
