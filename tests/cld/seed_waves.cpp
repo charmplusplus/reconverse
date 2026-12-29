@@ -81,11 +81,12 @@ static void seed_handler(void *v) {
   CmiSyncSendAndFree(0, sizeof(Msg), make(CpvAccess(ranIdx)));
 }
 
+static void startRound();
+static void pong();
 static void ran_handler(void *v) {
   onPe[((Msg *)v)->pe]++;
   CmiFree(v);
-  if (++ranCount == nSeeds)
-    CmiSyncBroadcastAllAndFree(sizeof(Msg), make(CpvAccess(pingIdx)));
+  if (++ranCount == nSeeds) startRound();
 }
 
 // A PE answers when it next becomes idle. Its scheduler has then called
@@ -94,8 +95,16 @@ static void ran_handler(void *v) {
 // starts the next wave. But +randomized_msgq may run the start before a status
 // that arrived earlier. So there are two rounds: a PE that is idle in the second
 // has run every status sent before the end of the first.
+// PE 0 sends itself no message in the rounds: one would wait in its scheduler
+// queue and count as load, and a status could tell of it.
 static void idle_fn(void *) {
-  CmiSyncSendAndFree(0, sizeof(Msg), make(CpvAccess(pongIdx)));
+  if (CmiMyPe() == 0) pong();
+  else CmiSyncSendAndFree(0, sizeof(Msg), make(CpvAccess(pongIdx)));
+}
+static void startRound() {
+  for (int pe = 1; pe < CmiNumPes(); pe++)
+    CmiSyncSendAndFree(pe, sizeof(Msg), make(CpvAccess(pingIdx)));
+  CcdCallOnCondition(CcdPROCESSOR_BEGIN_IDLE, (CcdCondFn)idle_fn, NULL);
 }
 static void ping_handler(void *v) {
   CmiFree(v);
@@ -104,8 +113,11 @@ static void ping_handler(void *v) {
 
 static void pong_handler(void *v) {
   CmiFree(v);
-  if (++pongs == CmiNumPes())
-    CmiSyncBroadcastAllAndFree(sizeof(Msg), make(CpvAccess(pingIdx)));
+  pong();
+}
+// on PE 0
+static void pong() {
+  if (++pongs == CmiNumPes()) startRound();
   if (pongs < 2 * CmiNumPes()) return;
   if (strcmp(CldGetStrategy(), "neighborhood") == 0) {
     int home = CmiNodeOf(wave % CmiNumPes());

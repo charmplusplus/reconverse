@@ -13,6 +13,8 @@ add_test(NAME seed_tree-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TAR
 add_reconverse_executable(seed_waves seed_waves.cpp)
 add_test(NAME seed_waves-pe2 COMMAND seed_waves 0 20 +pe 2)
 add_test(NAME seed_waves COMMAND seed_waves 0 20 +pe 4)
+# load reports that run in another order than they were sent
+add_test(NAME seed_waves-randomized COMMAND seed_waves 0 200 +pe 4 +randomized_msgq)
 # many seeds in one batch, some of them large
 add_test(NAME seed_waves-flat COMMAND seed_waves 400 5 3000 +pe 4)
 add_test(NAME seed_waves-flat-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_waves> 400 5 3000 +pe 4)
@@ -57,10 +59,6 @@ if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
   set_tests_properties(seed_messages-timer PROPERTIES
     PASS_REGULAR_EXPRESSION "PE 1: created 0 run 0 imported 40 exported 40 remote 0 batches 2 status ([2-9]|[1-9][0-9]+) "
     FAIL_REGULAR_EXPRESSION "Reason: ")
-  # Load reports that run in another order than they were sent. No period ends: a
-  # status could tell of PE 0's last pong, a message to itself, and the one that
-  # takes it back could come after the start of the next wave.
-  add_test(NAME seed_waves-randomized COMMAND seed_waves 0 200 +pe 4 +randomized_msgq +cldStatusPeriod 2000000000)
   # no period ends: only the status sent at once says that a PE is empty
   add_test(NAME seed_waves-empty COMMAND seed_waves 0 20 +pe 4 +cldStatusPeriod 2000000000)
   # 32000 messages per PE after one seed, and every check is in a new period
@@ -74,7 +72,13 @@ if(RECONVERSE_SEED_LB STREQUAL "neighborhood")
     FAIL_REGULAR_EXPRESSION "Reason: ")
   # one check sends a neighbor all it lacks, here in 7 batches
   add_reconverse_executable(seed_burst seed_burst.cpp)
+  target_include_directories(seed_burst PRIVATE ${PROJECT_SOURCE_DIR}/src)
   add_test(NAME seed_burst COMMAND seed_burst +pe 2 +cldBatchMax 3)
+  # a PE that never had a seed tells the other process that its neighbor has one
+  add_test(NAME seed_burst-quiet-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_burst> quiet +pe 4 +cldSeedStats +cldStatusPeriod 1)
+  set_tests_properties(seed_burst-quiet-multinode PROPERTIES
+    PASS_REGULAR_EXPRESSION "PE 1: created 0 run 0 imported 0 exported 0 remote 0 batches 0 status [1-9]"
+    FAIL_REGULAR_EXPRESSION "Reason: ")
   add_test(NAME seed_tree-options COMMAND seed_tree +pe 4 +cldStatusPeriod 100
            +cldSeedWeight 16 +cldBatchMax 3 +cldImportTop)
   add_test(NAME seed_tree-stats COMMAND seed_tree +pe 2 +cldSeedStats)
