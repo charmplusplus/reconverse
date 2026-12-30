@@ -15,6 +15,10 @@
 // -queued=<PE>: at the first step that PE has a message in its queue, so the
 // rescale point is postponed; the message must run before the change.
 // -queuedtask=<PE>: the same with a message in its task queue (CMK_TASKQUEUE).
+// -queuedseed=<PE>: the same with a seed (CLD_ANYWHERE) in the balancer's queue.
+// -seeds: in each pass PE 0 creates seeds twice, many and then few. Each must
+// run once, and every PE, also one that joined, must run some of the few: PE 0
+// must know that the many have run there.
 // -waitonly: the first step waits for one process more than it takes in, which
 // is refused when the job ends.
 // -morehandlers: registers one handler more, so that the process cannot join.
@@ -74,6 +78,10 @@ int g_nextLaunch = 0;                  // the next process to join gets this
 int g_got = 0, g_bcast = 0, g_reported = 0;
 int g_queued = -1;                     // -queued=<PE>, -queuedtask=<PE>
 bool g_queuedTask = false;             // -queuedtask
+bool g_queuedSeed = false;             // -queuedseed
+bool g_seeds = false;                  // -seeds
+int g_wave = 0;                        // PE 0: 0 many, 1 few
+std::vector<int> g_ranOn;              // PE 0: seeds of this wave per PE
 bool g_waitOnly = false;               // -waitonly
 bool g_noWait = false;                 // -nowait
 std::string g_lateHandler;             // -latehandler=
@@ -85,6 +93,7 @@ bool g_onCore = false;                 // -oncore
 bool g_distinct = false;               // -distinct
 std::vector<int> g_cpus;               // PE 0: the CPU of each report
 int dataH, bcastH, reportH, redH, armH, waitH, queuedH;
+int seedH, seedDoneH, seedInfoH;
 
 void die(const char *what, int a, int b) {
   CmiAbort("rescale_shrink: PE %d pass %d: %s (%d, %d)\n", CmiMyPe(),
@@ -166,9 +175,70 @@ void *merge(int *, void *local, void **remote, int n) {
   return local;
 }
 
+void seedInfo(void *, CldPackFn *pfn, int *len, int *queueing, int *priobits,
+              unsigned int **prioptr) {
+  *pfn = nullptr;
+  *len = (int)sizeof(Red);
+  *queueing = CQS_QUEUEING_FIFO;
+  *priobits = 0;
+  *prioptr = nullptr;
+}
+
+void createSeed(int handler, int count) {
+  Red *m = (Red *)CmiAlloc(sizeof(Red));
+  CmiSetHandler(m, handler);
+  m->pass = CmiRescalePass();
+  m->count = count;
+  CldEnqueue(CLD_ANYWHERE, m, seedInfoH);
+}
+
+int seedsPerPe() { return g_wave == 0 ? 40 : 4; }
+
+void startWave() {
+  g_ranOn.assign(CmiNumPes(), 0);
+  for (int i = seedsPerPe() * CmiNumPes(); i > 0; i--) createSeed(seedH, 0);
+}
+
+void seedHandler(void *v) {
+  Red *m = (Red *)v;
+  if (m->pass != CmiRescalePass()) die("seed of another pass", m->pass, 0);
+  for (double t = CmiWallTimer(); CmiWallTimer() - t < 2e-4;) {}
+  m->count = CmiMyPe();
+  CmiSetHandler(m, seedDoneH);
+  CmiSyncSendAndFree(0, sizeof(Red), m);
+}
+
+void nextStep();
+void waveOver(void *) {
+  if (++g_wave == 1)
+    startWave();
+  else
+    nextStep();
+}
+
+// PE 0: a seed has run
+void seedDoneHandler(void *v) {
+  g_ranOn[((Red *)v)->count]++;
+  CmiFree(v);
+  int ran = 0;
+  for (int n : g_ranOn) ran += n;
+  if (ran < seedsPerPe() * CmiNumPes()) return;
+  for (int pe = 0; pe < CmiNumPes(); pe++)
+    if (g_ranOn[pe] == 0) die("no seed ran on PE, in wave", pe, g_wave);
+  // a margin, for the reports that the seeds have run to arrive
+  CcdCallFnAfter((CcdVoidFn)waveOver, nullptr, 30);
+}
+
 // PE 0: one report from each PE, and one more for the reduction
 void report() {
   if (++g_reported < CmiNumPes() + 1) return;
+  g_wave = 0;
+  if (g_seeds)
+    startWave();
+  else
+    nextStep();
+}
+void nextStep() {
   if (CmiRescalePass() == (int)g_steps.size()) {
     CmiPrintf("rescale_shrink: PASS with %d PEs\n", CmiNumPes());
     CmiExit(0);
@@ -206,12 +276,13 @@ void redHandler(void *v) {
 }
 
 // The message that -queued leaves in its PE's queue at the rescale point. That
-// PE tries again when it has handled it.
+// PE tries again when it has handled it. A seed may run on another PE.
 void queuedHandler(void *v) {
   Red *m = (Red *)v;
   if (m->pass != CmiRescalePass()) die("queued message of another pass", m->pass, 0);
+  const int pe = m->count;
   CmiFree(v);
-  sendEmpty(CmiMyPe(), armH);
+  sendEmpty(pe, armH);
 }
 
 void armHandler(void *v) {
@@ -258,10 +329,13 @@ void armHandler(void *v) {
       die("not postponed for the process that has gone", 0, 0);
     g_steps[CmiRescalePass()].join = 0;
   }
-  if (g_queued >= 0 && CmiMyPe() == g_queued) {
+  if (g_queuedSeed && CmiMyPe() == g_queued) {
+    createSeed(queuedH, CmiMyPe());
+  } else if (g_queued >= 0 && CmiMyPe() == g_queued) {
     Red *m = (Red *)CmiAlloc(sizeof(Red));
     CmiSetHandler(m, queuedH);
     m->pass = CmiRescalePass();
+    m->count = CmiMyPe();
     if (g_queuedTask)
       CsdTaskEnqueue(m);
     else
@@ -276,6 +350,11 @@ void armHandler(void *v) {
   if (g_queued >= 0 && postponed == CMI_RESCALE_POSTPONED) {
     if (CmiMyPe() != g_queued) sendEmpty(CmiMyPe(), armH);
     g_queued = -1;
+    return;
+  }
+  if ((g_seeds || g_queuedSeed) && postponed == CMI_RESCALE_POSTPONED) {
+    // a load report of the seed balancer was queued
+    sendEmpty(CmiMyPe(), armH);
     return;
   }
   // every queue is empty here, so nothing may postpone this point
@@ -294,6 +373,9 @@ void start(int, char **argv) {
   armH = CmiRegisterHandler(armHandler);
   waitH = CmiRegisterHandler(waitHandler);
   queuedH = CmiRegisterHandler(queuedHandler);
+  seedH = CmiRegisterHandler(seedHandler);
+  seedDoneH = CmiRegisterHandler(seedDoneHandler);
+  seedInfoH = CldRegisterInfoFn(seedInfo);
   if (g_moreHandlers) CmiRegisterHandler(queuedHandler);
   if (CmiRescaleJoining()) return;
   const int pass = CmiRescalePass();
@@ -396,7 +478,12 @@ int main(int argc, char **argv) {
     else if (strncmp(argv[i], "-queuedtask=", 12) == 0) {
       g_queued = atoi(argv[i] + 12);
       g_queuedTask = true;
-    } else if (strncmp(argv[i], "-waitexit=", 10) == 0)
+    } else if (strncmp(argv[i], "-queuedseed=", 12) == 0) {
+      g_queued = atoi(argv[i] + 12);
+      g_queuedSeed = true;
+    } else if (strcmp(argv[i], "-seeds") == 0)
+      g_seeds = true;
+    else if (strncmp(argv[i], "-waitexit=", 10) == 0)
       g_waitExit = atoi(argv[i] + 10);
     else if (strcmp(argv[i], "-waitonly") == 0)
       g_waitOnly = true;
