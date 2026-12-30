@@ -93,6 +93,14 @@ using Groups = std::array<std::vector<QueuePollHandlerFn>, SCHED_TABLE_SIZE>;
 
 void add_handler(QueuePollHandlerFn fn, unsigned period, unsigned phase = 0);
 
+// The start function of this PE has returned (true), or is about to run again
+// after a rescale (false), which also removes the PE's poll source.
+void CmiPollSourceStart(bool started);
+
+// Allocates this PE's slot table. Once per PE, before add_list_of_handlers.
+void init_slot_table();
+
+// Fills this PE's slot table, replacing what it held.
 // Add multiple handlers at once
 // pairs of poll handlers and relative frequencies (will be normalized regardless of actual value)
 // (frequency/total)*SCHED_TABLE_SIZE
