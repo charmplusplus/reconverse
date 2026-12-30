@@ -19,6 +19,12 @@ void CldSwitchHandler(char *, int);
 // CldModuleInit calls it first.
 void CldModuleGeneralInit(char **);
 
+// Places a seed on a random PE (in a random process), in its scheduler's queues.
+void CldPlaceRandom(void *msg, int infofn);
+void CldPlaceNodeRandom(void *msg, int infofn);
+// Whether the message asks for a queueing strategy with priorities.
+bool CldHasPriority(void *msg, int infofn);
+
 // ---------------------------------------------------------------------------
 // What a strategy (cldb.<strategy>.cpp) provides, besides CldGetStrategy.
 // cldb.cpp has the CldEnqueue family for messages with a given destination.

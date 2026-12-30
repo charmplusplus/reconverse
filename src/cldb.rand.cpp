@@ -7,22 +7,8 @@
 
 const char *CldGetStrategy(void) { return "rand"; }
 
-void CldPlaceSeed(void *msg, int infofn) {
-  int pe = (((CrnRand() + CmiMyPe()) & 0x7FFFFFFF) % CmiNumPes());
-  if (CmiNodeOf(pe) == CmiMyNode()) {
-    CldNodeEnqueue(CmiMyNode(), msg, infofn);
-    return;
-  }
-  CldRelocatedMessages++;
-  CldEnqueue(pe, msg, infofn);
-}
-
-void CldPlaceNodeSeed(void *msg, int infofn) {
-  int node = (((CrnRand() + CmiMyNode()) & 0x7FFFFFFF) % CmiNumNodes());
-  if (node != CmiMyNode())
-    CldRelocatedMessages++;
-  CldNodeEnqueue(node, msg, infofn);
-}
+void CldPlaceSeed(void *msg, int infofn) { CldPlaceRandom(msg, infofn); }
+void CldPlaceNodeSeed(void *msg, int infofn) { CldPlaceNodeRandom(msg, infofn); }
 
 void CldModuleInit(char **argv) { CldModuleGeneralInit(argv); }
 

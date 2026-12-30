@@ -19,6 +19,12 @@ add_test(NAME seed_waves-randomized COMMAND seed_waves 0 200 +pe 4 +randomized_m
 add_test(NAME seed_waves-flat COMMAND seed_waves 400 5 3000 +pe 4)
 add_test(NAME seed_waves-flat-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_waves> 400 5 3000 +pe 4)
 
+add_reconverse_executable(seed_priority seed_priority.cpp)
+add_test(NAME seed_priority-onepe COMMAND seed_priority +pe 1)
+add_test(NAME seed_priority-onepe-old COMMAND seed_priority +pe 1 +old-scheduler)
+add_test(NAME seed_priority COMMAND seed_priority +pe 4)
+add_test(NAME seed_priority-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_priority> +pe 4)
+
 add_executable(seed_graph seed_graph.cpp)
 target_compile_features(seed_graph PRIVATE cxx_std_17)
 target_include_directories(seed_graph PRIVATE ${PROJECT_SOURCE_DIR}/src)

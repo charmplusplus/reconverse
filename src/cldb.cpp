@@ -230,6 +230,33 @@ void CldNodeEnqueue(int node, void *msg, int infofn) {
   }
 }
 
+// Random placement. A seed that falls in this process goes to its node queue,
+// one for another PE to that PE's scheduler queue; both keep priorities.
+void CldPlaceRandom(void *msg, int infofn) {
+  int pe = (((CrnRand() + CmiMyPe()) & 0x7FFFFFFF) % CmiNumPes());
+  if (CmiNodeOf(pe) == CmiMyNode()) {
+    CldNodeEnqueue(CmiMyNode(), msg, infofn);
+    return;
+  }
+  CldRelocatedMessages++;
+  CldEnqueue(pe, msg, infofn);
+}
+
+void CldPlaceNodeRandom(void *msg, int infofn) {
+  int node = (((CrnRand() + CmiMyNode()) & 0x7FFFFFFF) % CmiNumNodes());
+  if (node != CmiMyNode())
+    CldRelocatedMessages++;
+  CldNodeEnqueue(node, msg, infofn);
+}
+
+bool CldHasPriority(void *msg, int infofn) {
+  int len, queueing, priobits;
+  unsigned int *prioptr;
+  CldPackFn pfn;
+  ((CldInfoFn)CmiHandlerToFunction(infofn))(msg, &pfn, &len, &queueing, &priobits, &prioptr);
+  return queueing != CQS_QUEUEING_FIFO && queueing != CQS_QUEUEING_LIFO;
+}
+
 void CldModuleGeneralInit(char **argv) {
   CpvInitialize(int, CldHandlerIndex);
   CpvAccess(CldHandlerIndex) = CmiRegisterHandler((CmiHandler)CldHandler);

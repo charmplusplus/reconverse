@@ -22,8 +22,8 @@
 // ordinary message whose handler runs on this PE. There are no locks.
 //
 // The schedulers call CldTakeSeed (cldb.h), which checks the balance and then
-// returns the newest seed. No priorities yet: seeds are taken in deque order
-// whatever their priority.
+// returns the newest seed. The deque has no priorities, so a seed that has one
+// does not enter it: it is placed at random, as in cldb.rand.cpp.
 //
 // Options: see parseOptions. Design notes: doc/internals/seed-balancing.md.
 
@@ -465,13 +465,23 @@ static void CldSeedBatchHandler(void *vmsg) {
 }
 
 void CldPlaceSeed(void *msg, int infofn) {
+  // the scheduler's queues keep priorities, the deque does not
+  if (CldHasPriority(msg, infofn)) {
+    CldPlaceRandom(msg, infofn);
+    return;
+  }
   CmiSetInfo(msg, infofn);
   pushSeed(static_cast<char *>(msg), true);
   ++statSeedsLocal;
 }
 
 // Any PE of any process will do, so also any PE.
-void CldPlaceNodeSeed(void *msg, int infofn) { CldPlaceSeed(msg, infofn); }
+void CldPlaceNodeSeed(void *msg, int infofn) {
+  if (CldHasPriority(msg, infofn))
+    CldPlaceNodeRandom(msg, infofn);
+  else
+    CldPlaceSeed(msg, infofn);
+}
 
 // ---------------------------------------------------------------------------
 // Init / exit

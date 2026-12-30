@@ -70,7 +70,7 @@ jobs:
                 -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
                 -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
                 .
-            cmake --build build-seedlb --target cld_test seed_tree seed_waves seed_graph
+            cmake --build build-seedlb --target cld_test seed_tree seed_waves seed_priority seed_graph
             ctest --test-dir build-seedlb --extra-verbose --timeout 60 -R '^(cld|seed_)'
 
       # Regions and counters without error checking: the tests of early

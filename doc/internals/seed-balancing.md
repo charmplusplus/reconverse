@@ -5,7 +5,7 @@ A *seed* is a message that may run on any PE: one enqueued with `CldEnqueue(CLD_
 The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB=<name>`, which compiles `src/cldb.<name>.cpp`:
 
 - `neighborhood` (default): seeds stay where they are created until a neighbor needs work. Most of this chapter describes it.
-- `rand`: each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue. It was slower than `neighborhood` in all the measurements below.
+- `rand`: each seed goes to a random PE when it is created; one that falls in the same process goes to the process's node queue. It was slower than `neighborhood` in all the measurements below, which have several processes. In one process it can be faster, because all PEs take from one queue: `seedLoop 3 50000` on 4 PEs took 0.15 s, the ideal, against 0.20.
 
 `CldGetStrategy()` returns the name. Messages with a given destination do not depend on the strategy: `src/cldb.cpp` handles them.
 
@@ -28,6 +28,8 @@ The strategy is chosen when reconverse is configured, with `-DRECONVERSE_SEED_LB
 With many processes most of those neighbors are in other processes. So, if there is more than one process, a PE has more neighbors in its own: its row of a second graph, of degree `+cldLocalC`, over the PEs of the process. After a rescale the graphs are generated again for the new number of PEs.
 
 **Deque.** Each PE has a deque of seeds that only it touches. A new seed is pushed at the back, and the PE runs from the back, so it walks a divide-and-conquer tree depth first and holds a number of seeds proportional to the depth. It exports from the front, where the oldest seeds, the largest subtrees, are. Seeds that arrive from neighbors are pushed at the front: the PE first finishes the subtree it is in. At the back, each arrival would leave another unfinished subtree waiting, and the deque would grow with the number of arrivals.
+
+**Priorities.** The deque has none. So a seed whose message asks for a queueing strategy with priorities (anything but FIFO and LIFO) does not enter it: it is placed as `rand` places every seed, in the queues of the scheduler, which keep priorities (`CldPlaceRandom` in `cldb.cpp`). In the own process that is the node queue, so its PEs run such seeds nearly in order. There is no order between processes. Bit-vector priorities have no effect with either strategy: the scheduler queues do not support them yet (#431).
 
 **Load.** The load of a PE is the number of seeds in its deque plus the number of messages in its own scheduler queue (`CsdSchedQueue`). The messages cannot move, but a PE that has many should not be sent more seeds. So a chare that sends itself a message to do its work still counts after its constructor has run. Messages count from the first seed on a PE until 256 balance checks have seen the queue length change while the PE had no seed, which under the default scheduler can take a few thousand messages. Then the PE goes quiet: it keeps the last length until its queue is empty, and then counts 0 until it has a seed again. (Under `+old-scheduler` it does not go quiet, but a PE without seeds checks its balance there only when its queue is empty.) A program that creates no seeds therefore sends no status messages.
 
@@ -99,7 +101,8 @@ A program without seeds pays nothing that shows: `pingpong` between two nodes, o
 
 ## Limits of the neighborhood strategy
 
-- Priorities are ignored: a PE takes its seeds in deque order.
+- Seeds with priorities are placed at random and not balanced (see above). A PE takes its other seeds in deque order, the newest first, also those with FIFO queueing.
+- Every PE builds the graph at start-up, also in a program without seeds. For 500,000 PEs Ritvik Rao measured 40 MB per PE for that moment, and 0.3 s.
 - The load counts messages, not their cost, and only those in the PE's own scheduler queue. Expedited messages from other PEs, node-level messages and work outside the scheduler do not count. Under `+randomized_msgq` almost none count, because that scheduler takes them all out of the queue at once.
 - A PE that had no seed since its queue was last empty reports 0, although it may have messages. If a neighbor then creates seeds, the PE is sent some, counts its messages, and sends the seeds back: one extra round trip.
 - A quiet PE whose queue gets shorter, but not empty, still looks as busy as before.
@@ -112,4 +115,4 @@ A program without seeds pays nothing that shows: `pingpong` between two nodes, o
 - Under `+old-scheduler`, seeds run only when the PE's other queues and the process's node queues are empty. They move then, and when a status or a batch arrives at a PE with messages.
 - Under the default scheduler, a PE that always has other messages runs seeds only in the iterations that reach a seed slot first, which is at least 7 of 64 with the default weights. The slots of a source are next to each other in the table, so these turns come together. This also holds for a stream of node-level messages that arrives from the network; `CldSeedCount()` helps only against one that is already queued.
 - Under `+randomized_msgq`, a seed that a PE has taken into its pool no longer counts as load and cannot move. Use that option to test, not to time.
-- Every PE is a vertex of its own, and each builds the whole graph at start-up.
+- Every PE is a vertex of its own.
