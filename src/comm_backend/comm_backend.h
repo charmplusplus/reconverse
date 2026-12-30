@@ -1,6 +1,7 @@
 #ifndef RECONVERSE_COMM_BACKEND_H
 #define RECONVERSE_COMM_BACKEND_H
 
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 
@@ -173,6 +174,38 @@ bool canAllreduce(void);
  * as barrier() does. With no backend it leaves the values as they are.
  */
 void allreduceSumLong(long *inout, int n);
+/**
+ * @brief Whether reconfigure is available: the backend can replace the set of
+ * processes it reaches. False with no backend (one process).
+ */
+bool canReconfigure(void);
+/**
+ * @brief Change the set of processes. Every current process calls it, on one
+ * thread, with nothing in flight between processes. survivors[i] is the
+ * current node id of the process that becomes node i; newNodeId is this
+ * process's index there, or -1 if it leaves. A process that stays returns when
+ * every process that stays has the new set, with getMyNodeId and getNumNodes
+ * updated. One that leaves must communicate no more and must call exitThread
+ * and exit, which then does not wait for the others. newcomers has the
+ * networkAddress of each process that takes a number after the survivors', the
+ * same on every process. quiet, if not null, is called when nothing of the old
+ * set is in flight here, with the addresses of all processes of the new set in
+ * order; the newcomers then call join.
+ */
+typedef void (*QuietFn)(const std::vector<char> &table);
+void reconfigure(const std::vector<int> &survivors, int newNodeId,
+                 const std::vector<std::vector<char>> &newcomers,
+                 QuietFn quiet);
+/**
+ * @brief This process's network address, for reconfigure and join in another
+ * job. Its size is the same on every process.
+ */
+std::vector<char> networkAddress(void);
+/**
+ * @brief Make this process, a job of its own, node nodeId of a job of numNodes
+ * processes whose addresses are in table. The others are in reconfigure.
+ */
+void join(const std::vector<char> &table, int numNodes, int nodeId);
 /**
  * @brief Register a memory region
  */

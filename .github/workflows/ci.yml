@@ -52,6 +52,8 @@ jobs:
                 -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
                 -DCMK_TASKQUEUE=ON \
                 .
+            # the ordinary build keeps the pinned LCI, which has no reconfigure_peers
+            grep -x 'RECONVERSE_LCI_RECONFIGURE:INTERNAL=OFF' build/CMakeCache.txt
             cmake --build build --target all
             ctest --test-dir build --extra-verbose --timeout 60
 
@@ -151,14 +153,35 @@ jobs:
                 -DCMK_TASKQUEUE=ON \
                 -DRECONVERSE_SHRINK_EXPAND=ON \
                 .
+            # with the LCI that can change the set of processes
+            grep -x 'RECONVERSE_LCI_RECONFIGURE:INTERNAL=ON' build-rescale/CMakeCache.txt
             cmake --build build-rescale --target all
-            r='rescale_noop|^startup|^args|runtime_modes|^exit_|^abort_|^broadcast|^within-node-bcast|^reduction'
+            r='rescale_noop|^rescale_shrink|^rescale_expand|^startup|^args|runtime_modes|^exit_|^abort_|^broadcast|^within-node-bcast|^reduction'
             r+='|^physical_nodes|^partitions|^ipc|^persistent|^region_counter_mixed|^megarecon|^ccs|^interop_flush'
             if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
               ctest --test-dir build-rescale --extra-verbose --timeout 120 -R "$r"
             else
               ctest --test-dir build-rescale --extra-verbose --timeout 120
             fi
+
+      # The same option with the LCI of the other builds, which cannot change
+      # the set of processes: a request to do so is refused.
+      - name: RECONVERSE_SHRINK_EXPAND=ON with an LCI that cannot change the processes
+        shell: bash
+        run: |
+            cmake \
+                -Bbuild-rescale-plain \
+                -GNinja \
+                -DCMAKE_BUILD_TYPE=Debug \
+                -DRECONVERSE_AUTOFETCH_LCI2=ON \
+                -DRECONVERSE_RESCALE_LCI2_TAG= \
+                -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
+                -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
+                -DRECONVERSE_SHRINK_EXPAND=ON \
+                .
+            grep -x 'RECONVERSE_LCI_RECONFIGURE:INTERNAL=OFF' build-rescale-plain/CMakeCache.txt
+            cmake --build build-rescale-plain --target rescale_shrink
+            ctest --test-dir build-rescale-plain --extra-verbose --no-tests=error --timeout 60 -R '^rescale_shrink-refuse'
 
   build-and-test-lcw:
     runs-on: ubuntu-latest
