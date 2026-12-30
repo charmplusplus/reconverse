@@ -1447,6 +1447,7 @@ void CommBackendLCI::allreduceSumLong(long *inout, int n) {
   lci::free_comp(&comp);
 }
 
+#if RECONVERSE_LCI_RECONFIGURE
 bool CommBackendLCI::canReconfigure(void) {
   for (auto &d : m_devices)
     if (!lci::supports_reconfigure_peers(d)) return false;
@@ -1558,6 +1559,7 @@ void CommBackendLCI::meetNewPeers() {
   exchange(0, me, n - 1 - me, 60000);
   exchange(me + 1, n, me, 60001);
 }
+#endif  // RECONVERSE_LCI_RECONFIGURE
 
 // Registers nothing yet: getDeviceMR registers on a device when a transfer
 // first needs it, and getRMR does for the device it exports.

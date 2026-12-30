@@ -317,7 +317,8 @@ const char *CmiRescaleMembershipRefusal(void) {
            "only with +coordinator";
   if (!comm_backend::canReconfigure())
     return "the communication backend cannot change the set of processes: run "
-           "with LCI over libfabric (LCI_ATTR_BACKEND=ofi)";
+           "with LCI over libfabric (LCI_ATTR_BACKEND=ofi), in a build with the "
+           "LCI that RECONVERSE_SHRINK_EXPAND fetches";
   return nullptr;
 }
 
