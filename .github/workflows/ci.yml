@@ -2,9 +2,9 @@ name: Reconverse CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "next" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "next" ]
 
 # The three "Build and Test" jobs run at the same time; each makes its own
 # builds. RECONVERSE_SHRINK_EXPAND is a compile-time option that changes
@@ -56,6 +56,22 @@ jobs:
             grep -x 'RECONVERSE_LCI_RECONFIGURE:INTERNAL=OFF' build/CMakeCache.txt
             cmake --build build --target all
             ctest --test-dir build --extra-verbose --timeout 60
+
+      # neighborhood, the default strategy, is tested above
+      - name: Random seed balancer
+        shell: bash
+        run: |
+            cmake \
+                -Bbuild-seedlb \
+                -GNinja \
+                -DCMAKE_BUILD_TYPE=Debug \
+                -DRECONVERSE_SEED_LB=rand \
+                -DRECONVERSE_AUTOFETCH_LCI2=ON \
+                -DRECONVERSE_TEST_LAUNCHER="mpirun;--oversubscribe" \
+                -DLCT_PMI_BACKEND_ENABLE_MPI=ON \
+                .
+            cmake --build build-seedlb --target cld_test seed_tree seed_waves seed_priority seed_graph
+            ctest --test-dir build-seedlb --extra-verbose --timeout 60 -R '^(cld|seed_)'
 
       # Regions and counters without error checking: the tests of early
       # contributions racing the re-arm, which error-checking builds abort
@@ -157,7 +173,7 @@ jobs:
             grep -x 'RECONVERSE_LCI_RECONFIGURE:INTERNAL=ON' build-rescale/CMakeCache.txt
             cmake --build build-rescale --target all
             r='rescale_noop|^rescale_shrink|^rescale_expand|^startup|^args|runtime_modes|^exit_|^abort_|^broadcast|^within-node-bcast|^reduction'
-            r+='|^physical_nodes|^partitions|^ipc|^persistent|^region_counter_mixed|^megarecon|^ccs|^interop_flush'
+            r+='|^physical_nodes|^partitions|^ipc|^persistent|^region_counter_mixed|^megarecon|^ccs|^interop_flush|^cld|^seed_'
             if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
               ctest --test-dir build-rescale --extra-verbose --timeout 120 -R "$r"
             else

@@ -12,6 +12,7 @@
 // take was written out in its body.
 
 #include "scheduler.h"
+#include "cldb.h"
 #if CMK_TASKQUEUE
 #include "taskqueue.h"
 CpvExtern(TaskQueue, CsdTaskQueue);
@@ -113,5 +114,8 @@ inline void *CmiTakeThreadPrioQueue() {
 // this PE's work-stealing task queue
 inline void *CmiTakeTaskQueue() { return TaskQueuePopLocal(); }
 #endif
+
+// The seed balancer's queue is one more source; its take is CldTakeSeed
+// (cldb.h), defined by the strategy.
 
 #endif
