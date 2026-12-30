@@ -231,7 +231,9 @@ void CldNodeEnqueue(int node, void *msg, int infofn) {
 }
 
 // Random placement. A seed that falls in this process goes to its node queue,
-// one for another PE to that PE's scheduler queue; both keep priorities.
+// one for another PE to that PE's scheduler queue; both keep priorities. (A
+// seed of CldPlaceNodeRandom loses its priority if it goes to another process:
+// see CldNodeHandler.)
 void CldPlaceRandom(void *msg, int infofn) {
   int pe = (((CrnRand() + CmiMyPe()) & 0x7FFFFFFF) % CmiNumPes());
   if (CmiNodeOf(pe) == CmiMyNode()) {

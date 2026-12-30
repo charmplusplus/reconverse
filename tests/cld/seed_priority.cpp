@@ -2,8 +2,11 @@
 // N seeds with integer priorities (IFIFO), N with long ones (LFIFO) and N
 // without, in a mixed order, before any runs. Each must run once. On one
 // PE each kind with priorities must run in its order; with more PEs each PE
-// takes from several queues, so only a single PE's order is certain.
+// takes from several queues, so only a single PE's order is certain. The
+// balancer's own queue, which has no priorities, must get only those without.
 #include "converse.h"
+#include "cldb.h"
+#include <cstring>
 #include <vector>
 
 static const int N = 100;
@@ -92,6 +95,10 @@ static void start(int, char **) {
     else
       CldNodeEnqueue(CLD_ANYWHERE, m, CpvAccess(infoIdx));
   }
+  const int queued = strcmp(CldGetStrategy(), "rand") ? N : 0;
+  if (CldSeedCount() != queued)
+    CmiAbort("seed_priority: %d seeds in the balancer's queue, not %d\n",
+             CldSeedCount(), queued);
 }
 
 int main(int argc, char **argv) {

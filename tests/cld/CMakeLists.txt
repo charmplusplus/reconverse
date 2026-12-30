@@ -20,6 +20,7 @@ add_test(NAME seed_waves-flat COMMAND seed_waves 400 5 3000 +pe 4)
 add_test(NAME seed_waves-flat-multinode COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:seed_waves> 400 5 3000 +pe 4)
 
 add_reconverse_executable(seed_priority seed_priority.cpp)
+target_include_directories(seed_priority PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME seed_priority-onepe COMMAND seed_priority +pe 1)
 add_test(NAME seed_priority-onepe-old COMMAND seed_priority +pe 1 +old-scheduler)
 add_test(NAME seed_priority COMMAND seed_priority +pe 4)
