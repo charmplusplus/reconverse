@@ -493,8 +493,11 @@ static void joinJob() {
   std::vector<char> table;
   std::string why;
   int node = -1, numNodes = 0, got = -1;
+  // a handler that runs here can register others, which the job does not have
+  while (CmiRescaleNonemptyQueues() != 0) CsdSchedulePoll();
   if (rescale_join::registerNewcomer(g_coordinator,
-                                     CmiRescaleStartupHandlerCount(),
+                                     CmiRescaleStartupHandlerCount() +
+                                         CmiRescaleLateHandlerCount(),
                                      comm_backend::networkAddress(), &why)) {
     why = "the job has ended, or the coordinator has gone";
     while ((got = rescale_join::pollAdmitted(&node, &numNodes, &table)) == 0) {

@@ -5,8 +5,8 @@
 # kills the coordinator before the first step; with "stopped" it
 # stops it, so that nothing answers and the job must abort; with "gonejoin" the
 # joining process is started first, and process 0 kills it before the rescale;
-# with "refused" it is started first with one handler more, and the job waits for
-# its end.
+# with "refused" it is started first with the option of an 8th argument, by default
+# -morehandlers, for which it is refused, and the job waits for its end.
 procs=$1 joining=$2 launcher=$3 prog=$4 steps=$5 coord=$6
 CHARM_COORDINATOR_TOKEN=test-$$; export CHARM_COORDINATOR_TOKEN
 dir=$(mktemp -d) || exit 1
@@ -28,7 +28,7 @@ gonejoin)
   at="$at -killjoin=$!"
   joining=0 ;;
 refused)
-  $prog $steps -morehandlers $at +newcomer +pe 1 &
+  $prog $steps ${8:--morehandlers} $at +newcomer +pe 1 &
   at="$at -waitexit=$!"
   joining=0 ;;
 esac

@@ -25,6 +25,8 @@
 // the rescale point, aborts.
 // -startrequest: the first pass's start function makes a request that adds a
 // process; the first step replaces it.
+// -joinhandler: a process that joins sends itself a message whose handler
+// registers one, so that the process cannot join.
 // -nowait: requests a step without waiting for the processes that it takes in.
 // -askanyway: requests a removal although it is refused, which aborts.
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
@@ -78,6 +80,7 @@ bool g_waitOnly = false;               // -waitonly
 bool g_noWait = false;                 // -nowait
 std::string g_lateHandler;             // -latehandler=
 bool g_startRequest = false;           // -startrequest
+bool g_joinHandler = false;            // -joinhandler
 bool g_moreHandlers = false;           // -morehandlers
 int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
@@ -282,6 +285,11 @@ void armHandler(void *v) {
   die("the rescale point was postponed", 0, 0);
 }
 
+void registerHandler(void *v) {
+  CmiFree(v);
+  CmiRegisterHandler(queuedHandler);
+}
+
 void start(int, char **argv) {
   CmiInitCPUAffinity(argv);
   CmiInitCPUTopology(argv);
@@ -294,8 +302,12 @@ void start(int, char **argv) {
   armH = CmiRegisterHandler(armHandler);
   waitH = CmiRegisterHandler(waitHandler);
   queuedH = CmiRegisterHandler(queuedHandler);
+  const int registerH = CmiRegisterHandler(registerHandler);
   if (g_moreHandlers) CmiRegisterHandler(queuedHandler);
-  if (CmiRescaleJoining()) return;
+  if (CmiRescaleJoining()) {
+    if (g_joinHandler) sendEmpty(CmiMyPe(), registerH);
+    return;
+  }
   const int pass = CmiRescalePass();
   if (g_lateHandler == "start" && pass == 1) CmiRegisterHandler(queuedHandler);
   if (g_startRequest && pass == 0)
@@ -408,6 +420,8 @@ int main(int argc, char **argv) {
       g_lateHandler = argv[i] + 13;
     else if (strcmp(argv[i], "-startrequest") == 0)
       g_startRequest = true;
+    else if (strcmp(argv[i], "-joinhandler") == 0)
+      g_joinHandler = true;
     else if (strcmp(argv[i], "-askanyway") == 0)
       g_askAnyway = true;
     else if (strcmp(argv[i], "-distinct") == 0)

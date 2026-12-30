@@ -106,6 +106,14 @@ if(TARGET rescale_shrink AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-refused-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # the handler is registered while the process waits
+  add_test(NAME rescale_expand-refusedlate-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1"
+                   $<TARGET_FILE:charm_coordinator> refused -joinhandler)
+  set_tests_properties(rescale_expand-refusedlate-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # A handler that a process that joins lacks: a request that only removes
   # processes is carried out, one that adds some aborts, or its rescale point
   foreach(_when handler start point)
