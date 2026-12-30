@@ -407,12 +407,13 @@ void ConverseInitRescalable(int argc, char **argv, CmiStartFn fn);
    point is also postponed while a scheduler queue holds a message. */
 void CmiRescaleRequest(const char *availVector, int numOldNodes,
                        int targetNumNodes);
-/* NULL when a rescale may remove or add processes; otherwise why it cannot (not to be
+/* NULL when a rescale may remove processes; otherwise why it cannot (not to be
    freed). */
 const char *CmiRescaleMembershipRefusal(void);
 /* The same for a rescale that adds processes. Also refused: a job started
    without +coordinator, and one where this PE has registered a handler that the
-   first pass's start function did not, which a process that joins lacks. */
+   first pass's start function did not, which a process that joins lacks. The
+   rescale point aborts if one has been registered since the request. */
 const char *CmiRescaleJoinRefusal(void);
 /* On and after a survivor pass: whether the last rescale changed the set of
    processes, and the current number of the process that was oldNode before it

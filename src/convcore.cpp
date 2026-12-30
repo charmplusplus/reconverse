@@ -1871,8 +1871,10 @@ int CmiRescaleStartupHandlerCount(void) {
 }
 
 int CmiRescaleLateHandlerCount(void) {
-  return (int)CmiGetHandlerTable()->size() -
-         Cmi_handlerStartupCount[CmiMyRank()];
+  const int rank = CmiMyRank();
+  // in the first pass's start function: every registration so far is its own
+  if (!_Cmi_startFnReturned && Cmi_handlerReplayNext[rank] < 0) return 0;
+  return (int)CmiGetHandlerTable()->size() - Cmi_handlerStartupCount[rank];
 }
 #endif
 
