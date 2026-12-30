@@ -225,7 +225,7 @@ void seedDoneHandler(void *v) {
   if (ran < seedsPerPe() * CmiNumPes()) return;
   for (int pe = 0; pe < CmiNumPes(); pe++)
     if (g_ranOn[pe] == 0) die("no seed ran on PE, in wave", pe, g_wave);
-  // until every PE has told that its seeds have run
+  // a margin, for the reports that the seeds have run to arrive
   CcdCallFnAfter((CcdVoidFn)waveOver, nullptr, 30);
 }
 

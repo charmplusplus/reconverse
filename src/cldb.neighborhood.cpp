@@ -64,7 +64,7 @@ struct LoadReport {
   int srcPe;
   Load load;
   unsigned int number;
-  int pass; // rescales the sender has been through
+  int pass; // the job's rescale pass (CmiRescalePass) when it was sent
 };
 static thread_local unsigned int lastNumber = 0;           // of this PE's reports
 static thread_local std::vector<unsigned int> nbrReported; // last applied
