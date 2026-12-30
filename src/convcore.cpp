@@ -473,8 +473,12 @@ void converseRunPe(int rank, int everReturn) {
     if (Cmi_usched == 0) {
       CsdScheduler();
     }
-    if (CharmLibInterOperate)
+    if (CharmLibInterOperate) {
+      // Charm++ parses its options in the start function, so the caller of
+      // ConverseInit gets rank 0's argv as it is now.
+      if (rank == 0) for (int i = 0; (Cmi_argv[i] = CmiMyArgv[i]) != nullptr; i++) {}
       return;
+    }
     CmiFreeArgs(CmiMyArgv);
     ConverseExit();
   }
