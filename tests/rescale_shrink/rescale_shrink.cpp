@@ -19,8 +19,12 @@
 // is refused when the job ends.
 // -morehandlers: registers one handler more, so that the process cannot join.
 // -waitexit=<pid>: PE 0 waits for the end of that process before the first step.
-// -latehandler: every PE registers a handler after the start function of the first
-// pass, so a request that adds a process aborts.
+// -latehandler=handler|start|point: every PE registers a handler that a process
+// that joins lacks: before the first request, in the start function of pass 1, or
+// between a request that adds a process and the rescale point. The request, or
+// the rescale point, aborts.
+// -startrequest: the first pass's start function makes a request that adds a
+// process; the first step replaces it.
 // -nowait: requests a step without waiting for the processes that it takes in.
 // -askanyway: requests a removal although it is refused, which aborts.
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
@@ -72,7 +76,8 @@ int g_queued = -1;                     // -queued=<PE>, -queuedtask=<PE>
 bool g_queuedTask = false;             // -queuedtask
 bool g_waitOnly = false;               // -waitonly
 bool g_noWait = false;                 // -nowait
-bool g_lateHandler = false;            // -latehandler
+std::string g_lateHandler;             // -latehandler=
+bool g_startRequest = false;           // -startrequest
 bool g_moreHandlers = false;           // -morehandlers
 int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
@@ -222,7 +227,7 @@ void armHandler(void *v) {
     if (CmiMyPe() == 0) CmiExit(0);
     return;
   }
-  if (g_lateHandler && CmiRescalePass() == 0)
+  if (g_lateHandler == "handler" && CmiRescalePass() == 0)
     CmiRegisterHandler(queuedHandler);
   if (g_killCoord > 0 && CmiMyPe() == 0) {
     kill(g_killCoord, SIGKILL);
@@ -264,6 +269,8 @@ void armHandler(void *v) {
   }
   CmiRescaleRequest(avail.data(), CmiNumPes(),
                     CmiNumPes() - (int)leave.size() + step.join);
+  if (g_lateHandler == "point" && step.join > 0)
+    CmiRegisterHandler(queuedHandler);
   CmiSetRescalePending(1);
   const int postponed = ConverseCleanup();
   if (g_queued >= 0 && postponed == CMI_RESCALE_POSTPONED) {
@@ -290,6 +297,9 @@ void start(int, char **argv) {
   if (g_moreHandlers) CmiRegisterHandler(queuedHandler);
   if (CmiRescaleJoining()) return;
   const int pass = CmiRescalePass();
+  if (g_lateHandler == "start" && pass == 1) CmiRegisterHandler(queuedHandler);
+  if (g_startRequest && pass == 0)
+    CmiRescaleRequest(nullptr, CmiNumPes(), CmiNumPes() + 1);
   if (pass == 0) {
     g_launchPe = CmiMyPe();
     for (int i = 0; i < CmiNumPes(); i++) g_launchOf.push_back(i);
@@ -394,8 +404,10 @@ int main(int argc, char **argv) {
       g_moreHandlers = true;
     else if (strcmp(argv[i], "-nowait") == 0)
       g_noWait = true;
-    else if (strcmp(argv[i], "-latehandler") == 0)
-      g_lateHandler = true;
+    else if (strncmp(argv[i], "-latehandler=", 13) == 0)
+      g_lateHandler = argv[i] + 13;
+    else if (strcmp(argv[i], "-startrequest") == 0)
+      g_startRequest = true;
     else if (strcmp(argv[i], "-askanyway") == 0)
       g_askAnyway = true;
     else if (strcmp(argv[i], "-distinct") == 0)

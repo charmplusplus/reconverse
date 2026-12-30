@@ -546,6 +546,11 @@ int ConverseCleanup(void) {
              "this pass's start function has returned (here from a handler "
              "that CsdSchedulePoll or CsdScheduler ran inside it); reach it "
              "from a handler the scheduler runs after the start function.\n");
+  // again: a handler may have been registered since the request
+  if (g_joining > 0) {
+    const char *why = CmiRescaleJoinRefusal();
+    if (why != nullptr) CmiAbort("ConverseCleanup: %s\n", why);
+  }
 
   const int N = CmiNumNodes();
   const int myNode = CmiMyNode();
