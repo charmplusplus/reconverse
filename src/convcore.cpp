@@ -26,6 +26,11 @@
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
+// Processes with at least this many PEs (+p/+ppn) get the glibc malloc
+// tuning of ConverseInit unless +no_glibc_tuned_malloc is given.
+#ifndef CMI_GLIBC_TUNED_MALLOC_MIN_PES
+#define CMI_GLIBC_TUNED_MALLOC_MIN_PES 8
+#endif
 #ifdef _WIN32
 #include "win32_compat.h"
 #else
@@ -871,11 +876,18 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     return;
   }
 #endif
-  // Opt-in glibc malloc tuning. The flag is parsed on every platform so it
-  // never reaches the application's argv; it has an effect only with glibc.
+  // glibc malloc tuning: on by default for processes of
+  // CMI_GLIBC_TUNED_MALLOC_MIN_PES or more PEs, +glibc_tuned_malloc turns it
+  // on for any process and +no_glibc_tuned_malloc turns it off. The flags
+  // are parsed on every platform so they never reach the application's argv;
+  // they have an effect only with glibc. The PE count is read below, from
+  // +p/+ppn, before any thread starts.
   bool glibcTunedMalloc = CmiGetArgFlagDesc(
       argv, "+glibc_tuned_malloc",
       "raise glibc's mmap/trim/top-pad malloc thresholds (glibc only)");
+  bool glibcUntunedMalloc = CmiGetArgFlagDesc(
+      argv, "+no_glibc_tuned_malloc",
+      "keep glibc's default malloc thresholds (glibc only)");
   // ++quiet suppresses CmiPrintf output and the Charm++ startup banners
   // (charm reads quietModeRequested). The flag is removed from argv here so
   // it never reaches the application.
@@ -883,13 +895,32 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     quietModeRequested = quietMode = 1;
   // Stack traces on fatal signals (see backtrace.cpp); +truecrash opts out.
   CmiInitCrashHandlers(argv);
+  // Run size options. Exactly one of these may be given:
+  //   +pe <N>  : total number of PEs across all processes
+  //   +ppn <N> : number of PEs per process
+  //   +p <N>   : same as +ppn, kept for backward compatibility with Converse
+  // If none is given, we default to one PE per process.
+  int totalPes = 0;      // value of +pe
+  int pesPerProcess = 0; // value of +ppn or +p
+  int plusPeSet = CmiGetArgInt(argv, "+pe", &totalPes);
+  int plusPSet = CmiGetArgInt(argv, "+p", &pesPerProcess);
+  int plusPPNSet = CmiGetArgInt(argv, "+ppn", &pesPerProcess);
 #if defined(__GLIBC__)
   // Keep glibc freed memory inside the process to avoid serialization
-  // on the process memory-map lock
+  // on the process memory-map lock, and the refaulting of returned memory.
+  // Messages are allocated on one PE and freed on another; with glibc's
+  // default, dynamic thresholds whether a large message is mmapped, or a heap
+  // top trimmed, depends on the largest block the process happened to free
+  // so far. A NAMD run with Colvars (0.9 MB broadcast to 71 PEs per step)
+  // trimmed and refaulted a heap every step: 2.2 ms per step more than
+  // Charm++ 8.1.3 on 72 Grace cores, whose start-up happened to free a 6 MB
+  // block.
   // 0: not requested, 1: applied, 2: skipped (GLIBC_TUNABLES sets malloc
   // tunables), 3: a mallopt call failed.
   int glibcMallocTuning = 0;
-  if (glibcTunedMalloc) {
+  if (!glibcUntunedMalloc &&
+      (glibcTunedMalloc || ((plusPPNSet || plusPSet) &&
+                            pesPerProcess >= CMI_GLIBC_TUNED_MALLOC_MIN_PES))) {
     const char *tunables = getenv("GLIBC_TUNABLES");
     if (tunables && strstr(tunables, "glibc.malloc."))
       glibcMallocTuning = 2;
@@ -902,18 +933,8 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   }
 #else
   (void)glibcTunedMalloc;
+  (void)glibcUntunedMalloc;
 #endif
-
-  // Run size options. Exactly one of these may be given:
-  //   +pe <N>  : total number of PEs across all processes
-  //   +ppn <N> : number of PEs per process
-  //   +p <N>   : same as +ppn, kept for backward compatibility with Converse
-  // If none is given, we default to one PE per process.
-  int totalPes = 0;      // value of +pe
-  int pesPerProcess = 0; // value of +ppn or +p
-  int plusPeSet = CmiGetArgInt(argv, "+pe", &totalPes);
-  int plusPSet = CmiGetArgInt(argv, "+p", &pesPerProcess);
-  int plusPPNSet = CmiGetArgInt(argv, "+ppn", &pesPerProcess);
   Cmi_argvcopy = CmiCopyArgs(argv); // init for tracing
 
   CmiSaveInitThreadMask();
@@ -1018,11 +1039,11 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
 #endif
 #if defined(__GLIBC__)
     if (glibcMallocTuning == 1)
-      printf("Reconverse> glibc malloc (+glibc_tuned_malloc): mmap threshold "
-             "32 MB, trim 1 GB, top pad 256 MB\n");
+      printf("Reconverse> glibc malloc tuned: mmap threshold 32 MB, trim 1 GB, "
+             "top pad 256 MB (+no_glibc_tuned_malloc: glibc defaults)\n");
     else if (glibcMallocTuning == 2)
       printf("Reconverse> glibc malloc: GLIBC_TUNABLES sets malloc tunables; "
-             "keeping the environment setting, +glibc_tuned_malloc ignored\n");
+             "keeping the environment setting, malloc tuning skipped\n");
     else if (glibcMallocTuning == 3)
       fprintf(stderr, "Reconverse> WARNING: glibc mallopt rejected a malloc "
                       "threshold setting; glibc defaults may be in effect\n");
