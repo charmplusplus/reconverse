@@ -30,6 +30,7 @@
 #ifdef _WIN32
 #include "win32_compat.h"
 #else
+#include "rescale/join.h"
 #include <pthread.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -197,6 +198,7 @@ int backend_poll_thread;
 extern "C" {
 int _Cmi_rescalePass = 0;
 }
+bool _Cmi_rescaleKeepNetwork = false;
 
 #if CMK_SHRINK_EXPAND
 // This run may rescale. Set by ConverseInitRescalable.
@@ -301,6 +303,24 @@ void CmiRescaleAmCounts(long *sent, long *arrived) {
 void CmiRescaleSubtractAmCounts(long sent, long arrived) {
   Cmi_amSent.fetch_sub(sent, std::memory_order_relaxed);
   Cmi_amArrived.fetch_sub(arrived, std::memory_order_relaxed);
+}
+
+int CmiRescaleNonemptyQueues(void) {
+  const int r = CmiMyRank();
+  return (Cmi_queues[r]->empty() ? 0 : 1) +
+         (Cmi_urgentQueues[r]->empty() ? 0 : 1) +
+         (CmiNodeQueue->empty() ? 0 : 1) +
+         (QueueEmpty(CpvAccess(CsdSchedQueue)) ? 0 : 1) +
+         (QueueEmpty(CsvAccess(CsdNodeQueue)) ? 0 : 1)
+#if CMK_TASKQUEUE
+         + (CpvAccess(CsdTaskQueue)->head == CpvAccess(CsdTaskQueue)->tail ? 0 : 1)
+#endif
+      ;
+}
+
+void CmiRescaleSetNodes(int myNode, int numNodes) {
+  Cmi_mynode = myNode;
+  Cmi_numnodes = numNodes;
 }
 #else
 #define CMI_COUNT_AM_SENT() ((void)0)
@@ -431,6 +451,10 @@ void converseRunPe(int rank, int everReturn) {
   * rank 0 calls it from CharmLibExit, joins them, and returns to the user.
   */
 
+  // The caller (initret, interop) gets argv without the options the PEs
+  // consumed. Every rank copied argv before the node barriers above.
+  if (rank == 0) for (int i = 0; (Cmi_argv[i] = CmiMyArgv[i]) != nullptr; i++) {}
+
   if(!everReturn)
   {
 #if CMK_SHRINK_EXPAND
@@ -442,6 +466,7 @@ void converseRunPe(int rank, int everReturn) {
     if (_Cmi_rescalable) {
       _Cmi_startFnReturned = true;
       CmiHandlerCheckStartupReplay();
+      CmiRescaleStarted();
     }
 #endif
     if (Cmi_usched == 0) {
@@ -475,6 +500,9 @@ static void CmiNodeTeardown(const char *caller) {
   static std::atomic<int> arrived{0};
 #if CMI_MSG_FREE_CHECKS
   CmiFreedRingDrain();
+#endif
+#if CMK_SHRINK_EXPAND
+  rescale_join::close();
 #endif
   comm_backend::exitThread();
   int n = std::atomic_fetch_add_explicit(&arrived, 1, std::memory_order_release) + 1;
@@ -616,6 +644,13 @@ void ConverseInteropFinalize() {
   CmiNodeTeardown("ConverseInteropFinalize");
   CmiRestoreTerminateHandler();
 }
+
+#if CMK_SHRINK_EXPAND
+void CmiRescaleLeave(void) {
+  CmiNodeTeardown("CmiRescaleLeave");
+  CmiRestoreTerminateHandler();
+}
+#endif
 
 void StartInteropScheduler();
 
@@ -885,6 +920,9 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   Cmi_argvcopy = CmiCopyArgs(argv); // init for tracing
 
   CmiSaveInitThreadMask();
+#if CMK_SHRINK_EXPAND
+  CmiRescaleJoinOptions(argv);
+#endif
   comm_backend::init(argv);
   CmiRestoreInitThreadMask();
   Cmi_mynode = comm_backend::getMyNodeId();
@@ -1059,6 +1097,21 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
              Cmi_numnodes - 1, Cmi_numnodes == 2 ? "" : "es");
   }
 
+  // Classic Converse options with nothing to act on here. They are removed, so
+  // that they neither reach the program nor stop it.
+  char *commap = nullptr;
+  bool commapGiven = false, idlepollGiven = false;
+  while (CmiGetArgStringDesc(argv, "+commap", &commap,
+                             "ignored: there are no communication threads"))
+    commapGiven = true;
+  while (CmiGetArgFlagDesc(argv, "+idlepoll", "ignored: idle PEs never sleep"))
+    idlepollGiven = true;
+  if (Cmi_mynode == 0 && commapGiven)
+    printf("Reconverse> +commap ignored: there are no communication threads to "
+           "bind.\n");
+  if (Cmi_mynode == 0 && idlepollGiven)
+    printf("Reconverse> +idlepoll ignored: idle PEs never sleep.\n");
+
   Cmi_argv = argv;
   Cmi_startfn = fn;
   // CharmLibInterOperate is not reset here: CharmBeginInit sets it before
@@ -1167,6 +1220,7 @@ static void converseResumePe(int rank) {
   _Cmi_startFnReturned = false;
   CldRescale();
   CmiNodeBarrier();
+  CmiRescaleBindJoined();
 
   Cmi_startfn(CmiGetArgc(argv), argv);
   _Cmi_startFnReturned = true;
@@ -1185,11 +1239,13 @@ static void ConverseInitSurvivor(CmiStartFn fn) {
   Cmi_npes = Cmi_mynodesize * Cmi_numnodes;
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
   // one partition: a run with several cannot rescale
+  _partitionInfo.partitionSize[0] = Cmi_numnodes;
   _Cmi_numnodes_global = Cmi_numnodes;
   _Cmi_mynode_global = Cmi_mynode;
   _Cmi_numpes_global = Cmi_npes;
   Cmi_nodestartGlobal = _Cmi_mynode_global * Cmi_mynodesize;
   Cmi_startfn = fn;
+  if (_Cmi_rescaleMembershipChanged) CmiRescaleGatherTopology();
   if (Cmi_mynode == 0)
     CmiPrintf("Reconverse> Rescale %d: continuing with %d %s, %d %s\n",
               _Cmi_rescalePass, Cmi_numnodes,
@@ -1835,6 +1891,13 @@ int CmiRescaleStartupHandlerCount(void) {
   // the first pass's start function
   if (!_Cmi_startFnReturned) return (int)CmiGetHandlerTable()->size() - base;
   return Cmi_handlerStartupCount[rank] - base;
+}
+
+int CmiRescaleLateHandlerCount(void) {
+  const int rank = CmiMyRank();
+  // in the first pass's start function: every registration so far is its own
+  if (!_Cmi_startFnReturned && Cmi_handlerReplayNext[rank] < 0) return 0;
+  return (int)CmiGetHandlerTable()->size() - Cmi_handlerStartupCount[rank];
 }
 #endif
 

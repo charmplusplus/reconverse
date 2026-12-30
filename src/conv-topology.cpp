@@ -246,8 +246,8 @@ using namespace CpuTopoDetails;
 
 static std::atomic<bool> cpuTopoSyncHandlerDone{};
 
-// Clears the results of the last gather. Run by rank 0 of each process,
-// between node barriers.
+#if CMK_SHRINK_EXPAND
+// Clears the results of the last gather.
 static void cpuTopoReset()
 {
   topomsg = NULL;
@@ -266,6 +266,7 @@ static void cpuTopoReset()
   done = 0;
   cpuTopoSyncHandlerDone = false;
 }
+#endif
 
 static void cpuTopoSyncWait(std::atomic<bool>& done)
 {
@@ -470,6 +471,15 @@ static void LrtsCpuTopoRegister()
 }
 
 #if CMK_SHRINK_EXPAND
+extern int Cmi_mynode;  // convcore.cpp
+
+// CmiRescaleGatherTopology's table for process i: its host and binding, and 1
+// if it has a table now.
+struct RescaleTopoEntry
+{
+  long ip, binding, have;
+};
+
 // A survivor pass after a no-op rescale: consumes the gather's flags and
 // registers its handlers, and keeps the last gather's answers.
 static void LrtsKeepCpuTopo(char** argv)
@@ -648,9 +658,8 @@ extern "C" void LrtsInitCpuTopo(char** argv)
  * the start of its next one, so no PE can skip a gather its peers are still
  * running: LrtsInitCpuTopo has a node barrier every PE must reach. */
 /* The flag holds the pass of the last first call, plus one. On a survivor
- * pass the first call runs again: after a no-op rescale it keeps the last
- * answers, and after a membership change it gathers again. See
- * doc/internals/rescale.md, "Topology on a no-op rescale". */
+ * pass the first call registers the handlers again and keeps the answers. See
+ * doc/internals/rescale.md, "Topology on a survivor pass". */
 static std::atomic<int> cpuTopoInitDone{0};
 
 void CmiInitCPUTopology(char** argv)
@@ -663,22 +672,54 @@ void CmiInitCPUTopology(char** argv)
     return;
   }
 #if CMK_SHRINK_EXPAND
-  if (seen != 0 && !_Cmi_rescaleMembershipChanged)
+  if (seen != 0)
   {
     LrtsKeepCpuTopo(argv);
     cpuTopoInitDone.store(pass + 1, std::memory_order_release);
     return;
   }
 #endif
-  if (seen != 0)
-  {
-    CmiNodeAllBarrier();
-    if (CmiMyRank() == 0) cpuTopoReset();
-    CmiNodeAllBarrier();
-  }
   LrtsInitCpuTopo(argv);
   cpuTopoInitDone.store(pass + 1, std::memory_order_release);
 }
+
+#if CMK_SHRINK_EXPAND
+// On every process after the set of processes has changed, before the survivor
+// pass: builds the tables again for the new numbers, without the scheduler
+// (one PE per process). If a process had none, no process has one afterwards.
+void CmiRescaleGatherTopology(void)
+{
+  const int n = CmiNumNodes();
+  // CmiMyNode() is the old number until the PE resumes.
+  const int me = Cmi_mynode;
+  const bool had = keptTopoMsg != NULL;
+  std::vector<RescaleTopoEntry> all(n, RescaleTopoEntry{0, 0, 0});
+  if (had)
+  {
+    const skt_ip_t ip = skt_my_ip();
+    RescaleTopoEntry& mine = all[me];
+    memcpy(&mine.ip, &ip, sizeof(ip));
+    mine.binding = (long)CmiStartBindingFingerprint();
+    mine.have = 1;
+  }
+  comm_backend::allreduceSumLong(&all[0].ip, 3 * n);
+  cpuTopoReset();
+  for (const RescaleTopoEntry& e : all)
+    if (e.have == 0) return;
+  nodeTopoMsg* m = (nodeTopoMsg*)CmiAlloc(sizeof(nodeTopoMsg) + 2 * n * sizeof(int));
+  m->nodes = (int*)((char*)m + sizeof(nodeTopoMsg));
+  std::map<long, int> hosts;
+  std::map<std::pair<long, long>, int> bindings;
+  for (int i = 0; i < n; i++)
+  {
+    m->nodes[i] = hosts.emplace(all[i].ip, i).first->second;
+    m->nodes[n + i] =
+        bindings.emplace(std::make_pair(all[i].ip, all[i].binding), i).first->second;
+  }
+  cpuTopo.numPes = n;
+  cpuTopoRecvHandler(m);
+}
+#endif
 
 int CmiCpuTopologyEnabled() { return LrtsCpuTopoEnabled(); }
 int CmiPeOnSamePhysicalNode(int pe1, int pe2) { return LrtsPeOnSameNode(pe1, pe2); }

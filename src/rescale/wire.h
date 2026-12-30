@@ -27,18 +27,6 @@
 namespace cmi {
 namespace coord {
 
-struct Member {
-  uint32_t nodeId = 0;
-  std::string address;  // the communication backend's address, raw bytes
-};
-
-// A committed change, relative to the membership before it.
-struct Delta {
-  uint32_t epoch = 0;
-  std::vector<uint32_t> killedOldIds;  // in the old numbering
-  std::vector<Member> added;           // with their new nodeIds
-};
-
 inline void put_u32(std::vector<uint8_t> &buf, uint32_t v) {
   uint32_t be = htonl(v);
   const uint8_t *p = reinterpret_cast<const uint8_t *>(&be);
@@ -51,25 +39,10 @@ inline void put_bytes(std::vector<uint8_t> &buf, const void *data, uint32_t n) {
   buf.insert(buf.end(), p, p + n);
 }
 
-inline void put_members(std::vector<uint8_t> &buf,
-                        const std::vector<Member> &m) {
-  put_u32(buf, static_cast<uint32_t>(m.size()));
-  for (const auto &x : m) {
-    put_u32(buf, x.nodeId);
-    put_bytes(buf, x.address.data(), static_cast<uint32_t>(x.address.size()));
-  }
-}
-
 inline void put_u32_vec(std::vector<uint8_t> &buf,
                         const std::vector<uint32_t> &v) {
   put_u32(buf, static_cast<uint32_t>(v.size()));
   for (uint32_t x : v) put_u32(buf, x);
-}
-
-inline void put_delta(std::vector<uint8_t> &buf, const Delta &d) {
-  put_u32(buf, d.epoch);
-  put_u32_vec(buf, d.killedOldIds);
-  put_members(buf, d.added);
 }
 
 // Decodes a payload. A read past the end sets ok to false and returns zero or
@@ -115,73 +88,11 @@ class Reader {
     return out;
   }
 
-  std::vector<Member> members() {
-    uint32_t n = u32();
-    std::vector<Member> out;
-    for (uint32_t i = 0; i < n && ok_; ++i) {
-      Member m;
-      m.nodeId = u32();
-      m.address = bytes();
-      out.push_back(std::move(m));
-    }
-    return out;
-  }
-
-  Delta delta() {
-    Delta d;
-    d.epoch = u32();
-    d.killedOldIds = u32_vec();
-    d.added = members();
-    return d;
-  }
-
  private:
   const uint8_t *p_;
   const uint8_t *end_;
   bool ok_ = true;
 };
-
-// The membership after a delta. oldMembers is in old-id order with
-// oldMembers[i].nodeId == i. Survivors are renumbered 0..S-1 in old-id order
-// and the added members follow as S, S+1, ... (the rule the coordinator
-// applies in its COMMIT). Returns false if the delta does not fit oldMembers.
-inline bool apply_member_delta(const std::vector<Member> &oldMembers,
-                               const Delta &d, std::vector<Member> *out) {
-  std::vector<uint8_t> killed(oldMembers.size(), 0);
-  for (uint32_t k : d.killedOldIds) {
-    if (k >= oldMembers.size() || killed[k]) return false;
-    killed[k] = 1;
-  }
-  std::vector<Member> next;
-  next.reserve(oldMembers.size() + d.added.size());
-  uint32_t nextId = 0;
-  for (size_t i = 0; i < oldMembers.size(); ++i) {
-    if (oldMembers[i].nodeId != i) return false;
-    if (!killed[i]) next.push_back({nextId++, oldMembers[i].address});
-  }
-  for (const auto &m : d.added) {
-    if (m.nodeId != nextId++) return false;
-    next.push_back(m);
-  }
-  *out = std::move(next);
-  return true;
-}
-
-// Decodes a Delta payload (n bytes at p, nothing else in it) and applies it
-// to the membership of oldEpoch. Fails unless the payload is well formed, its
-// epoch is oldEpoch + 1 and it fits oldMembers. For a survivor that receives
-// the delta from another process rather than from the coordinator.
-inline bool decode_delta(const uint8_t *p, size_t n, uint32_t oldEpoch,
-                         const std::vector<Member> &oldMembers, Delta *delta,
-                         std::vector<Member> *members) {
-  Reader r(p, n);
-  Delta d = r.delta();
-  if (!r.done() || d.epoch != oldEpoch + 1 ||
-      !apply_member_delta(oldMembers, d, members))
-    return false;
-  *delta = std::move(d);
-  return true;
-}
 
 // Options every coordinator connection gets, on both ends: no Nagle delay
 // (each exchange is a small request and a small reply, which Nagle plus
@@ -300,7 +211,7 @@ inline Frame read_frame(int fd, double timeoutSec = 0,
   uint32_t hdr[2];
   if (!read_exact(fd, hdr, sizeof(hdr), dl, timedOut)) return f;
   uint32_t totalLen = ntohl(hdr[0]);
-  uint32_t type = ntohl(hdr[1]);
+  uint32_t type = ntohl(hdr[1]) ^ (kProtocolVersion << 16);
   if (totalLen < 4 || totalLen - 4 > kMaxFrameBytes) return f;
   f.payload.resize(totalLen - 4);
   if (!f.payload.empty() &&
@@ -318,7 +229,7 @@ inline bool send_frame(int fd, uint32_t type,
   std::vector<uint8_t> buf;
   buf.reserve(kHeaderBytes + payload.size());
   put_u32(buf, static_cast<uint32_t>(4 + payload.size()));
-  put_u32(buf, type);
+  put_u32(buf, type ^ (kProtocolVersion << 16));
   buf.insert(buf.end(), payload.begin(), payload.end());
   return write_all(fd, buf.data(), buf.size());
 }

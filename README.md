@@ -92,7 +92,10 @@ Currently, Reconverse has two communication backends:
   Fetches and builds the pinned LCI commit when no installed LCI is named. `OFF` turns the fetch off: an installed LCI is then looked for wherever CMake looks by default, and without one the LCI backend is left out.
 
 * **`RECONVERSE_AUTOFETCH_LCI2_TAG`** (defaults to the pinned commit hash)
-  The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with.
+  The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with. In a build with `RECONVERSE_SHRINK_EXPAND=ON` the next variable chooses the LCI, unless this one is set to another commit than the pin.
+
+* **`RECONVERSE_RESCALE_LCI2_TAG`** (defaults to a commit of charmplusplus/lci)
+  Only with `RECONVERSE_SHRINK_EXPAND=ON`: the commit fetched from https://github.com/charmplusplus/lci instead of the pin, because removing and adding processes needs LCI functions (`reconfigure_peers`) that uiuc-hpc/lci does not have. It is not used when `RECONVERSE_AUTOFETCH_LCI2_TAG` is set to another commit than the pin. Set it to the empty string to fetch the pin itself. With an LCI without these functions a rescale can keep every process, and a request to change them is refused.
 
 * **`FETCHCONTENT_SOURCE_DIR_LCI`** (not set by default)
   Path to a local LCI source tree, built in place of the fetched one (for working on LCI itself).
@@ -106,7 +109,7 @@ Currently, Reconverse has two communication backends:
 ##### Which LCI is used
 
 Reconverse is tested with one LCI commit, `RECONVERSE_AUTOFETCH_LCI2_TAG` in
-`CMakeLists.txt`, and builds that commit unless told otherwise. In order:
+`CMakeLists.txt` (with `RECONVERSE_SHRINK_EXPAND=ON`, `RECONVERSE_RESCALE_LCI2_TAG`), and builds that commit unless told otherwise. In order:
 
 1. `FETCHCONTENT_SOURCE_DIR_LCI` set: that source tree.
 2. An installed LCI named by `LCI_ROOT` (`-DLCI_ROOT=` or the environment), `-DLCI_DIR=`, or `LCI_DIR` in the environment. Only those locations are searched; if no usable LCI 2 is there, configuring stops with an error.
@@ -974,10 +977,9 @@ Built with `-DRECONVERSE_SHRINK_EXPAND=ON`, a program can rescale its job
 while it runs, without restarting its processes. Every PE leaves the
 scheduler at a moment called the rescale point, and every process then runs
 initialization a second time (the survivor pass). This is the Converse part
-of Charm++'s no-restart shrink/expand. This version carries out only the
-no-op rescale, in which every process stays. Rescales that remove or add
-processes (through `charm_coordinator`) will use the same rescale point. How
-the rescale point works inside is described in
+of Charm++'s no-restart shrink/expand. A rescale keeps every process (the
+no-op), removes some, adds some, or both; removing and adding processes is
+experimental. How the rescale point works inside is described in
 [doc/internals/rescale.md](doc/internals/rescale.md).
 
 ### Starting and rescaling
@@ -989,7 +991,9 @@ refused at startup with exit status 1.
 To rescale:
 
 1. Every process calls `CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes())`
-   and then `CmiSetRescalePending(1)`.
+   for the no-op, or `CmiRescaleRequest(stays, CmiNumNodes(), n)` to remove
+   processes (see [Removing processes](#removing-processes)), with the same
+   arguments everywhere, and then `CmiSetRescalePending(1)`.
 2. Every PE calls `ConverseCleanup()` from a handler on its main thread, not
    from a user-level thread or a Ccd callback (`CcdCallOnCondition`,
    `CcdCallFnAfter`, a periodic one), and only after the current pass's start
@@ -1022,12 +1026,75 @@ destructors do not run, so the handler must not hold, for example, a
    or calls `ConverseCleanup` again at a later point.
 3. It checks the layer above's check, if one is set (see below). If it
    fails, the rescale is postponed in the same way, and the warning names
-   the entry.
-4. It does not return. Every process jumps back into
+   the entry. If processes are to leave, a message in any scheduler queue
+   of the job postpones the rescale too.
+4. It does not return. Every process that stays jumps back into
    `ConverseInitRescalable`, which calls the hook set with
    `CmiSetRescaleResumeHook` and then `ConverseInit` again. PE 0 prints
    `Reconverse> Rescale N: the job was quiet after ...` and
    `Reconverse> Rescale N: continuing with ...`.
+
+### Removing processes
+
+```c
+void CmiRescaleRequest(const char *availVector, int numOldNodes,
+                       int targetNumNodes);
+const char *CmiRescaleMembershipRefusal(void);
+const char *CmiRescaleJoinRefusal(void);
+int CmiRescaleMembershipChanged(void);
+int CmiRescaleNewNode(int oldNode);
+```
+
+`availVector` has one byte per process, nonzero for a process that stays
+(`NULL`: all do), and `targetNumNodes` is the number that stay. Process 0
+must stay. The processes that stay keep their order and are numbered from 0
+without gaps: when 1 of 4 leaves, 2 becomes 1 and 3 becomes 2. After the rescale,
+`CmiRescaleNewNode(old)` gives the new number of the process that was `old`
+(-1 if it left), and `CmiRescaleMembershipChanged()` is nonzero if the last
+rescale removed or added processes.
+
+A process that leaves loses its Converse state and everything the program
+kept in it. `ConverseInitRescalable` returns in it, usually to `main`, which
+ends the process; the exit hook (`CmiSetExitHook`) is not called there. The
+process has left the job and must not call Converse again. In the others
+the PE and process numbers can change, so a program that keeps such numbers
+translates them with `CmiRescaleNewNode`.
+
+A message in a scheduler queue postpones a rescale that removes or adds processes,
+so the program reaches the rescale point when every message has been
+handled.
+
+Processes can also be added. Start `charm_coordinator --port P`
+(it is built with Reconverse), the job with
+`+coordinator <host>:P`, and later, on any host that can reach both, the same
+program with the same options, `+pe 1` and `+newcomer`. The coordinator serves
+one job and keeps running after it ends, so the script that started it must stop
+it. The coordinator and
+all processes need the same `CHARM_COORDINATOR_TOKEN` in their environment. `CmiRescaleWaiting()` on
+process 0 returns how many wait, and a target of the number that stay plus
+`k` takes in `k` of them; they get the last numbers. In a process that is
+to join, the start function runs once before that, with
+`CmiRescaleJoining()` nonzero: it registers its handlers and starts nothing,
+and it runs again when the process has joined. `CmiRescaleKeptNodes()` is
+the number of processes that were in the job before. A process that joins
+applies `+pemap` when it has its PE number. The others keep their CPUs, so
+that CPU can be one that another process holds. With `+setcpuaffinity` alone it
+runs unbound. It ignores `++server` and
+`++server-port`, with a warning: process 0 has the CCS server.
+
+`CmiRescaleMembershipRefusal()` returns `NULL` when the run can remove
+processes, and otherwise the reason: one of `CmiRescaleRefusal()` (below), a
+run of one process, or a communication backend that cannot change the set of
+processes. It needs LCI with its libfabric (OFI) backend, which
+`LCI_ATTR_BACKEND=ofi` selects where LCI's default is another one, and an LCI
+that has `reconfigure_peers`. `CmiRescaleRequest` aborts with this reason, when
+process 0 is to leave, and when the target is below the number that stay.
+`CmiRescaleJoinRefusal()` is the same for a request that adds processes. Its
+further reasons are a job without `+coordinator`, and a handler registered after
+the first pass's start function: a process that joins runs the start function
+only and would give the next handler that number. While
+fewer processes wait to join than the target needs, the rescale point is
+postponed.
 
 ### A check of the layer above
 
@@ -1045,7 +1112,7 @@ Each of the `n` entries is `CMI_RESCALE_POINT_OPEN`, one long that must sum
 to zero over the job (something still open), or `CMI_RESCALE_POINT_PAIR`,
 two longs, "sent" then "done", whose sums over the job must be equal. In
 each flush round of the rescale point, `fn` fills the longs in the order of
-the entries, at most `CMI_RESCALE_POINT_MAX` (8). They are summed in the
+the entries, at most `CMI_RESCALE_POINT_MAX` (16). They are summed in the
 same allreduce as Converse's own counts. If, once the messages are quiet,
 an OPEN sum is not zero or a PAIR's sums differ, `ConverseCleanup` returns
 `CMI_RESCALE_POSTPONED` on every PE, and PE 0 prints
@@ -1095,14 +1162,16 @@ Code above Converse must:
   first pass, up to the end of the start function, or keep them. Each
   registration gets the index it got on the first pass. A different function
   at an index, or fewer registrations by the end of the start function,
-  aborts the run. Later registrations are appended as usual;
+  aborts the run. Later registrations are appended as usual, but no process
+  can join after one;
 - call `CmiNumberHandler` only on an index that `CmiRegisterHandler`
   returned;
 - not register Ccd callbacks again (they are kept);
 - not reach the rescale point while the topology gather of
   `CmiInitCPUTopology`, a one-sided transfer, or a send on a persistent
   channel (`CmiUsePersistentHandle`) is in progress. The rescale point does
-  not detect these. `CmiPersistentHandleCount()` (`persistent.h`) returns
+  not detect these, and when processes leave the data can be lost.
+  `CmiPersistentHandleCount()` (`persistent.h`) returns
   the number of persistent channel ends on the calling PE: its send ends, and
   the receive ends whose buffers it holds (a channel from
   `CmiCreatePersistent` to a PE of the same node has none). Every live
@@ -1161,7 +1230,8 @@ with the same reason when it is not `NULL`.
 with and without a reduction open at the rescale point, with a check of the
 layer above that postpones each rescale twice (`-pointcheck`), with
 survivors that keep their registrations (`-keep`), and checks the refusals
-and `CmiRescaleRefusal()`.
+and `CmiRescaleRefusal()`. `tests/rescale_shrink` removes the last process,
+an interior one, two at once, and one at a time until one is left.
 
 ## Example Steps to Build and Run Reconverse
 
