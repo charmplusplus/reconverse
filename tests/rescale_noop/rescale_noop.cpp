@@ -43,6 +43,9 @@
 //                      second, so every rescale is postponed twice and then
 //                      carried out. Each PE retries from a message to
 //                      itself.
+//   -seeds             PE 0 creates a seed (CLD_ANYWHERE) for every token hop
+//                      it sees. Each seed must run once, on any PE, and at
+//                      least one must wait or travel across a rescale point.
 // Expected to abort, each with its own message (see CMakeLists.txt):
 //   -wrongreg          the survivor pass registers a different first handler
 //   -skipreg           the survivor pass skips its last registration
@@ -109,6 +112,13 @@ struct ProbeMsg {
   int fwd;
 };
 
+struct SeedMsg {
+  CmiMessageHeader header;
+  int pass; // the pass it was created in
+  int tag;  // token * hops + hop
+  int crossed;
+};
+
 struct ArmMsg {
   CmiMessageHeader header;
   int pass; // the pass the rescale ends; the survivor pass is pass + 1
@@ -143,7 +153,7 @@ enum { kHandlers = 8 };
 
 enum Mode { kPlain, kReduce, kPointCheck, kWrongReg, kSkipReg,
             kExitWhilePending, kArmInThread, kArmInCcd, kPointInStart,
-            kLateReg, kExitRace, kKeep };
+            kLateReg, kExitRace, kKeep, kSeeds };
 
 // -keep: the index of the first pass's first registration, -1 otherwise
 int g_keptH = -1;
@@ -193,6 +203,8 @@ struct PeState {
   bool collecting = false;
   int stats = 0;
   int statErrors = 0;
+  std::vector<char> seedRan; // -seeds, per tag
+  long seedsDone = 0, seedsCrossed = 0;
   double statPointMs = 0;
   long sumRuns[kKinds] = {0};
   long sumAfterPoint[kKinds] = {0};
@@ -200,6 +212,7 @@ struct PeState {
 CpvDeclare(PeState *, st);
 
 int tokenH, armH, noteH, collectH, probeH, redResultH, retryH, stopH;
+int seedH, seedDoneH, seedInfoH; // -seeds
 
 void fail(PeState *s, const char *what, int a, int b) {
   s->errors++;
@@ -488,10 +501,48 @@ void maybeCollect(PeState *s) {
   if (CmiMyPe() != 0 || s->collecting) return;
   if (s->doneCount < CmiNumPes() || CmiRescalePass() < s->rescales) return;
   if (s->mode == kReduce && s->redDone < s->rescales) return;
+  if (s->mode == kSeeds && s->seedsDone < s->expected) return;
   s->collecting = true;
   CmiMessageHeader *m = (CmiMessageHeader *)CmiAlloc(sizeof(CmiMessageHeader));
   CmiSetHandler(m, collectH);
   CmiSyncBroadcastAllAndFree(sizeof(CmiMessageHeader), m);
+}
+
+void seedInfo(void *, CldPackFn *pfn, int *len, int *queueing, int *priobits,
+              unsigned int **prioptr) {
+  static unsigned int prio = 0;
+  *pfn = NULL;
+  *len = (int)sizeof(SeedMsg);
+  *queueing = CQS_QUEUEING_FIFO;
+  *priobits = 0;
+  *prioptr = &prio;
+}
+
+void createSeed(int tag) {
+  SeedMsg *m = (SeedMsg *)CmiAlloc(sizeof(SeedMsg));
+  CmiSetHandler(m, seedH);
+  m->pass = CmiRescalePass();
+  m->tag = tag;
+  m->crossed = 0;
+  CldEnqueue(CLD_ANYWHERE, m, seedInfoH);
+}
+
+void seedHandler(void *vmsg) {
+  SeedMsg *m = (SeedMsg *)vmsg;
+  m->crossed = m->pass < CmiRescalePass();
+  CmiSetHandler(m, seedDoneH);
+  CmiSyncSendAndFree(0, sizeof(SeedMsg), m);
+}
+
+void seedDoneHandler(void *vmsg) {
+  PeState *s = CpvAccess(st);
+  SeedMsg *m = (SeedMsg *)vmsg;
+  if (s->seedRan[m->tag]) fail(s, "a seed ran twice", m->tag, m->pass);
+  s->seedRan[m->tag] = 1;
+  s->seedsDone++;
+  s->seedsCrossed += m->crossed;
+  CmiFree(m);
+  maybeCollect(s);
 }
 
 void tokenHandler(void *vmsg) {
@@ -511,6 +562,8 @@ void tokenHandler(void *vmsg) {
   if (m->hop != want) fail(s, "token hop out of order", m->token, m->hop);
   last = m->hop;
   s->received++;
+  if (s->mode == kSeeds && CmiMyPe() == 0)
+    createSeed(m->token * s->hops + m->hop);
   if (m->hop + 1 < s->hops) {
     m->hop++;
     m->sentPass = CmiRescalePass();
@@ -537,6 +590,11 @@ void finish(PeState *s) {
                 s->sumAfterPoint[kLeft] + s->sumAfterPoint[kRight], R);
       s->statErrors++;
     }
+  }
+  if (s->mode == kSeeds) {
+    CmiPrintf("rescale_noop: %ld seeds ran, %ld crossed a rescale point\n",
+              s->seedsDone, s->seedsCrossed);
+    if (s->seedsDone != s->expected || s->seedsCrossed == 0) s->statErrors++;
   }
   if (s->statErrors != 0)
     CmiAbort("rescale_noop: FAIL, %d errors\n", s->statErrors);
@@ -680,6 +738,7 @@ void startFn(int argc, char **argv) {
   if (CmiGetArgFlag(argv, "-pointInStart")) mode = kPointInStart;
   if (CmiGetArgFlag(argv, "-latereg")) mode = kLateReg;
   if (CmiGetArgFlag(argv, "-exitrace")) mode = kExitRace;
+  if (CmiGetArgFlag(argv, "-seeds")) mode = kSeeds;
   argc = CmiGetArgc(argv);
 
   const char *refusal = CmiRescaleRefusal();
@@ -715,6 +774,11 @@ void startFn(int argc, char **argv) {
     else
       h[7] = stopH;
   }
+  if (mode == kSeeds) {
+    seedH = CmiRegisterHandler(seedHandler);
+    seedDoneH = CmiRegisterHandler(seedDoneHandler);
+    seedInfoH = CldRegisterInfoFn(seedInfo);
+  }
   if (keep && pass == 0) g_keepAll = CmiRescaleStartupHandlerCount();
   // -latereg, -keep: one more registration than on the first pass
   const int extraH = pass > 0 && (mode == kLateReg || mode == kKeep)
@@ -747,6 +811,7 @@ void startFn(int argc, char **argv) {
     if (mode == kExitRace && P < 2)
       CmiAbort("rescale_noop: -exitrace needs at least 2 processes\n");
     s->lastHop.assign(s->tokens, -1);
+    if (mode == kSeeds) s->seedRan.assign((size_t)s->tokens * s->hops, 0);
     for (int t = 0; t < s->tokens; t++) {
       const int r = (CmiMyPe() - t % P + P) % P;
       if (r < s->hops) s->expected += (s->hops - 1 - r) / P + 1;

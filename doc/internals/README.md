@@ -27,4 +27,5 @@ What goes where:
 | Collectives and broadcasts: spanning trees, node broadcasts, reductions | not yet written |
 | Persistent channels | not yet written |
 | User-level threads and futures: `threads.cpp`, `uFcontext.h`, `futures.cpp` | not yet written |
-| Seed balancing (`cldb*`) and the task queue | not yet written |
+| [Seed balancing](seed-balancing.md): the `cldb*` strategies and their interface with the schedulers | written 2026-12-25 (#185) |
+| The task queue | not yet written |
