@@ -97,7 +97,7 @@ What is deliberately not in the picture: no comm thread (progress is a call in e
 | Abort | charmrun kills the job on CmiAbort; stack trace printed. | CmiAbort aborts the local process; with the srun or lcrun launchers other ranks could survive (reconverse #285). Fixes in flight: LCT_pmi_abort (uiuc-hpc/lci #209) plus a backend abortAll call; stack traces on abort and fatal signals in reconverse #294. |
 | Build | ./build with the classic configure, or CMake. | CMake only (`./build charm++ reconverse-linux-x86_64`); reconverse builds as a shared library with its own CMake project and fetches or finds LCI. |
 
-**One sizing surprise.** In classic, `+p8` means eight PEs in total. In reconverse, `+p8` means eight PEs per process (the comment in convcore.cpp says it is kept "for backward compatibility with Converse", but Converse's `+p` was a total). For a single process the two agree, which is why it goes unnoticed; under `lcrun -n 2` they differ by a factor of two. Worth settling before 9.0 (reconverse #296).
+**One sizing surprise.** In classic, `+p8` means eight PEs in total. In reconverse, `+p8` means eight PEs per process. For a single process the two agree, which is why it goes unnoticed; under `lcrun -n 2` they differ by a factor of two. For 9.0 the meaning stays, and a run of several processes given `+p` prints a line with the total that points to `+pe`. `++ppn` is accepted as `+ppn`; the other classic layout options (`oneWthPer*`, `auto-provision`, `processPer*`, with `+` or `++`) and charmrun's `++p`, `++n`, `++np`, `+n` and `+np` stop the run at startup with an error that names the option to use instead (see the README, "Runtime Options").
 
 ## 3. One tree, two runtimes: the current state
 
