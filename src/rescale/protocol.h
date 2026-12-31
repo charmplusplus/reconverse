@@ -7,17 +7,19 @@
 // integer is a u32 in network byte order. Byte strings are [u32 len][bytes].
 //
 // Process 0 of the job, once at its start:
-//   -> REGISTER_JOB { token, address }
+//   -> REGISTER_JOB { token, address, arguments }
 //   <- REGISTER_JOB_REPLY {}
 // Newcomer (a process started to join a running job):
+//   -> QUERY_JOB { token }                          at its start, repeatedly
+//   <- QUERY_JOB_REPLY { started, address, arguments }  of process 0; started
+//      is 0 and the others empty before it has registered
 //   -> REGISTER_NEWCOMER { token, address }
 //   <- REGISTER_NEWCOMER_REPLY {}                   it waits from now on
 //   <- INTEGRATE { nodeId, numNodes, table }        when a COMMIT names it
-// Either of them, or a process that may register as a newcomer:
+// Process 0:
 //   -> QUERY_WAITING { token }
-//   <- QUERY_WAITING_REPLY { started, address of process 0, count,
+//   <- QUERY_WAITING_REPLY { count,
 //      { id, address } of each waiting newcomer in registration order }
-//      started is 0 and the address empty before process 0 has registered.
 // Process 0, at a rescale that takes processes in:
 //   -> COMMIT { numNodes, table, count, id... }
 //   <- COMMIT_REPLY { done }
@@ -37,7 +39,8 @@
 //      once, after an ABORT, or when the connection of a member closes
 //      without a LEAVE
 //
-// The coordinator does not look into address and table (the network addresses
+// The coordinator does not look into address, arguments (the job's command
+// line) and table (the network addresses
 // of the processes of the job after the rescale).
 //
 // The job has ended when process 0's connection closes: waiting newcomers and
@@ -74,10 +77,12 @@ enum MsgType : uint32_t {
   LEAVE = 12,
   ABORT = 13,
   JOB_ABORTED = 14,
+  QUERY_JOB = 15,
+  QUERY_JOB_REPLY = 16,
 };
 
 // Changes with every incompatible change of the messages.
-constexpr uint32_t kProtocolVersion = 2;
+constexpr uint32_t kProtocolVersion = 3;
 constexpr uint32_t kHeaderBytes = 8;  // totalLen + type
 // Larger frames are refused on both sides: a stray connection (a port scan,
 // an HTTP request) would otherwise make the reader allocate gigabytes.

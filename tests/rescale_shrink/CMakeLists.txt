@@ -92,20 +92,42 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   if(RECONVERSE_ENABLE_CPU_AFFINITY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     rescale_expand_test(rescale_expand-pemap-multinode 2 1
                         "+1 -oncore -distinct +pemap 0-2 +showcpuaffinity")
-    rescale_expand_test(rescale_expand-setcpuaffinity-multinode 2 1
-                        "+1 +setcpuaffinity +showcpuaffinity")
+    # +setcpuaffinity is the job's; the second also has a +pemap of its own
+    add_test(NAME rescale_expand-setcpuaffinity-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink>
+                     "+1 -notopology +showcpuaffinity"
+                     $<TARGET_FILE:charm_coordinator> affinity)
+    add_test(NAME rescale_expand-jobaffinity-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink>
+                     "+1 -notopology +showcpuaffinity"
+                     $<TARGET_FILE:charm_coordinator> affinity "+pemap 2")
+    set_tests_properties(rescale_expand-setcpuaffinity-multinode
+                         rescale_expand-jobaffinity-multinode PROPERTIES
+                         TIMEOUT 60 ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+    set_tests_properties(rescale_expand-jobaffinity-multinode PROPERTIES
+      PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU P#2.*rescale_shrink: PASS"
+      FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]")
     set_tests_properties(rescale_expand-pemap-multinode PROPERTIES
       PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU P#2.*rescale_shrink: PASS"
       FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line|a false abort")
     set_tests_properties(rescale_expand-setcpuaffinity-multinode PROPERTIES
-      PASS_REGULAR_EXPRESSION "newcomer: .setcpuaffinity is not applied.*rescale_shrink: PASS"
+      PASS_REGULAR_EXPRESSION "newcomer: the job's .setcpuaffinity does not bind.*rescale_shrink: PASS"
       FAIL_REGULAR_EXPRESSION "set PE 2 |a process that joined failed|no PASS line|a false abort")
+    # each launch has its own +pemap
+    add_test(NAME rescale_expand-ownmap-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink> "+1 -oncore -distinct"
+                     $<TARGET_FILE:charm_coordinator> ownmap)
+    set_tests_properties(rescale_expand-ownmap-multinode PROPERTIES TIMEOUT 60
+                         ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
     # those that stay keep their CPUs
     rescale_shrink_test(rescale_shrink-pemap-multinode 4 "1 -distinct +pemap 0-3")
   endif()
   rescale_expand_test(rescale_expand-server-multinode 1 1 "+1 ++server-port 0")
   set_tests_properties(rescale_expand-server-multinode PROPERTIES
-    PASS_REGULAR_EXPRESSION "ignored; process 0 of the job has the CCS server.*Server IP =.*rescale_shrink: PASS"
+    PASS_REGULAR_EXPRESSION "Server IP =.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "Server IP =.*Server IP =|a process that joined failed|no PASS line|a false abort")
   # The coordinator is lost: the job can still remove processes
   add_test(NAME rescale_expand-coordgone-multinode
@@ -124,6 +146,29 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-coordstopped-multinode PROPERTIES TIMEOUT 90
     PASS_REGULAR_EXPRESSION "the coordinator did not answer within 30 s"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # a process that joins gets the job's arguments
+  add_test(NAME rescale_expand-options-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 2 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1+2 -checkoptions"
+                   $<TARGET_FILE:charm_coordinator> options)
+  set_tests_properties(rescale_expand-options-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "other arguments than the job, and uses the job's:[^\n]* -joboption.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # also those that the backend reads, on which the size of the address depends
+  add_test(NAME rescale_expand-devices-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "+1"
+                   $<TARGET_FILE:charm_coordinator> devices)
+  set_tests_properties(rescale_expand-devices-multinode PROPERTIES TIMEOUT 60
+                       ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  add_test(NAME rescale_expand-badtoken-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 1 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "+1"
+                   $<TARGET_FILE:charm_coordinator> badtoken)
+  set_tests_properties(rescale_expand-badtoken-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: the coordinator closed the connection.*left after rescale 0"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # Processes that do not join: the job ends while one waits; one registers
   # other handlers than the job
   rescale_expand_test(rescale_expand-notjoined-multinode 2 1 "1 -waitonly")
@@ -138,7 +183,7 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
-  # the handler is registered before the process waits for the coordinator
+  # the handler is registered before the process registers with the coordinator
   add_test(NAME rescale_expand-refusedlate-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "1"
