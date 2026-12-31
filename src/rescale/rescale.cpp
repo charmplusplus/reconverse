@@ -74,6 +74,7 @@ int g_keptNodes = 0;
 
 // The value of +coordinator, empty without it, and whether +newcomer is given.
 std::string g_coordinator;
+std::string g_arguments; // the command line, if there is a coordinator
 bool g_newcomer = false;
 // The survivor pass on which this process joined, 0 if it was there at the
 // start.
@@ -462,9 +463,61 @@ static void shareState(int node) {
   g_keptNodes = (int)v[kKept];
 }
 
-// Before the backend starts: reads the options of processes that join.
-void CmiRescaleJoinOptions(char **argv) {
-  if (!_Cmi_rescalable) return;
+// Removes from argv the options that a process that joins does not share with
+// the job, its size and its CPUs, and returns them.
+static std::vector<std::string> takeOwnOptions(char **argv) {
+  std::vector<std::string> own;
+  int n = 0;
+  char *map = nullptr;
+  for (const char *size : {"+pe", "+p", "+ppn"})
+    while (CmiGetArgInt(argv, size, &n))
+      own.insert(own.end(), {size, std::to_string(n)});
+  while (CmiGetArgString(argv, "+pemap", &map))
+    own.insert(own.end(), {"+pemap", map});
+  while (CmiGetArgFlag(argv, "+setcpuaffinity")) own.push_back("+setcpuaffinity");
+  return own;
+}
+
+// The arguments after the program's name, each with a null character at its end
+static std::string packArguments(char **argv) {
+  std::string all;
+  for (int i = 1; argv[i] != nullptr; i++) all.append(argv[i]).push_back('\0');
+  return all;
+}
+
+// A process that joins: waits until the job has registered, and returns the
+// job's arguments with this process's own size and CPUs.
+static char **jobArgv(char **argv) {
+  std::string arguments, why;
+  if (!rescale_join::jobArguments(g_coordinator, &arguments, &why)) {
+    CmiPrintf("Reconverse> +newcomer: this process did not join: %s\n",
+              why.c_str());
+    longjmp(g_landing, 2);
+  }
+  std::vector<char *> job = {argv[0]};
+  for (size_t i = 0; i < arguments.size(); i += strlen(&arguments[i]) + 1)
+    job.push_back(&arguments[i]);
+  job.push_back(nullptr);
+  takeOwnOptions(job.data());
+  const std::vector<std::string> own = takeOwnOptions(argv);
+  if (packArguments(argv) != packArguments(job.data())) {
+    std::string text;
+    for (int i = 1; job[i] != nullptr; i++) text.append(" ").append(job[i]);
+    CmiPrintf("Reconverse> +newcomer: this process was started with other "
+              "arguments than the job, and uses the job's:%s\n", text.c_str());
+  }
+  job.resize(CmiGetArgc(job.data()));
+  for (const std::string &o : own) job.push_back(const_cast<char *>(o.c_str()));
+  job.push_back(nullptr);
+  char **mine = CmiCopyArgs(job.data());
+  for (int i = 0; mine[i] != nullptr; i++) mine[i] = strdup(mine[i]);
+  return mine;
+}
+
+// First in ConverseInit: reads the options of processes that join, and returns
+// the arguments that this process runs with.
+char **CmiRescaleJoinOptions(char **argv) {
+  if (!_Cmi_rescalable) return argv;
   char *where = nullptr;
   if (CmiGetArgStringDesc(argv, "+coordinator", &where,
                           "host:port of the job's charm_coordinator, so that "
@@ -475,8 +528,14 @@ void CmiRescaleJoinOptions(char **argv) {
   if (g_newcomer && g_coordinator.empty())
     CmiAbort("+newcomer needs +coordinator host:port\n");
   _Cmi_rescaleKeepNetwork = !g_coordinator.empty();
+  if (!g_newcomer) {
+    if (!g_coordinator.empty()) g_arguments = packArguments(argv);
+    return argv;
+  }
+  argv = jobArgv(argv);
   // it is process 0 of its own job until it joins
-  if (g_newcomer) quietMode = 1;
+  quietMode = 1;
+  return argv;
 }
 
 // A process that joins, when its start function has returned: it is a job of
@@ -497,8 +556,8 @@ static void joinJob() {
     return CmiRescaleStartupHandlerCount() + CmiRescaleLateHandlerCount();
   };
   const int handlers = countHandlers();
-  if (rescale_join::registerNewcomer(g_coordinator, handlers,
-                                     comm_backend::networkAddress(), &why)) {
+  if (rescale_join::registerNewcomer(handlers, comm_backend::networkAddress(),
+                                     &why)) {
     why = "the job has ended, or the coordinator has gone";
     while ((got = rescale_join::pollAdmitted(&node, &numNodes, &table)) == 0) {
       CsdSchedulePoll();
@@ -538,7 +597,7 @@ void CmiRescaleStarted(void) {
   if (why != nullptr) CmiAbort("+coordinator: %s\n", why);
   if (CmiMyNode() == 0)
     rescale_join::registerJob(g_coordinator, CmiRescaleStartupHandlerCount(),
-                              comm_backend::networkAddress());
+                              comm_backend::networkAddress(), g_arguments);
 }
 
 int ConverseCleanup(void) {

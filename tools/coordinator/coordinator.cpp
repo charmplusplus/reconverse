@@ -105,6 +105,7 @@ class Coordinator {
   bool listenerParked_ = false;  // the listener is not polled
   int listenFd_ = -1;
   int jobFd_ = -1;         // process 0 of the job
+  std::string jobArguments_;  // its command line
   bool jobEnded_ = false;  // its connection has closed
   bool jobAborted_ = false;  // the members have been told
   uint32_t nextId_ = 0;    // for the next newcomer
@@ -283,6 +284,7 @@ class Coordinator {
       case REGISTER_NEWCOMER: handleRegisterNewcomer(fd, r); break;
       case COMMIT: handleCommit(fd, r); break;
       case QUERY_WAITING: handleQueryWaiting(fd, r); break;
+      case QUERY_JOB: handleQueryJob(fd, r); break;
       case WATCH: handleWatch(fd, r); break;
       case LEAVE: clients_[fd].isMember = false; break;
       case ABORT: handleAbort(fd, r); break;
@@ -301,6 +303,7 @@ class Coordinator {
   void handleRegisterJob(int fd, Reader &r) {
     std::string token = r.bytes();
     std::string address = r.bytes();
+    std::string arguments = r.bytes();
     if (!r.done()) return refuse(fd, "malformed REGISTER_JOB");
     if (token != token_) return refuse(fd, "REGISTER_JOB with a wrong token");
     if (jobFd_ >= 0 || jobEnded_) return refuse(fd, "REGISTER_JOB repeated");
@@ -308,6 +311,7 @@ class Coordinator {
     if (address.size() > kMaxAddressBytes)
       return refuse(fd, "REGISTER_JOB address longer than kMaxAddressBytes");
     clients_[fd].address = std::move(address);
+    jobArguments_ = std::move(arguments);
     jobFd_ = fd;
     fprintf(stderr, "[coord] the job has registered\n");
     send(fd, REGISTER_JOB_REPLY, {});
@@ -358,6 +362,20 @@ class Coordinator {
                                errno == EINTR));
   }
 
+  void handleQueryJob(int fd, Reader &r) {
+    std::string token = r.bytes();
+    if (!r.done()) return refuse(fd, "malformed QUERY_JOB");
+    if (token != token_) return refuse(fd, "QUERY_JOB with a wrong token");
+    if (jobEnded_) return refuse(fd, "QUERY_JOB after the job ended");
+    std::vector<uint8_t> buf;
+    put_u32(buf, jobFd_ >= 0);
+    const std::string first = jobFd_ >= 0 ? clients_[jobFd_].address : "";
+    put_bytes(buf, first.data(), static_cast<uint32_t>(first.size()));
+    put_bytes(buf, jobArguments_.data(),
+              static_cast<uint32_t>(jobArguments_.size()));
+    send(fd, QUERY_JOB_REPLY, buf);
+  }
+
   void handleQueryWaiting(int fd, Reader &r) {
     std::string token = r.bytes();
     if (!r.done()) return refuse(fd, "malformed QUERY_WAITING");
@@ -367,9 +385,6 @@ class Coordinator {
     for (int w : waiting)
       if (!stillOpen(w)) closeClient(w);
     std::vector<uint8_t> buf;
-    put_u32(buf, jobFd_ >= 0);
-    const std::string first = jobFd_ >= 0 ? clients_[jobFd_].address : "";
-    put_bytes(buf, first.data(), static_cast<uint32_t>(first.size()));
     put_u32(buf, static_cast<uint32_t>(pendingFds_.size()));
     for (int w : pendingFds_) {
       const std::string &a = clients_[w].address;

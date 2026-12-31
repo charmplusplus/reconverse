@@ -37,6 +37,7 @@ struct Header {
 int g_fd = -1;
 std::string g_token;
 WaitingView g_waiting; // process 0: the last poll()
+JobView g_job;         // a process that joins: jobArguments()
 // This process's connection as a member of the job (protocol.h), and the
 // thread that reads it. -1 before it is one, and once it has left or aborts.
 std::atomic<int> g_watchFd{-1};
@@ -115,10 +116,10 @@ void startWatching(int fd) {
 } // namespace
 
 void registerJob(const std::string &where, int handlers,
-                 const std::vector<char> &addr) {
+                 const std::vector<char> &addr, const std::string &arguments) {
   g_fd = connectTo(where);
   const std::string a = makeAddress(handlers, addr);
-  if (!register_job(g_fd, g_token, a.data(), (uint32_t)a.size())) {
+  if (!register_job(g_fd, g_token, a.data(), (uint32_t)a.size(), arguments)) {
     abortIfSilent();
     CmiAbort("+coordinator %s: the job could not register: check "
              "charm_coordinator's token and its output\n", where.c_str());
@@ -157,34 +158,41 @@ void commit(int numNodes, const std::vector<char> &table, int joining) {
            "coordinator, has gone\n");
 }
 
-bool registerNewcomer(const std::string &where, int handlers,
-                      const std::vector<char> &addr, std::string *why) {
+bool jobArguments(const std::string &where, std::string *arguments,
+                  std::string *why) {
   g_fd = connectTo(where);
-  const std::string a = makeAddress(handlers, addr);
-  WaitingView job;
   do {
-    if (!query_waiting(g_fd, g_token, &job)) {
+    if (!query_job(g_fd, g_token, &g_job)) {
       abortIfSilent();
+      closeRequests();
       *why = "the coordinator closed the connection: the job has ended, the "
              "token is wrong, or it is of another version of Converse";
       return false;
     }
-    if (!job.started) usleep(1000000 / kStartTriesPerSecond);
-  } while (!job.started);
+    if (!g_job.started) usleep(1000000 / kStartTriesPerSecond);
+  } while (!g_job.started);
+  *arguments = g_job.arguments;
+  return true;
+}
+
+bool registerNewcomer(int handlers, const std::vector<char> &addr,
+                      std::string *why) {
+  const std::string a = makeAddress(handlers, addr);
   Header h = {0, 0};
-  if (job.address0.size() >= sizeof(h))
-    memcpy(&h, job.address0.data(), sizeof(h));
+  if (g_job.address.size() >= sizeof(h))
+    memcpy(&h, g_job.address.data(), sizeof(h));
+  errno = 0;
   char text[200] = "";
   if (h.magic != kMagic)
     snprintf(text, sizeof(text), "the job runs another version of Converse");
   else if (h.handlers != handlers)
     snprintf(text, sizeof(text), "it registered %d handlers at its start, and "
-             "process 0 of the job %d: use the same program and options, and "
+             "process 0 of the job %d: use the same program, and "
              "register none in a mainchare", handlers, h.handlers);
-  else if (job.address0.size() != a.size())
+  else if (g_job.address.size() != a.size())
     snprintf(text, sizeof(text), "its network addresses have %zu bytes, and "
              "the job's %zu: use the same network and number of devices",
-             addr.size(), job.address0.size() - sizeof(h));
+             addr.size(), g_job.address.size() - sizeof(h));
   else if (!register_newcomer(g_fd, g_token, a.data(), (uint32_t)a.size())) {
     abortIfSilent();
     snprintf(text, sizeof(text), "the job has ended, or the coordinator has "

@@ -41,6 +41,7 @@ run protocol "" "" --io-timeout 1
 for why in "REGISTER_JOB with a wrong token" \
            "REGISTER_NEWCOMER with a wrong token" \
            "QUERY_WAITING with a wrong token" \
+           "QUERY_JOB with a wrong token" \
            "REGISTER_JOB address longer than kMaxAddressBytes" \
            "REGISTER_NEWCOMER address longer than kMaxAddressBytes" \
            "frame not complete within --io-timeout" \
@@ -67,6 +68,7 @@ rm -f "$out"
 
 run ended "" ended
 expect "QUERY_WAITING after the job ended"
+expect "QUERY_JOB after the job ended"
 expect "REGISTER_NEWCOMER after the job ended"
 rm -f "$out"
 

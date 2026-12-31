@@ -157,9 +157,10 @@ void CmiRescaleSaveStart(char **argv);
 extern thread_local bool _Cmi_startFnReturned;
 // The last rescale changed the membership.
 extern bool _Cmi_rescaleMembershipChanged;
-// Processes that join (rescale.cpp): their options, read before the backend
-// starts, and what follows the first pass's start function.
-void CmiRescaleJoinOptions(char **argv);
+// Processes that join (rescale.cpp): their options, read first in ConverseInit,
+// which goes on with the arguments returned, and what follows the first pass's
+// start function.
+char **CmiRescaleJoinOptions(char **argv);
 void CmiRescaleStarted(void);
 // conv-topology.cpp
 void CmiRescaleGatherTopology(void);

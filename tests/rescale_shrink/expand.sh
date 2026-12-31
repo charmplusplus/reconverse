@@ -7,6 +7,8 @@
 # joining process is started first, and process 0 kills it before the rescale;
 # with "refused" it is started first with the option of an 8th argument, by default
 # -morehandlers, for which it is refused, and the job waits for its end.
+# With "options" the job gets the argument -joboption, and those that join
+# -ownoption instead.
 # With "stopjoin" one is started first and stopped by process 0 while it waits;
 # it is killed once the coordinator has admitted it. The outputs are checked as
 # with "dies".
@@ -29,6 +31,8 @@ while [ -z "$port" ]; do
   [ -n "$port" ] || sleep 0.1
 done
 at="+coordinator 127.0.0.1:$port"
+jobopt= ownopt=
+[ "$7" = options ] && jobopt=-joboption ownopt=-ownoption
 pids=
 case "$7" in
 gone) at="$at -killcoord=$cpid" ;;
@@ -48,7 +52,7 @@ refused)
   at="$at -waitexit=$!"
   joining=0 ;;
 esac
-$launcher $procs $prog $steps -start=$procs $at +pe $procs > $dir/job 2>&1 &
+$launcher $procs $prog $steps $jobopt -start=$procs $at +pe $procs > $dir/job 2>&1 &
 job=$!
 if [ "$7" = stopjoin ]; then
   while ! grep -q "COMMIT .*: done" $dir/coord; do
@@ -63,7 +67,7 @@ while [ $i -lt $joining ]; do
   if [ "$7" = dies ]; then
     $prog $steps -start=$procs $at +newcomer +pe 1 > $dir/join$i 2>&1 &
   else
-    $prog $steps -start=$procs $at +newcomer +pe 1 &
+    $prog $steps $ownopt -start=$procs $at +newcomer +pe 1 &
   fi
   pids="$pids $!"
   i=$((i + 1))

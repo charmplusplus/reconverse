@@ -39,6 +39,8 @@
 // -stopjoin=<pid>: PE 0 stops that process, which waits to join, before the first
 // step takes it in; expand.sh kills it once the coordinator has admitted it.
 // -waithandler: a process that joins registers a handler while it waits.
+// -checkoptions: every start function must get the argument -joboption, and not
+// -ownoption (expand.sh gives them to the job and to those that join).
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
 // its number (Linux; for steps that renumber no process).
 // -distinct: in each pass every PE must be bound to one CPU, and no two to the
@@ -96,6 +98,7 @@ std::string g_lateHandler;             // -latehandler=
 bool g_startRequest = false;           // -startrequest
 bool g_joinHandler = false;            // -joinhandler
 bool g_waitHandler = false;            // -waithandler
+bool g_checkOptions = false;           // -checkoptions
 int g_stopJoin = 0;                    // -stopjoin=<pid of the one that waits>
 bool g_moreHandlers = false;           // -morehandlers
 int g_waitExit = 0;                    // -waitexit=<pid>
@@ -385,6 +388,14 @@ void start(int, char **argv) {
   CmiInitCPUTopology(argv);
   if (g_onCore && !CmiRescaleJoining() && boundCpu() != CmiMyPe())
     die("not bound to the CPU of its number", boundCpu(), CmiMyPe());
+  if (g_checkOptions) {
+    int job = 0, own = 0;
+    for (int i = 1; argv[i] != nullptr; i++) {
+      job += strcmp(argv[i], "-joboption") == 0;
+      own += strcmp(argv[i], "-ownoption") == 0;
+    }
+    if (job != 1 || own != 0) die("-joboption, -ownoption", job, own);
+  }
   dataH = CmiRegisterHandler(dataHandler);
   bcastH = CmiRegisterHandler(bcastHandler);
   reportH = CmiRegisterHandler(reportHandler);
@@ -531,6 +542,8 @@ int main(int argc, char **argv) {
       g_joinHandler = true;
     else if (strcmp(argv[i], "-waithandler") == 0)
       g_waitHandler = true;
+    else if (strcmp(argv[i], "-checkoptions") == 0)
+      g_checkOptions = true;
     else if (strncmp(argv[i], "-stopjoin=", 10) == 0)
       g_stopJoin = atoi(argv[i] + 10);
     else if (strcmp(argv[i], "-askanyway") == 0)

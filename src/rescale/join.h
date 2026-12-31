@@ -11,9 +11,10 @@ namespace rescale_join {
 
 // Process 0 of the job at its start: connects to the coordinator at
 // "host:port" and registers. handlers is the number of handlers the start
-// function registered, addr this process's network address.
+// function registered, addr this process's network address, arguments the job's
+// command line, for the processes that join.
 void registerJob(const std::string &where, int handlers,
-                 const std::vector<char> &addr);
+                 const std::vector<char> &addr, const std::string &arguments);
 // The rest is for process 0 until the next comment.
 // How many processes wait to join; 0 without a coordinator.
 int poll();
@@ -24,10 +25,14 @@ std::vector<char> address(int i);
 // gone.
 void commit(int numNodes, const std::vector<char> &table, int joining);
 
-// A process that joins: registers with the coordinator of the job. False if
-// it cannot join (why says the reason).
-bool registerNewcomer(const std::string &where, int handlers,
-                      const std::vector<char> &addr, std::string *why);
+// A process that joins, before Converse starts: connects to the coordinator at
+// "host:port", waits until the job has registered and gets its arguments. False
+// if it cannot join (why says the reason).
+bool jobArguments(const std::string &where, std::string *arguments,
+                  std::string *why);
+// Then registers it. False if it cannot join.
+bool registerNewcomer(int handlers, const std::vector<char> &addr,
+                      std::string *why);
 // 1 when a rescale has taken this process in, as node of numNodes whose
 // network addresses are in table; 0 when not yet; -1 when the job has ended.
 int pollAdmitted(int *node, int *numNodes, std::vector<char> *table);

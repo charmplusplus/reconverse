@@ -124,6 +124,15 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-coordstopped-multinode PROPERTIES TIMEOUT 90
     PASS_REGULAR_EXPRESSION "the coordinator did not answer within 30 s"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # a process that joins gets the job's arguments
+  add_test(NAME rescale_expand-options-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 2 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1+2 -checkoptions"
+                   $<TARGET_FILE:charm_coordinator> options)
+  set_tests_properties(rescale_expand-options-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "other arguments than the job, and uses the job's:[^\n]* -joboption.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line|a false abort"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # Processes that do not join: the job ends while one waits; one registers
   # other handlers than the job
   rescale_expand_test(rescale_expand-notjoined-multinode 2 1 "1 -waitonly")
