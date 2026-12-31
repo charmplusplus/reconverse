@@ -871,6 +871,75 @@ static void CmiRedirectStdout(char **argv) {
 static void ConverseInitSurvivor(CmiStartFn fn);
 #endif
 
+#if defined(__GLIBC__) && !defined(RECONVERSE_USE_JEMALLOC)
+// Processes with at least this many PEs get the glibc malloc tuning by default.
+static const int glibcTunedMallocMinPes = 8;
+
+// One of the glibc malloc settings that the tuning sets; see "glibc malloc
+// tuning" in README.md for the values.
+struct GlibcMallocSetting {
+  int param;           // mallopt parameter
+  long value;          // tuned value
+  const char *shown;   // the value in the startup line
+  const char *name;    // in the startup line
+  const char *tunable; // GLIBC_TUNABLES name
+  const char *envVar;  // glibc's environment variable for the same setting
+};
+
+static const GlibcMallocSetting glibcMallocSettings[] = {
+    {M_MMAP_THRESHOLD, 32L << 20, "32 MB", "mmap threshold",
+     "glibc.malloc.mmap_threshold", "MALLOC_MMAP_THRESHOLD_"},
+    {M_TRIM_THRESHOLD, 32L << 20, "32 MB", "trim threshold",
+     "glibc.malloc.trim_threshold", "MALLOC_TRIM_THRESHOLD_"},
+    // below the size of a thread's heap (64 MB), so that glibc can unmap empty ones
+    {M_TOP_PAD, 32L << 20, "32 MB", "top pad", "glibc.malloc.top_pad",
+     "MALLOC_TOP_PAD_"},
+};
+
+// True if the environment sets this setting, through its variable or GLIBC_TUNABLES
+// (name=value pairs separated by ':').
+static bool glibcMallocSetByEnv(const GlibcMallocSetting &s) {
+  const char *v = getenv(s.envVar);
+  if (v && *v)
+    return true;
+  const size_t n = strlen(s.tunable);
+  for (const char *t = getenv("GLIBC_TUNABLES"); t && *t;) {
+    if (strncmp(t, s.tunable, n) == 0 && t[n] == '=')
+      return true;
+    t = strchr(t, ':');
+    if (t)
+      t++;
+  }
+  return false;
+}
+
+// Sets each setting that the environment does not set, and returns the
+// startup line in line. Returns false if mallopt rejected a value.
+static bool tuneGlibcMalloc(std::string &line) {
+  std::string tuned, fromEnv;
+  bool ok = true;
+  for (const GlibcMallocSetting &s : glibcMallocSettings) {
+    if (glibcMallocSetByEnv(s)) {
+      fromEnv += fromEnv.empty() ? "" : ", ";
+      fromEnv += s.name;
+    } else {
+      ok = mallopt(s.param, s.value) != 0 && ok;
+      tuned += tuned.empty() ? "" : ", ";
+      tuned += std::string(s.name) + " " + s.shown;
+    }
+  }
+  if (tuned.empty()) {
+    line = "glibc malloc: " + fromEnv + " from the environment; not tuned";
+  } else {
+    line = "glibc malloc tuned: " + tuned;
+    if (!fromEnv.empty())
+      line += "; from the environment: " + fromEnv;
+    line += " (+noglibc_tuned_malloc: glibc defaults)";
+  }
+  return ok;
+}
+#endif
+
 void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
                   int initret) {
 #if CMK_SHRINK_EXPAND
@@ -879,11 +948,17 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     return;
   }
 #endif
-  // Opt-in glibc malloc tuning. The flag is parsed on every platform so it
-  // never reaches the application's argv; it has an effect only with glibc.
+  // glibc malloc tuning, applied below once the number of PEs per process is
+  // known. The flags are parsed on every platform so they never reach the
+  // application's argv; they have an effect only with glibc.
   bool glibcTunedMalloc = CmiGetArgFlagDesc(
       argv, "+glibc_tuned_malloc",
       "raise glibc's mmap/trim/top-pad malloc thresholds (glibc only)");
+  bool glibcUntunedMalloc = CmiGetArgFlagDesc(
+      argv, "+noglibc_tuned_malloc",
+      "keep glibc's default malloc thresholds (glibc only)");
+  if (CmiGetArgFlag(argv, "+no_glibc_tuned_malloc"))
+    glibcUntunedMalloc = true;
   // ++quiet suppresses CmiPrintf output and the Charm++ startup banners
   // (charm reads quietModeRequested). The flag is removed from argv here so
   // it never reaches the application.
@@ -891,27 +966,6 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     quietModeRequested = quietMode = 1;
   // Stack traces on fatal signals (see backtrace.cpp); +truecrash opts out.
   CmiInitCrashHandlers(argv);
-#if defined(__GLIBC__)
-  // Keep glibc freed memory inside the process to avoid serialization
-  // on the process memory-map lock
-  // 0: not requested, 1: applied, 2: skipped (GLIBC_TUNABLES sets malloc
-  // tunables), 3: a mallopt call failed.
-  int glibcMallocTuning = 0;
-  if (glibcTunedMalloc) {
-    const char *tunables = getenv("GLIBC_TUNABLES");
-    if (tunables && strstr(tunables, "glibc.malloc."))
-      glibcMallocTuning = 2;
-    else if (mallopt(M_MMAP_THRESHOLD, 32L << 20) == 0 ||
-             mallopt(M_TRIM_THRESHOLD, 1L << 30) == 0 ||
-             mallopt(M_TOP_PAD, 256L << 20) == 0)
-      glibcMallocTuning = 3;
-    else
-      glibcMallocTuning = 1;
-  }
-#else
-  (void)glibcTunedMalloc;
-#endif
-
   // Run size options. Exactly one of these may be given:
   //   +pe <N>  : total number of PEs across all processes
   //   +ppn <N> : number of PEs per process
@@ -975,6 +1029,17 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     Cmi_npes = Cmi_numnodes;
   }
   comm_backend::checkThreads(Cmi_mynodesize);
+#if defined(__GLIBC__) && !defined(RECONVERSE_USE_JEMALLOC)
+  // Before any PE thread starts.
+  std::string glibcMallocLine;
+  bool glibcMallocOk = true;
+  if (!glibcUntunedMalloc &&
+      (glibcTunedMalloc || Cmi_mynodesize >= glibcTunedMallocMinPes))
+    glibcMallocOk = tuneGlibcMalloc(glibcMallocLine);
+#else
+  (void)glibcTunedMalloc;
+  (void)glibcUntunedMalloc;
+#endif
 
   if (Cmi_mynode == 0)
   {
@@ -1024,16 +1089,12 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
       }
     }
 #endif
-#if defined(__GLIBC__)
-    if (glibcMallocTuning == 1)
-      printf("Reconverse> glibc malloc (+glibc_tuned_malloc): mmap threshold "
-             "32 MB, trim 1 GB, top pad 256 MB\n");
-    else if (glibcMallocTuning == 2)
-      printf("Reconverse> glibc malloc: GLIBC_TUNABLES sets malloc tunables; "
-             "keeping the environment setting, +glibc_tuned_malloc ignored\n");
-    else if (glibcMallocTuning == 3)
+#if defined(__GLIBC__) && !defined(RECONVERSE_USE_JEMALLOC)
+    if (!glibcMallocOk)
       fprintf(stderr, "Reconverse> WARNING: glibc mallopt rejected a malloc "
                       "threshold setting; glibc defaults may be in effect\n");
+    else if (!glibcMallocLine.empty())
+      CmiPrintf("Reconverse> %s\n", glibcMallocLine.c_str());
 #endif
   }
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
