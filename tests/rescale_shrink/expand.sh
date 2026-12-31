@@ -5,8 +5,11 @@
 # kills the coordinator before the first step; with "stopped" it
 # stops it, so that nothing answers and the job must abort; with "gonejoin" the
 # joining process is started first, and process 0 kills it before the rescale;
-# with "refused" it is started first with one handler more, and the job waits for
-# its end.
+# with "refused" it is started first with the option of an 8th argument, by default
+# -morehandlers, for which it is refused, and the job waits for its end.
+# With "dies" a process ends early (-die in the steps): every launch must end by
+# itself with a failure, the 8th argument must match the job's output, and the 9th
+# that of each process that joined, which has its exit status at the end.
 procs=$1 joining=$2 launcher=$3 prog=$4 steps=$5 coord=$6
 CHARM_COORDINATOR_TOKEN=test-$$; export CHARM_COORDINATOR_TOKEN
 dir=$(mktemp -d) || exit 1
@@ -28,7 +31,7 @@ gonejoin)
   at="$at -killjoin=$!"
   joining=0 ;;
 refused)
-  $prog $steps -morehandlers $at +newcomer +pe 1 &
+  $prog $steps ${8:--morehandlers} $at +newcomer +pe 1 &
   at="$at -waitexit=$!"
   joining=0 ;;
 esac
@@ -37,12 +40,34 @@ job=$!
 pids=
 i=0
 while [ $i -lt $joining ]; do
-  $prog $steps -start=$procs $at +newcomer +pe 1 & pids="$pids $!"
+  if [ "$7" = dies ]; then
+    $prog $steps -start=$procs $at +newcomer +pe 1 > $dir/join$i 2>&1 &
+  else
+    $prog $steps -start=$procs $at +newcomer +pe 1 &
+  fi
+  pids="$pids $!"
   i=$((i + 1))
 done
 wait $job
 status=$?
 cat $dir/job
+if [ "$7" = dies ]; then
+  rc=0
+  [ $status -ne 0 ] || { echo "the job ended with status 0"; rc=1; }
+  grep -Eq "$8" $dir/job || { echo "not in the job's output: $8"; rc=1; }
+  i=0
+  for p in $pids; do
+    wait $p
+    echo "status $?" >> $dir/join$i
+    cat $dir/join$i
+    ! grep -q "^status 0" $dir/join$i || { echo "join$i ended with status 0"; rc=1; }
+    grep -Eq "$9" $dir/join$i || { echo "not in join$i: $9"; rc=1; }
+    i=$((i + 1))
+  done
+  exit $rc
+fi
+# no process may be taken for one that failed
+! grep -q "the job has aborted" $dir/coord || { echo "a false abort"; status=1; }
 grep -q "rescale_shrink: PASS" $dir/job || { echo "no PASS line"; status=1; }
 for p in $pids; do
   [ $status -eq 0 ] || kill $p 2>/dev/null

@@ -152,6 +152,44 @@ inline bool commit(int fd, uint32_t numNodes, const void *table,
   return f.type == COMMIT_REPLY && r.u32() == 1 && r.done();
 }
 
+// Process 0, on a connection of its own: a member of the job from now on.
+inline bool watch(int fd, const std::string &token) {
+  std::vector<uint8_t> p;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
+  return send_frame(fd, WATCH, p) && read_frame(fd).type == WATCH_REPLY;
+}
+
+// A member that exits or is removed.
+inline bool leave(int fd) { return send_frame(fd, LEAVE, {}); }
+
+// A member that aborts. Does not wait: a frame that does not fit in the
+// socket's buffer is not sent.
+inline void report_abort(int fd, const char *text) {
+  std::vector<uint8_t> p;
+  put_bytes(p, text,
+            static_cast<uint32_t>(strnlen(text, kMaxTextBytes)));
+  std::vector<uint8_t> f;
+  put_u32(f, static_cast<uint32_t>(4 + p.size()));
+  put_u32(f, ABORT ^ (kProtocolVersion << 16));
+  f.insert(f.end(), p.begin(), p.end());
+#ifdef MSG_NOSIGNAL
+  const int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+#else
+  const int flags = MSG_DONTWAIT;
+#endif
+  (void)!::send(fd, f.data(), f.size(), flags);
+}
+
+// Blocks until another member has aborted or ended (true), or the connection
+// has closed (false).
+inline bool await_job_aborted(int fd, std::string *text) {
+  Frame f = read_frame(fd);
+  if (f.type != JOB_ABORTED) return false;
+  Reader r(f.payload);
+  *text = r.bytes();
+  return r.done();
+}
+
 }  // namespace coord
 }  // namespace cmi
 

@@ -2388,12 +2388,30 @@ void CmiAbort(const char *format, ...) {
   /* Before the hook, which may end the process (MPI_Abort). */
   runAbortFlush();
 
+#if CMK_SHRINK_EXPAND
+  /* Before the hook too: other launches of this job (rescale/join.h). */
+  char pe[32];
+  snprintf(pe, sizeof(pe), "PE %d aborted: ", CmiMyPe());
+  rescale_join::reportAbort((std::string(pe) + newmsg).c_str());
+#endif
+
   /* No CmiExitHelper(): the program's abort hook ends the other ranks (MPI
      interop), or the process manager does (abortAll), or the launcher does
      when this one dies. The trace is already printed, so SIGABRT goes back to
      its default disposition before abort(). */
   runAbortHook(1, newmsg);
   comm_backend::abortAll(1, newmsg);
+  std::signal(SIGABRT, SIG_DFL);
+  abort();
+}
+
+void CmiAbortWithJob(const char *reason) {
+  CmiError("------- Process %d Exiting: another process of the job, of another "
+           "launch, has ended ------\nReason: %s\n",
+           Cmi_mynode, reason);
+  runAbortFlush();
+  runAbortHook(1, reason);
+  comm_backend::abortAll(1, reason);
   std::signal(SIGABRT, SIG_DFL);
   abort();
 }

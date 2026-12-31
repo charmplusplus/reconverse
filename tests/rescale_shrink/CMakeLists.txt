@@ -136,6 +136,14 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-refused-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # the handler is registered while the process waits
+  add_test(NAME rescale_expand-refusedlate-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1"
+                   $<TARGET_FILE:charm_coordinator> refused -joinhandler)
+  set_tests_properties(rescale_expand-refusedlate-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # A handler that a process that joins lacks: a request that only removes
   # processes is carried out, one that adds some aborts, or its rescale point
   foreach(_when handler start point)
@@ -169,6 +177,24 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-gonejoin-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "that were to join have gone.*rescale_shrink: PASS with 2 PEs"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # A process of one launch aborts or is killed: every launch of the job ends.
+  # Ranks 0 and 1 are of the first launch, 2 and 3 have joined.
+  function(rescale_dies_test name how job joined)
+    add_test(NAME rescale_expand-${name}-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 2 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink> "+2 -die=${how}"
+                     $<TARGET_FILE:charm_coordinator> dies "${job}" "${joined}")
+    set_tests_properties(rescale_expand-${name}-multinode PROPERTIES TIMEOUT 60
+                         ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  endfunction()
+  set(_ended "ended without exiting")
+  rescale_dies_test(abortjoined abort:2 "PE 2 aborted: asked to die"
+                    "Reason: (PE 2 aborted: )?asked to die")
+  rescale_dies_test(killjoined kill:3 ${_ended} "${_ended}|status 137")
+  rescale_dies_test(abortfirst abort:0 "asked to die"
+                    "PE 0 aborted: asked to die")
+  rescale_dies_test(abortsecond abort:1 "asked to die" ${_ended})
+  rescale_dies_test(killfirst kill:0 "." ${_ended})
   rescale_expand_test(rescale_expand-srcrank-multinode 3 2 "1,2+2 1 +0")
   set_tests_properties(rescale_expand-srcrank-multinode PROPERTIES
                        ENVIRONMENT "LCI_ATTR_BACKEND=ofi;LCI_OFI_RANK_FROM_SRC=1")

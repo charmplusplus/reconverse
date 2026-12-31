@@ -888,6 +888,10 @@ process-manager step goes through LCI's `LCT_pmi_abort`: under `srun` with
 `lcrun` ends the other processes itself when one exits with a failure; with
 the file PMI backend (no launcher) nothing else is needed.
 
+In a job that other processes have joined (`+coordinator`), an abort or a crash
+of any process ends the processes of the other launches too, through
+`charm_coordinator` (doc/internals/rescale.md, "When a process ends early").
+
 `CmiSetExitHook(fn)` registers a function that `ConverseExit` calls once per
 process with the exit code, on the thread of rank 0 (the thread that called
 `ConverseInit`), after every PE of the process has stopped and the node is

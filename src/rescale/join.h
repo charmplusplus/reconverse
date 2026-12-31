@@ -32,7 +32,12 @@ bool registerNewcomer(const std::string &where, int handlers,
 // network addresses are in table; 0 when not yet; -1 when the job has ended.
 int pollAdmitted(int *node, int *numNodes, std::vector<char> *table);
 
-// At exit.
+// In CmiAbort: sends the reason to the processes of the job that other launches
+// started, which end too. Does nothing in a process without such a
+// connection, or that ends because of such a message. Does not wait.
+void reportAbort(const char *text);
+
+// At exit, and when a rescale removes this process.
 void close();
 
 } // namespace rescale_join
