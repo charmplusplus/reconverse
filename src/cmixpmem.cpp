@@ -67,7 +67,7 @@ static bool ipcXpmemUsable_(void) {
 // through xpmem. It comes from mmap rather than operator new for two reasons.
 // ipc_shared_ keeps each list head on its own cache line (alignas(64)), and
 // operator new promises only 16-byte alignment -- glibc hands back a block
-// this large 16 bytes past a page boundary, or, under +glibc_tuned_malloc,
+// this large 16 bytes past a page boundary, or, under the glibc malloc tuning,
 // from the heap at any multiple of 16. And a fresh anonymous mapping is
 // zero-filled, as a POSIX shm segment is, so no field the pool forgets to
 // initialize can differ between the two backends.
