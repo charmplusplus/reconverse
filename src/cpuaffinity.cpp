@@ -850,6 +850,9 @@ void CmiInitCPUAffinity(char **argv) {
     #if defined(CPU_OR)
     // check for flags
     int affinity_flag = CmiGetArgFlagDesc(argv,"+setcpuaffinity", "set cpu affinity");
+    // Not without the flag, nor depending on +pemap, which a process that joins
+    // a job has of its own: the call registers handlers.
+    const bool needsTopology = affinity_flag;
     int pemap_logical_flag = 0;
     int show_affinity_flag = 0;
     char *pemap = NULL;
@@ -907,8 +910,7 @@ void CmiInitCPUAffinity(char **argv) {
        CmiPrintf("Charm++> cpuaffinity PE-core map (%s): %s\n",
            pemap_logical_flag ? "logical indices" : "OS indices", pemap);
     }
-    // If no pemap provided (+setcpuaffinity) make sure topology is ready
-    if (pemap == NULL) {
+    if (needsTopology) {
       CmiInitCPUTopology(argv);
       gatheredTopology.store(true, std::memory_order_relaxed);
     }

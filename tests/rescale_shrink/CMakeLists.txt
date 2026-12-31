@@ -92,8 +92,23 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   if(RECONVERSE_ENABLE_CPU_AFFINITY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     rescale_expand_test(rescale_expand-pemap-multinode 2 1
                         "+1 -oncore -distinct +pemap 0-2 +showcpuaffinity")
-    rescale_expand_test(rescale_expand-setcpuaffinity-multinode 2 1
-                        "+1 +setcpuaffinity +showcpuaffinity")
+    # +setcpuaffinity is the job's; the second also has a +pemap of its own
+    add_test(NAME rescale_expand-setcpuaffinity-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink>
+                     "+1 -notopology +showcpuaffinity"
+                     $<TARGET_FILE:charm_coordinator> affinity)
+    add_test(NAME rescale_expand-jobaffinity-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink>
+                     "+1 -notopology +showcpuaffinity"
+                     $<TARGET_FILE:charm_coordinator> affinity "+pemap 2")
+    set_tests_properties(rescale_expand-setcpuaffinity-multinode
+                         rescale_expand-jobaffinity-multinode PROPERTIES
+                         TIMEOUT 60 ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+    set_tests_properties(rescale_expand-jobaffinity-multinode PROPERTIES
+      PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU P#2.*rescale_shrink: PASS"
+      FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]")
     set_tests_properties(rescale_expand-pemap-multinode PROPERTIES
       PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU P#2.*rescale_shrink: PASS"
       FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line|a false abort")

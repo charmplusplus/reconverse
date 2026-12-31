@@ -9,7 +9,8 @@
 # -morehandlers, for which it is refused, and the job waits for its end.
 # With "options" the job gets the argument -joboption, and those that join
 # -ownoption instead; with "ownmap" each has its own +pemap; with "devices"
-# only the job has +lci_ndevices 2. With "badtoken" only one process that wants
+# only the job has +lci_ndevices 2; with "affinity" only the job has
+# +setcpuaffinity, and those that join the 8th argument. With "badtoken" only one process that wants
 # to join runs, with a wrong token.
 # With "stopjoin" one is started first and stopped by process 0 while it waits;
 # it is killed once the coordinator has admitted it. The outputs are checked as
@@ -36,6 +37,7 @@ at="+coordinator 127.0.0.1:$port"
 jobopt= ownopt=
 [ "$7" = options ] && jobopt=-joboption ownopt=-ownoption
 [ "$7" = devices ] && jobopt="+lci_ndevices 2"
+[ "$7" = affinity ] && jobopt=+setcpuaffinity ownopt=$8
 [ "$7" = ownmap ] && jobopt="+pemap 0-1" ownopt="+pemap 2"
 if [ "$7" = badtoken ]; then
   CHARM_COORDINATOR_TOKEN=wrong $prog $steps $at +newcomer +pe 1
