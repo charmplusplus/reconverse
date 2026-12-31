@@ -474,7 +474,6 @@ static std::vector<std::string> takeOwnOptions(char **argv) {
       own.insert(own.end(), {size, std::to_string(n)});
   while (CmiGetArgString(argv, "+pemap", &map))
     own.insert(own.end(), {"+pemap", map});
-  while (CmiGetArgFlag(argv, "+setcpuaffinity")) own.push_back("+setcpuaffinity");
   return own;
 }
 
@@ -486,13 +485,13 @@ static std::string packArguments(char **argv) {
 }
 
 // A process that joins: waits until the job has registered, and returns the
-// job's arguments with this process's own size and CPUs.
+// job's arguments with this process's own size and CPUs, or null if it cannot join.
 static char **jobArgv(char **argv) {
   std::string arguments, why;
   if (!rescale_join::jobArguments(g_coordinator, &arguments, &why)) {
     CmiPrintf("Reconverse> +newcomer: this process did not join: %s\n",
               why.c_str());
-    longjmp(g_landing, 2);
+    return nullptr;
   }
   std::vector<char *> job = {argv[0]};
   for (size_t i = 0; i < arguments.size(); i += strlen(&arguments[i]) + 1)
@@ -533,6 +532,7 @@ char **CmiRescaleJoinOptions(char **argv) {
     return argv;
   }
   argv = jobArgv(argv);
+  if (argv == nullptr) longjmp(g_landing, 2);
   // it is process 0 of its own job until it joins
   quietMode = 1;
   return argv;

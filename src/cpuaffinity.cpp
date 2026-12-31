@@ -917,8 +917,8 @@ void CmiInitCPUAffinity(char **argv) {
       if (pemap != NULL)
         joinBinding = {pemap, pemap_logical_flag, show_affinity_flag};
       else
-        CmiError("Reconverse> +newcomer: +setcpuaffinity is not applied; a "
-                 "process that joins runs unbound (+pemap binds it)\n");
+        CmiError("Reconverse> +newcomer: the job's +setcpuaffinity does not bind "
+                 "this process, which runs unbound (its own +pemap binds it)\n");
       CmiNodeAllBarrier();
       return;
     }

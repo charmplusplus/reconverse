@@ -1074,8 +1074,8 @@ Processes can also be added. Start `charm_coordinator --port P`
 (it is built with Reconverse), the job with
 `+coordinator <host>:P`, and later, on any host that can reach both, the same
 program with the same `+coordinator`, `+pe 1` and `+newcomer`. Its start function gets
-the job's arguments, which the coordinator has; only `+pe`, `+p`, `+ppn`, `+pemap` and
-`+setcpuaffinity` (see below) are taken from its own command line. A program that reads its
+the job's arguments, which the coordinator has; only `+pe`, `+p`, `+ppn` and `+pemap`
+are taken from its own command line. A program that reads its
 arguments before `ConverseInitRescalable` sees its own. The coordinator serves
 one job and keeps running after it ends, so the script that started it must stop
 it then, and not earlier: without it, an abort ends only the processes started

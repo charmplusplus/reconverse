@@ -98,7 +98,7 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
       PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU P#2.*rescale_shrink: PASS"
       FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line|a false abort")
     set_tests_properties(rescale_expand-setcpuaffinity-multinode PROPERTIES
-      PASS_REGULAR_EXPRESSION "newcomer: .setcpuaffinity is not applied.*rescale_shrink: PASS"
+      PASS_REGULAR_EXPRESSION "newcomer: the job's .setcpuaffinity does not bind.*rescale_shrink: PASS"
       FAIL_REGULAR_EXPRESSION "set PE 2 |a process that joined failed|no PASS line|a false abort")
     # each launch has its own +pemap
     add_test(NAME rescale_expand-ownmap-multinode
@@ -138,8 +138,15 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
                    $<TARGET_FILE:charm_coordinator> options)
   set_tests_properties(rescale_expand-options-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "other arguments than the job, and uses the job's:[^\n]* -joboption.*rescale_shrink: PASS"
-    FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line|a false abort"
+    FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # also those that the backend reads, on which the size of the address depends
+  add_test(NAME rescale_expand-devices-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "+1"
+                   $<TARGET_FILE:charm_coordinator> devices)
+  set_tests_properties(rescale_expand-devices-multinode PROPERTIES TIMEOUT 60
+                       ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   add_test(NAME rescale_expand-badtoken-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 1 1 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "+1"
@@ -161,7 +168,7 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
-  # the handler is registered before the process waits for the coordinator
+  # the handler is registered before the process registers with the coordinator
   add_test(NAME rescale_expand-refusedlate-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "1"
