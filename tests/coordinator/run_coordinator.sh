@@ -1,9 +1,9 @@
 #!/bin/sh
 # Arguments: COORDINATOR TEST_CLIENT
-# Runs the test client five times, each time against a coordinator of its own
+# Runs the test client six times, each time against a coordinator of its own
 # on an OS-chosen port: the protocol run (--io-timeout 1), the descriptor run
 # (open-file limit 32), the descriptor run with --io-timeout 0.0005, the run
-# where the job ends, and the run where it gives up during a commit. Each coordinator is killed afterwards (it serves until
+# where the job ends, the run where it aborts, and the run where it gives up during a commit. Each coordinator is killed afterwards (it serves until
 # killed), and its output must show every refusal the client expects, for the
 # reason expected.
 coord=$1; client=$2
@@ -68,6 +68,11 @@ rm -f "$out"
 run ended "" ended
 expect "QUERY_WAITING after the job ended"
 expect "REGISTER_NEWCOMER after the job ended"
+rm -f "$out"
+
+run aborted "" aborted
+expect "the job has aborted: xxx"
+expect "ABORT without a WATCH"
 rm -f "$out"
 
 run givenup "" givenup

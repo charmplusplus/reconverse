@@ -96,17 +96,17 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
                         "+1 +setcpuaffinity +showcpuaffinity")
     set_tests_properties(rescale_expand-pemap-multinode PROPERTIES
       PASS_REGULAR_EXPRESSION "set PE 2 on node 2 to PU P#2.*rescale_shrink: PASS"
-      FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line")
+      FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line|a false abort")
     set_tests_properties(rescale_expand-setcpuaffinity-multinode PROPERTIES
       PASS_REGULAR_EXPRESSION "newcomer: .setcpuaffinity is not applied.*rescale_shrink: PASS"
-      FAIL_REGULAR_EXPRESSION "set PE 2 |a process that joined failed|no PASS line")
+      FAIL_REGULAR_EXPRESSION "set PE 2 |a process that joined failed|no PASS line|a false abort")
     # those that stay keep their CPUs
     rescale_shrink_test(rescale_shrink-pemap-multinode 4 "1 -distinct +pemap 0-3")
   endif()
   rescale_expand_test(rescale_expand-server-multinode 1 1 "+1 ++server-port 0")
   set_tests_properties(rescale_expand-server-multinode PROPERTIES
     PASS_REGULAR_EXPRESSION "ignored; process 0 of the job has the CCS server.*Server IP =.*rescale_shrink: PASS"
-    FAIL_REGULAR_EXPRESSION "Server IP =.*Server IP =|a process that joined failed|no PASS line")
+    FAIL_REGULAR_EXPRESSION "Server IP =.*Server IP =|a process that joined failed|no PASS line|a false abort")
   # The coordinator is lost: the job can still remove processes
   add_test(NAME rescale_expand-coordgone-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 3 0 "${_launcher} -n"
@@ -114,6 +114,7 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
                    $<TARGET_FILE:charm_coordinator> gone)
   set_tests_properties(rescale_expand-coordgone-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "coordinator has gone.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # When it stops answering and its connection stays open, the job aborts
   add_test(NAME rescale_expand-coordstopped-multinode
@@ -128,13 +129,32 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   rescale_expand_test(rescale_expand-notjoined-multinode 2 1 "1 -waitonly")
   set_tests_properties(rescale_expand-notjoined-multinode PROPERTIES
     PASS_REGULAR_EXPRESSION "did not join: the job has ended.*rescale_shrink: PASS|rescale_shrink: PASS.*did not join: the job has ended"
-    FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line")
+    FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line|a false abort")
   add_test(NAME rescale_expand-refused-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "1"
                    $<TARGET_FILE:charm_coordinator> refused)
   set_tests_properties(rescale_expand-refused-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "a false abort"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # the handler is registered before the process waits for the coordinator
+  add_test(NAME rescale_expand-refusedlate-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1"
+                   $<TARGET_FILE:charm_coordinator> refused -joinhandler)
+  set_tests_properties(rescale_expand-refusedlate-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "a false abort"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # the handler is registered while the process waits for its admission
+  add_test(NAME rescale_expand-waithandler-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1"
+                   $<TARGET_FILE:charm_coordinator> refused -waithandler)
+  set_tests_properties(rescale_expand-waithandler-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: a Converse handler was registered while it waited.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # A handler that a process that joins lacks: a request that only removes
   # processes is carried out, one that adds some aborts, or its rescale point
@@ -168,7 +188,37 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
                    $<TARGET_FILE:charm_coordinator> gonejoin)
   set_tests_properties(rescale_expand-gonejoin-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "that were to join have gone.*rescale_shrink: PASS with 2 PEs"
+    FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # A process of one launch aborts or is killed: every launch of the job ends.
+  # Ranks 0 and 1 are of the first launch, 2 and 3 have joined.
+  function(rescale_dies_test name mode joining steps job joined)
+    add_test(NAME rescale_expand-${name}-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 ${joining}
+                     "${_launcher} -n" $<TARGET_FILE:rescale_shrink> "${steps}"
+                     $<TARGET_FILE:charm_coordinator> ${mode} "${job}" "${joined}")
+    set_tests_properties(rescale_expand-${name}-multinode PROPERTIES TIMEOUT 60
+                         ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  endfunction()
+  set(_ended "ended without exiting")
+  rescale_dies_test(abortjoined dies 2 "+2 -die=abort:2"
+                    "PE 2 aborted: asked to die"
+                    "Reason: (PE 2 aborted: )?asked to die")
+  rescale_dies_test(killjoined dies 2 "+2 -die=kill:3" ${_ended}
+                    "${_ended}|status 137")
+  rescale_dies_test(abortfirst dies 2 "+2 -die=abort:0" "asked to die"
+                    "PE 0 aborted: asked to die")
+  rescale_dies_test(abortsecond dies 2 "+2 -die=abort:1" "asked to die" ${_ended})
+  rescale_dies_test(killfirst dies 2 "+2 -die=kill:0" "." ${_ended})
+  # one joins at the second step; one after a renumbering
+  rescale_dies_test(abortlater dies 2 "+1 +1 -die=abort:3"
+                    "PE 3 aborted: asked to die"
+                    "Reason: (PE 3 aborted: )?asked to die")
+  rescale_dies_test(abortrenumbered dies 2 "1+2 -die=abort:3"
+                    "PE 2 aborted: asked to die"
+                    "Reason: (PE 2 aborted: )?asked to die")
+  # killed between its admission and the barrier of the new processes
+  rescale_dies_test(killadmitted stopjoin 1 "+1" ${_ended} "status 137")
   rescale_expand_test(rescale_expand-srcrank-multinode 3 2 "1,2+2 1 +0")
   set_tests_properties(rescale_expand-srcrank-multinode PROPERTIES
                        ENVIRONMENT "LCI_ATTR_BACKEND=ofi;LCI_OFI_RANK_FROM_SRC=1")

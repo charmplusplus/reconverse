@@ -48,10 +48,12 @@ bool g_verbose = false;
 struct Client {
   bool isPending = false;  // a newcomer not yet admitted
   uint32_t id = 0;         // its id
+  bool isMember = false;   // WATCH, or admitted, and no LEAVE yet
   std::string address;
 };
 
-// Each process that waits holds a connection: raises the soft limit on open
+// Process 0 holds two connections, and each process that waits or has joined
+// one: raises the soft limit on open
 // files to the hard one, at most kMaxFiles (macOS refuses "unlimited").
 void raiseFdLimit() {
   const rlim_t kMaxFiles = 10240;
@@ -104,6 +106,7 @@ class Coordinator {
   int listenFd_ = -1;
   int jobFd_ = -1;         // process 0 of the job
   bool jobEnded_ = false;  // its connection has closed
+  bool jobAborted_ = false;  // the members have been told
   uint32_t nextId_ = 0;    // for the next newcomer
 
   std::unordered_map<int, Client> clients_;  // fd -> state
@@ -211,6 +214,23 @@ class Coordinator {
     }
   }
 
+  // Tells the other members, once, that the job has aborted. fd, which has the
+  // reason, is one no more.
+  void abortJob(int fd, const std::string &text) {
+    auto it = clients_.find(fd);
+    if (it != clients_.end()) it->second.isMember = false;
+    if (jobAborted_) return;
+    jobAborted_ = true;
+    fprintf(stderr, "[coord] the job has aborted: %s\n", text.c_str());
+    std::vector<uint8_t> buf;
+    put_bytes(buf, text.data(), static_cast<uint32_t>(text.size()));
+    // A send that fails closes the client, which changes clients_.
+    std::vector<int> members;
+    for (auto &kv : clients_)
+      if (kv.second.isMember) members.push_back(kv.first);
+    for (int m : members) send(m, JOB_ABORTED, buf);
+  }
+
   void closeClient(int fd) {
     LOG("close fd=%d", fd);
     auto it = clients_.find(fd);
@@ -218,7 +238,11 @@ class Coordinator {
       if (it->second.isPending)
         pendingFds_.erase(
             std::find(pendingFds_.begin(), pendingFds_.end(), fd));
+      const bool member = it->second.isMember;
       clients_.erase(it);
+      if (member)
+        abortJob(fd, "a process of the job ended without exiting; its own "
+                     "launch's output may say why");
       if (fd == jobFd_) {
         jobFd_ = -1;
         jobEnded_ = true;
@@ -259,6 +283,9 @@ class Coordinator {
       case REGISTER_NEWCOMER: handleRegisterNewcomer(fd, r); break;
       case COMMIT: handleCommit(fd, r); break;
       case QUERY_WAITING: handleQueryWaiting(fd, r); break;
+      case WATCH: handleWatch(fd, r); break;
+      case LEAVE: clients_[fd].isMember = false; break;
+      case ABORT: handleAbort(fd, r); break;
       default: refuse(fd, "unknown message type or protocol version"); break;
     }
   }
@@ -284,6 +311,23 @@ class Coordinator {
     jobFd_ = fd;
     fprintf(stderr, "[coord] the job has registered\n");
     send(fd, REGISTER_JOB_REPLY, {});
+  }
+
+  void handleWatch(int fd, Reader &r) {
+    std::string token = r.bytes();
+    if (!r.done()) return refuse(fd, "malformed WATCH");
+    if (token != token_) return refuse(fd, "WATCH with a wrong token");
+    if (jobFd_ < 0) return refuse(fd, "WATCH without a job");
+    clients_[fd].isMember = true;
+    send(fd, WATCH_REPLY, {});
+  }
+
+  void handleAbort(int fd, Reader &r) {
+    const std::string text = r.bytes();
+    if (!r.done() || text.size() > kMaxTextBytes)
+      return refuse(fd, "malformed ABORT");
+    if (!clients_[fd].isMember) return refuse(fd, "ABORT without a WATCH");
+    abortJob(fd, text);
   }
 
   void handleRegisterNewcomer(int fd, Reader &r) {
@@ -352,21 +396,29 @@ class Coordinator {
             std::find(fds.begin(), fds.end(), w) == fds.end())
           fds.push_back(w);
     // Process 0 may have given up while this coordinator was stopped.
-    const bool done = fds.size() == ids.size() && stillOpen(fd);
-    LOG("COMMIT of %u processes, %zu of %zu newcomers there: %s", numNodes,
-        fds.size(), ids.size(), done ? "done" : "refused");
+    const bool done =
+        fds.size() == ids.size() && stillOpen(fd) && !jobAborted_;
+    // All are members before the first is written to: if that fails, the others
+    // are told, and process 0 gets a refusal.
     for (size_t i = 0; done && i < fds.size(); ++i) {
       clients_[fds[i]].isPending = false;
+      clients_[fds[i]].isMember = true;
       pendingFds_.erase(
           std::find(pendingFds_.begin(), pendingFds_.end(), fds[i]));
+    }
+    for (size_t i = 0; done && i < fds.size(); ++i) {
+      if (jobAborted_) break;
       std::vector<uint8_t> buf;
       put_u32(buf, static_cast<uint32_t>(numNodes - ids.size() + i));
       put_u32(buf, numNodes);
       put_bytes(buf, table.data(), static_cast<uint32_t>(table.size()));
       send(fds[i], INTEGRATE, buf);
     }
+    const bool sent = done && !jobAborted_;
+    LOG("COMMIT of %u processes, %zu of %zu newcomers there: %s", numNodes,
+        fds.size(), ids.size(), sent ? "done" : "refused");
     std::vector<uint8_t> buf;
-    put_u32(buf, done);
+    put_u32(buf, sent);
     send(fd, COMMIT_REPLY, buf);
   }
 };

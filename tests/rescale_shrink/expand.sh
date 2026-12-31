@@ -5,14 +5,23 @@
 # kills the coordinator before the first step; with "stopped" it
 # stops it, so that nothing answers and the job must abort; with "gonejoin" the
 # joining process is started first, and process 0 kills it before the rescale;
-# with "refused" it is started first with one handler more, and the job waits for
-# its end.
+# with "refused" it is started first with the option of an 8th argument, by default
+# -morehandlers, for which it is refused, and the job waits for its end.
+# With "stopjoin" one is started first and stopped by process 0 while it waits;
+# it is killed once the coordinator has admitted it. The outputs are checked as
+# with "dies".
+# With "dies" a process ends early (-die in the steps): every launch must end by
+# itself with a failure, the 8th argument must match the job's output, and the 9th
+# that of each process that joined, which has its exit status at the end.
 procs=$1 joining=$2 launcher=$3 prog=$4 steps=$5 coord=$6
 CHARM_COORDINATOR_TOKEN=test-$$; export CHARM_COORDINATOR_TOKEN
 dir=$(mktemp -d) || exit 1
-$coord --port 0 2> $dir/coord &
+verbose=
+[ "$7" = stopjoin ] && verbose=--verbose
+$coord --port 0 $verbose 2> $dir/coord &
 cpid=$!
-trap 'kill -9 $cpid; wait $cpid 2>/dev/null; cat $dir/coord; rm -rf "$dir"' EXIT
+stopped=
+trap 'kill -9 $cpid $stopped; wait $cpid 2>/dev/null; cat $dir/coord; rm -rf "$dir"' EXIT
 port=
 while [ -z "$port" ]; do
   kill -0 $cpid 2>/dev/null || { echo "the coordinator has exited"; exit 1; }
@@ -20,6 +29,7 @@ while [ -z "$port" ]; do
   [ -n "$port" ] || sleep 0.1
 done
 at="+coordinator 127.0.0.1:$port"
+pids=
 case "$7" in
 gone) at="$at -killcoord=$cpid" ;;
 stopped) at="$at -stopcoord=$cpid" ;;
@@ -27,25 +37,60 @@ gonejoin)
   $prog $steps -start=$procs $at +newcomer +pe 1 &
   at="$at -killjoin=$!"
   joining=0 ;;
+stopjoin)
+  $prog $steps -start=$procs $at +newcomer +pe 1 > $dir/join0 2>&1 &
+  pids=$!
+  stopped=$pids
+  at="$at -stopjoin=$!"
+  joining=0 ;;
 refused)
-  $prog $steps -morehandlers $at +newcomer +pe 1 &
+  $prog $steps ${8:--morehandlers} $at +newcomer +pe 1 &
   at="$at -waitexit=$!"
   joining=0 ;;
 esac
 $launcher $procs $prog $steps -start=$procs $at +pe $procs > $dir/job 2>&1 &
 job=$!
-pids=
+if [ "$7" = stopjoin ]; then
+  while ! grep -q "COMMIT .*: done" $dir/coord; do
+    kill -0 $job 2>/dev/null || { echo "no COMMIT"; cat $dir/job; exit 1; }
+    sleep 0.1
+  done
+  kill -9 $stopped
+  stopped=
+fi
 i=0
 while [ $i -lt $joining ]; do
-  $prog $steps -start=$procs $at +newcomer +pe 1 & pids="$pids $!"
+  if [ "$7" = dies ]; then
+    $prog $steps -start=$procs $at +newcomer +pe 1 > $dir/join$i 2>&1 &
+  else
+    $prog $steps -start=$procs $at +newcomer +pe 1 &
+  fi
+  pids="$pids $!"
   i=$((i + 1))
 done
 wait $job
 status=$?
 cat $dir/job
+if [ "$7" = dies ] || [ "$7" = stopjoin ]; then
+  rc=0
+  [ $status -ne 0 ] || { echo "the job ended with status 0"; rc=1; }
+  grep -Eq "$8" $dir/job || { echo "not in the job's output: $8"; rc=1; }
+  i=0
+  for p in $pids; do
+    wait $p
+    echo "status $?" >> $dir/join$i
+    cat $dir/join$i
+    ! grep -q "^status 0" $dir/join$i || { echo "join$i ended with status 0"; rc=1; }
+    grep -Eq "$9" $dir/join$i || { echo "not in join$i: $9"; rc=1; }
+    i=$((i + 1))
+  done
+  exit $rc
+fi
 grep -q "rescale_shrink: PASS" $dir/job || { echo "no PASS line"; status=1; }
 for p in $pids; do
   [ $status -eq 0 ] || kill $p 2>/dev/null
   wait $p || { echo "a process that joined failed"; [ $status -ne 0 ] || status=1; }
 done
+# no process may be taken for one that failed
+! grep -q "the job has aborted" $dir/coord || { echo "a false abort"; status=1; }
 exit $status

@@ -29,8 +29,16 @@
 // the rescale point, aborts.
 // -startrequest: the first pass's start function makes a request that adds a
 // process; the first step replaces it.
+// -joinhandler: a process that joins sends itself a message whose handler
+// registers one, so that the process cannot join.
 // -nowait: requests a step without waiting for the processes that it takes in.
 // -askanyway: requests a removal although it is refused, which aborts.
+// -die=abort:<rank>, -die=kill:<rank>: after the last step the process of that
+// launch rank aborts, or is killed, and the PEs of all others never return to
+// the scheduler. Every process of the job must end.
+// -stopjoin=<pid>: PE 0 stops that process, which waits to join, before the first
+// step takes it in; expand.sh kills it once the coordinator has admitted it.
+// -waithandler: a process that joins registers a handler while it waits.
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
 // its number (Linux; for steps that renumber no process).
 // -distinct: in each pass every PE must be bound to one CPU, and no two to the
@@ -86,9 +94,14 @@ bool g_waitOnly = false;               // -waitonly
 bool g_noWait = false;                 // -nowait
 std::string g_lateHandler;             // -latehandler=
 bool g_startRequest = false;           // -startrequest
+bool g_joinHandler = false;            // -joinhandler
+bool g_waitHandler = false;            // -waithandler
+int g_stopJoin = 0;                    // -stopjoin=<pid of the one that waits>
 bool g_moreHandlers = false;           // -morehandlers
 int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
+int g_dies = -1;                       // -die=...:<rank>
+bool g_dieKilled = false;              // -die=kill
 bool g_onCore = false;                 // -oncore
 bool g_distinct = false;               // -distinct
 std::vector<int> g_cpus;               // PE 0: the CPU of each report
@@ -310,6 +323,7 @@ void armHandler(void *v) {
     CmiRescaleWaiting(); // asks the coordinator
     g_stopCoord = 0;
   }
+  if (g_stopJoin > 0 && CmiMyPe() == 0) kill(g_stopJoin, SIGSTOP);
   if (g_waitExit > 0 && CmiMyPe() == 0)
     while (kill(g_waitExit, 0) == 0) usleep(1000); // until expand.sh reaps it
   g_waitExit = 0;
@@ -361,6 +375,11 @@ void armHandler(void *v) {
   die("the rescale point was postponed", 0, 0);
 }
 
+void registerHandler(void *v) {
+  CmiFree(v);
+  CmiRegisterHandler(queuedHandler);
+}
+
 void start(int, char **argv) {
   CmiInitCPUAffinity(argv);
   CmiInitCPUTopology(argv);
@@ -376,8 +395,16 @@ void start(int, char **argv) {
   seedH = CmiRegisterHandler(seedHandler);
   seedDoneH = CmiRegisterHandler(seedDoneHandler);
   seedInfoH = CldRegisterInfoFn(seedInfo);
+  const int registerH = CmiRegisterHandler(registerHandler);
   if (g_moreHandlers) CmiRegisterHandler(queuedHandler);
-  if (CmiRescaleJoining()) return;
+  if (CmiRescaleJoining()) {
+    if (g_joinHandler) sendEmpty(CmiMyPe(), registerH);
+    // at the first scheduler poll, which comes after the registration
+    if (g_waitHandler)
+      CcdCallOnCondition(CcdSCHEDLOOP, [](void *) { CmiRegisterHandler(queuedHandler); },
+                         nullptr);
+    return;
+  }
   const int pass = CmiRescalePass();
   if (g_lateHandler == "start" && pass == 1) CmiRegisterHandler(queuedHandler);
   if (g_startRequest && pass == 0)
@@ -421,6 +448,11 @@ void start(int, char **argv) {
       !CmiPeOnSamePhysicalNode(0, CmiNumPes() - 1))
     die("topology: hosts, PEs of host 0", CmiNumPhysicalNodes(),
         CmiNumPesOnPhysicalNode(0));
+  if (g_dies >= 0 && pass == (int)g_steps.size()) {
+    if (g_launchPe != g_dies) for (;;) sleep(1);
+    if (g_dieKilled) kill(getpid(), SIGKILL);
+    CmiAbort("asked to die");
+  }
   g_got = g_bcast = g_reported = 0;
   g_cpus.clear();
 
@@ -495,11 +527,20 @@ int main(int argc, char **argv) {
       g_lateHandler = argv[i] + 13;
     else if (strcmp(argv[i], "-startrequest") == 0)
       g_startRequest = true;
+    else if (strcmp(argv[i], "-joinhandler") == 0)
+      g_joinHandler = true;
+    else if (strcmp(argv[i], "-waithandler") == 0)
+      g_waitHandler = true;
+    else if (strncmp(argv[i], "-stopjoin=", 10) == 0)
+      g_stopJoin = atoi(argv[i] + 10);
     else if (strcmp(argv[i], "-askanyway") == 0)
       g_askAnyway = true;
     else if (strcmp(argv[i], "-distinct") == 0)
       g_distinct = true;
-    else if (strcmp(argv[i], "-oncore") == 0)
+    else if (strncmp(argv[i], "-die=", 5) == 0) {
+      g_dieKilled = strncmp(argv[i] + 5, "kill:", 5) == 0;
+      g_dies = atoi(strrchr(argv[i], ':') + 1);
+    } else if (strcmp(argv[i], "-oncore") == 0)
       g_onCore = true;
   ConverseInitRescalable(argc, argv, (CmiStartFn)start);
   printf("rescale_shrink: launch PE %d left after rescale %d\n", g_launchPe,

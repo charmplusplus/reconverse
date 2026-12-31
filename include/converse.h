@@ -1119,7 +1119,8 @@ void CmiSetExitHook(CmiExitHookFn hook);
    Process-wide; callable before ConverseInit and from any thread. Functions
    run in the order registered, a function registered twice runs once, and
    the return value is ignored. Up to 8 functions. Same constraints as the
-   abort hook. See README.md. */
+   abort hook. Can run on a thread that is no PE (CmiMyPe() is 0 there): in a
+   process that ends because another launch of its job did. See README.md. */
 typedef int (*CmiAbortFlushFn)(void);
 void CmiRegisterAbortFlush(CmiAbortFlushFn fn);
 

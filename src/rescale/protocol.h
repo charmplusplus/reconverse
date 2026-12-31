@@ -25,6 +25,18 @@
 //      0, and nothing has been sent, if one of them has gone or process 0
 //      has; otherwise INTEGRATE has been written to each.
 //
+// The end of the job when one of its launches fails. Members are process 0, on
+// a second connection (the first carries its requests), and each newcomer
+// from the COMMIT that names it, on the connection it registered with:
+//   -> WATCH { token }                              process 0
+//   <- WATCH_REPLY {}
+//   -> ABORT { text }                               a member that aborts
+//   -> LEAVE {}                                     a member that exits, or
+//                                                   that a rescale removes
+//   <- JOB_ABORTED { text }                         to every other member,
+//      once, after an ABORT, or when the connection of a member closes
+//      without a LEAVE
+//
 // The coordinator does not look into address and table (the network addresses
 // of the processes of the job after the rescale).
 //
@@ -57,10 +69,15 @@ enum MsgType : uint32_t {
   COMMIT_REPLY = 7,
   QUERY_WAITING = 8,
   QUERY_WAITING_REPLY = 9,
+  WATCH = 10,
+  WATCH_REPLY = 11,
+  LEAVE = 12,
+  ABORT = 13,
+  JOB_ABORTED = 14,
 };
 
 // Changes with every incompatible change of the messages.
-constexpr uint32_t kProtocolVersion = 1;
+constexpr uint32_t kProtocolVersion = 2;
 constexpr uint32_t kHeaderBytes = 8;  // totalLen + type
 // Larger frames are refused on both sides: a stray connection (a port scan,
 // an HTTP request) would otherwise make the reader allocate gigabytes.
@@ -70,6 +87,8 @@ constexpr uint32_t kMaxFrameBytes = 64u << 20;
 constexpr uint32_t kMaxAddressBytes = 4096;
 // A token, non-empty, of at most this many bytes.
 constexpr uint32_t kMaxTokenBytes = 256;
+// A longer abort text is cut.
+constexpr uint32_t kMaxTextBytes = 2048;
 
 }  // namespace coord
 }  // namespace cmi

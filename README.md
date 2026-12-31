@@ -888,6 +888,12 @@ process-manager step goes through LCI's `LCT_pmi_abort`: under `srun` with
 `lcrun` ends the other processes itself when one exits with a failure; with
 the file PMI backend (no launcher) nothing else is needed.
 
+In a job that other processes have joined (`+coordinator`), an abort or a crash
+of any process ends the processes of the other launches too, through
+`charm_coordinator` (doc/internals/rescale.md, "When a process ends early").
+In those, flush functions (`CmiRegisterAbortFlush`, below) run on a thread that
+is no PE, where `CmiMyPe()` is 0, and the abort hook does not run.
+
 `CmiSetExitHook(fn)` registers a function that `ConverseExit` calls once per
 process with the exit code, on the thread of rank 0 (the thread that called
 `ConverseInit`), after every PE of the process has stopped and the node is
@@ -1069,7 +1075,8 @@ Processes can also be added. Start `charm_coordinator --port P`
 `+coordinator <host>:P`, and later, on any host that can reach both, the same
 program with the same options, `+pe 1` and `+newcomer`. The coordinator serves
 one job and keeps running after it ends, so the script that started it must stop
-it. The coordinator and
+it then, and not earlier: without it, an abort ends only the processes started
+with the one that aborts. The coordinator and
 all processes need the same `CHARM_COORDINATOR_TOKEN` in their environment. `CmiRescaleWaiting()` on
 process 0 returns how many wait, and a target of the number that stay plus
 `k` takes in `k` of them; they get the last numbers. In a process that is
