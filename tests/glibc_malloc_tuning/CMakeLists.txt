@@ -9,7 +9,7 @@ int main() { return 0; }" RECONVERSE_TESTS_GLIBC)
 
 if(RECONVERSE_TESTS_GLIBC AND NOT RECONVERSE_USE_JEMALLOC)
   add_reconverse_executable(glibc_malloc_tuning glibc_malloc_tuning.cpp)
-  set(_tuned "Reconverse> glibc malloc tuned: mmap threshold 32 MB, trim threshold 1 GB, top pad 32 MB \\(")
+  set(_tuned "Reconverse> glibc malloc tuned: mmap threshold 32 MB, trim threshold 32 MB, top pad 32 MB \\(")
   set(_pass "glibc_malloc_tuning: 16 MB block from [a-z]+: PASS")
 
   # name | expected block | environment | options ...
@@ -49,7 +49,7 @@ if(RECONVERSE_TESTS_GLIBC AND NOT RECONVERSE_USE_JEMALLOC)
   _gmt(tunables-mmap mmap "GLIBC_TUNABLES=glibc.malloc.tcache_count=7:glibc.malloc.mmap_threshold=131072:glibc.malloc.top_pad=0" +p 8)
   foreach(t env-mmap tunables-mmap)
     set_tests_properties(glibc_malloc_tuning-${t} PROPERTIES
-      PASS_REGULAR_EXPRESSION "glibc malloc tuned: trim threshold 1 GB; from the environment: mmap threshold, top pad \\(.*${_pass}")
+      PASS_REGULAR_EXPRESSION "glibc malloc tuned: trim threshold 32 MB; from the environment: mmap threshold, top pad \\(.*${_pass}")
   endforeach()
   _gmt(env-trim heap "MALLOC_TRIM_THRESHOLD_=131072" +p 8)
   set_tests_properties(glibc_malloc_tuning-env-trim PROPERTIES

@@ -263,7 +263,7 @@ first, setting it here may have no effect. See
 - **`+msg_free_history <N>`**: in builds with error checking (`RECONVERSE_ERROR_CHECKING`), each PE holds the last N messages it freed out of reuse (default 64; 1 to 65536; a message over 64 KiB is not held) and records where each was freed, so that a duplicate free of one aborts with the stack of the first free as well as its own. Without the option those builds still abort on a duplicate free, and on sending a freed message or receiving a freed shared-memory (IPC) block, while the message is among the last 64 its PE freed. Production builds have neither and leave the option in argv. See [Duplicate frees of messages](doc/internals/message-free-checks.md).
 - **`+randomized_msgq`**: run messages in a uniformly random order, for shaking out message-order races. See [Randomized message order](#randomized-message-order-randomized_msgq). Cannot be combined with `+old-scheduler`.
 - **`+randomized_seed <N>`**: base seed for `+randomized_msgq`. Defaults to a value taken from the wall clock; the startup banner prints the seed in use.
-- **`+glibc_tuned_malloc`**, **`+noglibc_tuned_malloc`**: on glibc systems, raise glibc's malloc thresholds at startup (`mallopt`: mmap threshold 32 MB, trim threshold 1 GB, top pad 32 MB) and print `Reconverse> glibc malloc tuned: ...`. On by default for processes of 8 or more PEs; `+glibc_tuned_malloc` turns it on for any process, `+noglibc_tuned_malloc` (also spelled `+no_glibc_tuned_malloc`) off. A setting that the environment gives (`GLIBC_TUNABLES` or glibc's `MALLOC_*_` variables) is kept. Accepted and ignored on other C libraries and with `RECONVERSE_USE_JEMALLOC`. See [glibc malloc tuning](#glibc-malloc-tuning-glibc_tuned_malloc).
+- **`+glibc_tuned_malloc`**, **`+noglibc_tuned_malloc`**: on glibc systems, raise glibc's malloc thresholds at startup (`mallopt`: mmap threshold 32 MB, trim threshold 32 MB, top pad 32 MB) and print `Reconverse> glibc malloc tuned: ...`. On by default for processes of 8 or more PEs; `+glibc_tuned_malloc` turns it on for any process, `+noglibc_tuned_malloc` (also spelled `+no_glibc_tuned_malloc`) off. A setting that the environment gives (`GLIBC_TUNABLES` or glibc's `MALLOC_*_` variables) is kept. Accepted and ignored on other C libraries and with `RECONVERSE_USE_JEMALLOC`. See [glibc malloc tuning](#glibc-malloc-tuning-glibc_tuned_malloc).
 - **`+nomempool_remote_free`**: with the LCI backend, a PE that frees a message from another PE's pool (a receive buffer another thread polled in, or a message another PE allocated) takes that pool's lock, as before. By default it instead pushes the block on a lock-free stack that the owner empties under its own lock the next time it allocates or frees one of its own blocks. `+mempool_remote_free`, the flag that turned this on before it was the default, is still accepted.
 - **`+lci_max_rdv_sends <num>`**: with the LCI backend, the most messages above LCI's buffer-copy limit (8116 bytes at the default 8 KiB packet) that a process keeps in flight. Each such message goes by LCI's rendezvous protocol and holds a packet of the pool receives are posted from until it completes; without a limit, a process sending many of them at once could take every packet and hang, unable to receive the replies that would release them (issue #257). Further ones wait in the queue described under [Sends that LCI cannot take at once](#sends-that-lci-cannot-take-at-once), and the PE carries on. Default: half of the LCI packets (`LCI_ATTR_NPACKETS`) that the preposted receives do not take, 30720 with one device and the default pool.
 - **`+lci_poll_yields_to_mr`** / **`+nolci_poll_yields_to_mr`**: with the LCI backend, while a PE registers or deregisters memory on a device (a zero-copy buffer, a message-pool block, or a get or put from unregistered memory of more than LCI's buffer-copy limit, 8116 bytes at the default packet size, which LCI registers itself), the other PEs leave that device unpolled; once it has gone unpolled for 1 ms, one poll goes ahead and the wait starts over. On by default on macOS with the OFI backend, off elsewhere. The libfabric providers take the lock a poll holds to register memory (tcp: the domain's progress lock; cxi: the endpoint's), and on macOS a PE polling in a loop took it back before the registering PE woke up: a two-process zero-copy example with two PEs per process ran 60-142 s instead of 1.4 s (issue #346). No such wait was seen on Linux, in reconverse's CI. With `+lci_send_stats`, each process prints at exit how many polls were skipped.
@@ -298,8 +298,15 @@ another. The tuning keeps that memory in the process instead. It sets, with
 `mallopt`:
 
 - mmap threshold 32 MB: smaller blocks come from glibc's heaps, not from mmap;
-- trim threshold 1 GB: the top of a heap is not given back below that;
-- top pad 32 MB: the extra memory glibc takes when it grows a heap.
+- trim threshold 32 MB: the top of a heap is not given back below that;
+- top pad 32 MB: the extra memory glibc takes when it grows a heap, and keeps
+  at the top when it gives memory back.
+
+The top pad is what keeps the memory of a burst of messages in the process: a
+trim returns only what lies above the pad, so the next burst reuses resident
+pages. NAMD below ran as fast, with at most one page fault per step, with any trim
+threshold from glibc's default to 1 GB; 32 MB gives back more of what a PE
+freed.
 
 It is on by default for processes of 8 or more PEs, whichever of `+p`, `+ppn`
 and `+pe` sets their number; `+noglibc_tuned_malloc` (or
@@ -322,9 +329,9 @@ before it has at least the top pad free at its end. A pad of 64 MB or more
 would therefore keep every heap a PE ever filled, and the process would hold
 the sum of the PEs' own peaks. With 8 PEs that in turn allocate, touch and
 free 400 MB in blocks of 64 KB (900 KB), the peak resident set was 660 (470)
-MB with glibc's defaults and 1450 (1250) MB tuned, on x86 and on Grace alike;
-a top pad of 256 MB gave 3220 (3250) MB. The main thread's heap, which serves PE 0, is given back only
-above the trim threshold, so a process can keep up to 1 GB that PE 0 freed.
+MB with glibc's defaults and 890-950 (760) MB tuned, on x86 and on Grace;
+with a trim threshold of 1 GB it was 1450 (1250) MB, and a top pad of 256 MB
+gave 3220 (3250) MB.
 
 **Multi-process runs with LCI.** Messages under 16 MB come from each PE's
 message pool, whose blocks are mmapped with or without the tuning, so the gain
@@ -346,9 +353,9 @@ median of 3, and peak resident set):
 
 | Colvars input | Without the tuning | Tuned | Charm++ 8.1.3 |
 |---|---|---|---|
-| none | 4.70, 655 MB | 4.70, 793 MB | 4.68, 653 MB |
-| coordination number | 9.02, 761 MB | 7.03, 1483 MB | 7.15, 1140 MB |
-| radius of gyration | 8.99, 859 MB | 6.58, 1576 MB | 6.57, 1186 MB |
+| none | 4.73, 656 MB | 4.70, 798 MB | 4.68, 653 MB |
+| coordination number | 8.91, 772 MB | 6.96, 1487 MB | 7.15, 1140 MB |
+| radius of gyration | 8.95, 858 MB | 6.51, 1576 MB | 6.57, 1186 MB |
 
 ### CPU affinity (`+setcpuaffinity`, `+pemap`)
 

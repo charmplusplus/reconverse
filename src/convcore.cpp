@@ -881,7 +881,7 @@ struct GlibcMallocSetting {
 static const GlibcMallocSetting glibcMallocSettings[] = {
     {M_MMAP_THRESHOLD, 32L << 20, "32 MB", "mmap threshold",
      "glibc.malloc.mmap_threshold", "MALLOC_MMAP_THRESHOLD_"},
-    {M_TRIM_THRESHOLD, 1L << 30, "1 GB", "trim threshold",
+    {M_TRIM_THRESHOLD, 32L << 20, "32 MB", "trim threshold",
      "glibc.malloc.trim_threshold", "MALLOC_TRIM_THRESHOLD_"},
     // below the size of a thread's heap (64 MB), so that glibc can unmap empty ones
     {M_TOP_PAD, 32L << 20, "32 MB", "top pad", "glibc.malloc.top_pad",
