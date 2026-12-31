@@ -430,7 +430,7 @@ int CmiRescaleNewNode(int oldNode);
    function must not start the program's work.
    CmiRescaleSetIdentity: in the start function, on one PE of the process: text
    that names the program and its build, one item a line. A process whose text
-   is not the job's does not join.
+   is not the job's does not join and exits with status 1.
    CmiRescaleWaiting: on process 0, the number of processes that wait to join.
    CmiRescaleFirstPass: the pass on which this process joined; 0 if it was
    there at the start.

@@ -540,8 +540,11 @@ int main(int argc, char **argv) {
       g_waitOnly = true;
     else if (strcmp(argv[i], "-otherbuild") == 0)
       g_otherBuild = true;
-    else if (strcmp(argv[i], "-otherpackets") == 0)
-      setenv("LCI_ATTR_PACKET_SIZE", "16384", 1);
+    else if (strcmp(argv[i], "-otherpackets") == 0) {
+      const char *job = getenv("LCI_ATTR_PACKET_SIZE"); // LCI's default is 8192
+      setenv("LCI_ATTR_PACKET_SIZE",
+             std::to_string(2 * (job ? atoi(job) : 8192)).c_str(), 1);
+    }
     else if (strcmp(argv[i], "-morehandlers") == 0)
       g_moreHandlers = true;
     else if (strcmp(argv[i], "-nowait") == 0)

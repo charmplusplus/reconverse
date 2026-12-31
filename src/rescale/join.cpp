@@ -1,6 +1,6 @@
 // The runtime's side of charm_coordinator (join.h). The address that a process
-// registers is a header, its build (join.h), and its network address;
-// the coordinator does not look into it.
+// registers is a header, its identity (join.h; that of a newcomer is empty), and
+// its network address; the coordinator does not look into it.
 
 #include "converse_internal.h"
 
@@ -24,7 +24,7 @@ namespace {
 
 using namespace cmi::coord;
 
-const uint32_t kMagic = 0x52534a33;
+const uint32_t kMagic = 0x52534a34;
 // How often a newcomer asks whether the job has started.
 const int kStartTriesPerSecond = 10;
 // A process aborts if the coordinator does not answer within this time.
@@ -32,7 +32,6 @@ const int kAnswerSeconds = 30;
 
 struct Header {
   uint32_t magic;
-  int32_t handlers;
   uint32_t identityBytes; // after the header
 };
 
@@ -45,9 +44,9 @@ JobView g_job;         // a process that joins: jobArguments()
 std::atomic<int> g_watchFd{-1};
 std::thread *g_watcher = nullptr;
 
-std::string makeAddress(int handlers, const std::string &identity,
+std::string makeAddress(const std::string &identity,
                         const std::vector<char> &addr) {
-  const Header h = {kMagic, handlers, (uint32_t)identity.size()};
+  const Header h = {kMagic, (uint32_t)identity.size()};
   std::string s((const char *)&h, sizeof(h));
   s.append(identity);
   s.append(addr.data(), addr.size());
@@ -60,7 +59,7 @@ std::string makeAddress(int handlers, const std::string &identity,
 
 // The header of an address, and where the network address starts in it.
 Header parse(const std::string &a, size_t *start) {
-  Header h = {0, 0, 0};
+  Header h = {0, 0};
   if (a.size() >= sizeof(h)) memcpy(&h, a.data(), sizeof(h));
   *start = sizeof(h) + h.identityBytes;
   if (h.magic != kMagic || *start > a.size()) h.magic = 0;
@@ -144,11 +143,10 @@ void startWatching(int fd) {
 
 } // namespace
 
-void registerJob(const std::string &where, int handlers,
-                 const std::string &identity,
+void registerJob(const std::string &where, const std::string &identity,
                  const std::vector<char> &addr, const std::string &arguments) {
   g_fd = connectTo(where);
-  const std::string a = makeAddress(handlers, identity, addr);
+  const std::string a = makeAddress(identity, addr);
   if (!register_job(g_fd, g_token, a.data(), (uint32_t)a.size(), arguments)) {
     abortIfSilent();
     CmiAbort("+coordinator %s: the job could not register: check "
@@ -206,37 +204,23 @@ bool jobArguments(const std::string &where, std::string *arguments,
   return true;
 }
 
-bool registerNewcomer(int handlers, const std::string &identity,
-                      const std::vector<char> &addr, std::string *why) {
-  const std::string a = makeAddress(handlers, identity, addr);
+std::string whyRefused(const std::string &identity) {
   size_t start = 0;
   const Header h = parse(g_job.address, &start);
-  if (h.magic != kMagic) {
-    *why = "the job runs another version of Converse";
-    return false;
-  }
+  if (h.magic != kMagic) return "the job runs another version of Converse";
   const std::string job = g_job.address.substr(sizeof(h), h.identityBytes);
-  if (identity != job) {
-    *why = difference(identity, job) + ": use the job's program, build and network settings";
-    return false;
-  }
+  if (identity == job) return "";
+  return difference(identity, job) +
+         ": use the job's program, build and network settings";
+}
+
+bool registerNewcomer(const std::vector<char> &addr) {
+  const std::string a = makeAddress("", addr);
   errno = 0;
-  char text[200] = "";
-  if (h.handlers != handlers)
-    snprintf(text, sizeof(text), "it registered %d handlers at its start, and "
-             "process 0 of the job %d: use the same program, and "
-             "register none in a mainchare", handlers, h.handlers);
-  else if (g_job.address.size() - start != addr.size())
-    snprintf(text, sizeof(text), "its network addresses have %zu bytes, and "
-             "the job's %zu: use the same network and number of devices",
-             addr.size(), g_job.address.size() - start);
-  else if (!register_newcomer(g_fd, g_token, a.data(), (uint32_t)a.size())) {
-    abortIfSilent();
-    snprintf(text, sizeof(text), "the job has ended, or the coordinator has "
-             "gone");
-  }
-  *why = text;
-  return why->empty();
+  if (register_newcomer(g_fd, g_token, a.data(), (uint32_t)a.size()))
+    return true;
+  abortIfSilent();
+  return false;
 }
 
 int pollAdmitted(int *node, int *numNodes, std::vector<char> *table) {

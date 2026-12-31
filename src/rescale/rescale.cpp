@@ -542,8 +542,13 @@ char **CmiRescaleJoinOptions(char **argv) {
 void CmiRescaleSetIdentity(const char *text) { g_identity = text; }
 
 // What a process that joins must have in common with the job, one item a line.
-static std::string identity() {
-  return "eager messages of up to " +
+static std::string identity(int handlers) {
+  return std::to_string(handlers) +
+         " Converse handlers at its start (register none in a mainchare)\n" +
+         "network addresses of " +
+         std::to_string(comm_backend::networkAddress().size()) +
+         " bytes (network and number of devices)\n" +
+         "eager messages of up to " +
          std::to_string(comm_backend::getMaxEagerBytes()) +
          " bytes (LCI_ATTR_PACKET_SIZE)\n" +
          g_identity;
@@ -559,7 +564,6 @@ static void joinJob() {
     CmiAbort("+newcomer: start each process that joins on its own (this one "
              "is of %d)\n", CmiNumNodes());
   std::vector<char> table;
-  std::string why;
   int node = -1, numNodes = 0, got = -1;
   // a handler that runs here can register others, which the job does not have
   while (CmiRescaleNonemptyQueues() != 0) CsdSchedulePoll();
@@ -567,15 +571,15 @@ static void joinJob() {
     return CmiRescaleStartupHandlerCount() + CmiRescaleLateHandlerCount();
   };
   const int handlers = countHandlers();
-  if (rescale_join::registerNewcomer(handlers, identity(),
-                                     comm_backend::networkAddress(), &why)) {
-    why = "the job has ended, or the coordinator has gone";
+  std::string refused = rescale_join::whyRefused(identity(handlers));
+  if (refused.empty() &&
+      rescale_join::registerNewcomer(comm_backend::networkAddress())) {
     while ((got = rescale_join::pollAdmitted(&node, &numNodes, &table)) == 0) {
       CsdSchedulePoll();
       usleep(1000);
       if (countHandlers() != handlers) {
-        why = "a Converse handler was registered while it waited; the job "
-              "does not have it";
+        refused = "a Converse handler was registered while it waited; the job "
+                  "does not have it";
         got = -1;
         break;
       }
@@ -584,8 +588,10 @@ static void joinJob() {
   quietMode = quietModeRequested;
   if (got < 0) {
     CmiError("Reconverse> +newcomer: this process did not join: %s\n",
-             why.c_str());
+             refused.empty() ? "the job has ended, or the coordinator has gone"
+                             : refused.c_str());
     CmiRescaleLeave();
+    if (!refused.empty()) exit(EXIT_FAILURE);
     longjmp(g_landing, 2);
   }
   while (CmiRescaleNonemptyQueues() != 0) CsdSchedulePoll();
@@ -607,8 +613,9 @@ void CmiRescaleStarted(void) {
   const char *why = CmiRescaleMembershipRefusal();
   if (why != nullptr) CmiAbort("+coordinator: %s\n", why);
   if (CmiMyNode() == 0)
-    rescale_join::registerJob(g_coordinator, CmiRescaleStartupHandlerCount(),
-                              identity(), comm_backend::networkAddress(), g_arguments);
+    rescale_join::registerJob(g_coordinator,
+                              identity(CmiRescaleStartupHandlerCount()),
+                              comm_backend::networkAddress(), g_arguments);
 }
 
 int ConverseCleanup(void) {
