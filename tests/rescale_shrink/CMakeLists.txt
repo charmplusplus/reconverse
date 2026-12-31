@@ -184,7 +184,7 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
     FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   set(_why_otherbuild "build 2., and the job .build 1.")
-  set(_why_otherpackets "network packets of [0-9]+ bytes., and the job .network packets of")
+  set(_why_otherpackets "eager messages of up to [0-9]+ bytes .LCI_ATTR_PACKET_SIZE.., and the job .eager")
   foreach(_other otherbuild otherpackets)
     add_test(NAME rescale_expand-${_other}-multinode
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"

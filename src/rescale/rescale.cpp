@@ -543,8 +543,9 @@ void CmiRescaleSetIdentity(const char *text) { g_identity = text; }
 
 // What a process that joins must have in common with the job, one item a line.
 static std::string identity() {
-  return "network packets of " +
-         std::to_string(comm_backend::getMaxEagerBytes()) + " bytes\n" +
+  return "eager messages of up to " +
+         std::to_string(comm_backend::getMaxEagerBytes()) +
+         " bytes (LCI_ATTR_PACKET_SIZE)\n" +
          g_identity;
 }
 

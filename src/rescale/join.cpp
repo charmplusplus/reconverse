@@ -51,6 +51,10 @@ std::string makeAddress(int handlers, const std::string &identity,
   std::string s((const char *)&h, sizeof(h));
   s.append(identity);
   s.append(addr.data(), addr.size());
+  if (s.size() > kMaxAddressBytes)
+    CmiAbort("+coordinator: the network addresses and the text of "
+             "CmiRescaleSetIdentity take %zu bytes; at most %u can be registered\n",
+             s.size(), kMaxAddressBytes);
   return s;
 }
 
@@ -63,7 +67,7 @@ Header parse(const std::string &a, size_t *start) {
   return h;
 }
 
-// The first line in which two builds differ; empty if none does.
+// The first line in which two builds differ.
 std::string difference(const std::string &mine, const std::string &job) {
   std::istringstream a(mine), b(job);
   std::string x, y;
@@ -72,7 +76,7 @@ std::string difference(const std::string &mine, const std::string &job) {
     if (!std::getline(b, y)) y.clear();
     if (x != y) return "it has \"" + x + "\", and the job \"" + y + "\"";
   } while (a || b);
-  return "";
+  return "it has another number of empty lines";
 }
 
 int connectTo(const std::string &where) {
@@ -211,10 +215,9 @@ bool registerNewcomer(int handlers, const std::string &identity,
     *why = "the job runs another version of Converse";
     return false;
   }
-  const std::string d = difference(
-      identity, g_job.address.substr(sizeof(h), h.identityBytes));
-  if (!d.empty()) {
-    *why = d + ": use the job's program, build and network settings";
+  const std::string job = g_job.address.substr(sizeof(h), h.identityBytes);
+  if (identity != job) {
+    *why = difference(identity, job) + ": use the job's program, build and network settings";
     return false;
   }
   errno = 0;
