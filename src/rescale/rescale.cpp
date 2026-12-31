@@ -572,8 +572,8 @@ static void joinJob() {
   }
   quietMode = quietModeRequested;
   if (got < 0) {
-    CmiPrintf("Reconverse> +newcomer: this process did not join: %s\n",
-              why.c_str());
+    CmiError("Reconverse> +newcomer: this process did not join: %s\n",
+             why.c_str());
     CmiRescaleLeave();
     longjmp(g_landing, 2);
   }

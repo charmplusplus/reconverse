@@ -100,12 +100,19 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
     set_tests_properties(rescale_expand-setcpuaffinity-multinode PROPERTIES
       PASS_REGULAR_EXPRESSION "newcomer: .setcpuaffinity is not applied.*rescale_shrink: PASS"
       FAIL_REGULAR_EXPRESSION "set PE 2 |a process that joined failed|no PASS line|a false abort")
+    # each launch has its own +pemap
+    add_test(NAME rescale_expand-ownmap-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink> "+1 -oncore -distinct"
+                     $<TARGET_FILE:charm_coordinator> ownmap)
+    set_tests_properties(rescale_expand-ownmap-multinode PROPERTIES TIMEOUT 60
+                         ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
     # those that stay keep their CPUs
     rescale_shrink_test(rescale_shrink-pemap-multinode 4 "1 -distinct +pemap 0-3")
   endif()
   rescale_expand_test(rescale_expand-server-multinode 1 1 "+1 ++server-port 0")
   set_tests_properties(rescale_expand-server-multinode PROPERTIES
-    PASS_REGULAR_EXPRESSION "ignored; process 0 of the job has the CCS server.*Server IP =.*rescale_shrink: PASS"
+    PASS_REGULAR_EXPRESSION "Server IP =.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "Server IP =.*Server IP =|a process that joined failed|no PASS line|a false abort")
   # The coordinator is lost: the job can still remove processes
   add_test(NAME rescale_expand-coordgone-multinode
@@ -132,6 +139,13 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
   set_tests_properties(rescale_expand-options-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "other arguments than the job, and uses the job's:[^\n]* -joboption.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "a process that joined failed|no PASS line|a false abort"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  add_test(NAME rescale_expand-badtoken-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 1 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "+1"
+                   $<TARGET_FILE:charm_coordinator> badtoken)
+  set_tests_properties(rescale_expand-badtoken-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: the coordinator closed the connection.*left after rescale 0"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # Processes that do not join: the job ends while one waits; one registers
   # other handlers than the job

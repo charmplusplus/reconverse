@@ -1075,7 +1075,7 @@ Processes can also be added. Start `charm_coordinator --port P`
 `+coordinator <host>:P`, and later, on any host that can reach both, the same
 program with the same `+coordinator`, `+pe 1` and `+newcomer`. Its start function gets
 the job's arguments, which the coordinator has; only `+pe`, `+p`, `+ppn`, `+pemap` and
-`+setcpuaffinity` are taken from its own command line. A program that reads its
+`+setcpuaffinity` (see below) are taken from its own command line. A program that reads its
 arguments before `ConverseInitRescalable` sees its own. The coordinator serves
 one job and keeps running after it ends, so the script that started it must stop
 it then, and not earlier: without it, an abort ends only the processes started
@@ -1090,7 +1090,7 @@ the number of processes that were in the job before. A process that joins
 applies `+pemap` when it has its PE number. The others keep their CPUs, so
 that CPU can be one that another process holds. With `+setcpuaffinity` alone it
 runs unbound. It ignores `++server` and
-`++server-port`, with a warning: process 0 has the CCS server.
+`++server-port`: process 0 has the CCS server.
 
 `CmiRescaleMembershipRefusal()` returns `NULL` when the run can remove
 processes, and otherwise the reason: one of `CmiRescaleRefusal()` (below), a

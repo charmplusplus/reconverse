@@ -240,6 +240,7 @@ int main(int argc, char **argv) {
   CHECK(refused(REGISTER_NEWCOMER, payload("", "stranger")));
   CHECK(refused(QUERY_WAITING, payload(g_token + "x")));
   CHECK(refused(REGISTER_JOB, payload(g_token, big.c_str(), "")));
+  CHECK(refused(REGISTER_JOB, payload(g_token, "no arguments")));
   CHECK(refused(REGISTER_NEWCOMER, payload(g_token, big.c_str())));
   CHECK(refused(QUERY_JOB, payload(g_token + "x")));
   WaitingView w;

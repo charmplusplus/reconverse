@@ -46,6 +46,7 @@ for why in "REGISTER_JOB with a wrong token" \
            "REGISTER_NEWCOMER address longer than kMaxAddressBytes" \
            "frame not complete within --io-timeout" \
            "REGISTER_JOB repeated" \
+           "malformed REGISTER_JOB" \
            "unknown message type or protocol version" \
            "COMMIT from another process than process 0" \
            "malformed REGISTER_NEWCOMER"; do
