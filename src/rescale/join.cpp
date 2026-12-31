@@ -208,9 +208,12 @@ int pollAdmitted(int *node, int *numNodes, std::vector<char> *table) {
   return 1;
 }
 
-void reportAbort(const char *text) {
+void reportAbort(int pe, const char *text) {
   const int fd = g_watchFd.exchange(-1);
-  if (fd >= 0) report_abort(fd, text);
+  if (fd < 0) return;
+  char s[kMaxTextBytes + 1];
+  snprintf(s, sizeof(s), "PE %d aborted: %s", pe, text);
+  report_abort(fd, s);
 }
 
 void close() {

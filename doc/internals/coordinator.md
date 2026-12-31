@@ -18,13 +18,13 @@ Process 0 of the job, the processes that wait to join and those that have joined
 | `JOB_ABORTED` (text) | the coordinator, to every other member, once | none |
 
 - When a member sends `ABORT`, or its connection closes without a `LEAVE`, the coordinator sends `JOB_ABORTED` to the others, with the text of the `ABORT` or with one that says that a process ended without exiting. What the processes do then is in [rescale.md](rescale.md), "When a process ends early".
-- The job has ended when the connection of process 0 closes. The coordinator then closes the connections of those that wait, and refuses every later request.
+- The job has ended when process 0's first connection (`jobFd_`) closes. The coordinator then closes the connections of those that wait, and refuses every later request.
 - A request is refused by closing its connection; the coordinator prints the reason.
 - The second word of a frame holds `kProtocolVersion` and the message type. A frame of another version is refused as an unknown message. Raise the version with every incompatible change.
 
 ## Out of file descriptors
 
-At startup the coordinator raises its open-file soft limit to the hard limit. It can still run out of descriptors, when more processes wait to join than the limit allows.
+At startup the coordinator raises its open-file soft limit to the hard limit. It holds two connections of process 0, one of each process that waits, and one of each that has joined and not left. It can still run out of descriptors, when these are more than the limit allows (the hard limit, at most 10240).
 
 When `accept()` fails with `EMFILE` or `ENFILE`, the connection stays in the listener's queue:
 

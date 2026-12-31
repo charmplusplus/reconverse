@@ -52,7 +52,8 @@ struct Client {
   std::string address;
 };
 
-// Each process that waits holds a connection: raises the soft limit on open
+// Process 0 holds two connections, and each process that waits or has joined
+// one: raises the soft limit on open
 // files to the hard one, at most kMaxFiles (macOS refuses "unlimited").
 void raiseFdLimit() {
   const rlim_t kMaxFiles = 10240;
@@ -400,7 +401,7 @@ class Coordinator {
     LOG("COMMIT of %u processes, %zu of %zu newcomers there: %s", numNodes,
         fds.size(), ids.size(), done ? "done" : "refused");
     // All are members before the first is written to: if that fails, the others
-    // are told.
+    // are told, and process 0 gets a refusal.
     for (size_t i = 0; done && i < fds.size(); ++i) {
       clients_[fds[i]].isPending = false;
       clients_[fds[i]].isMember = true;
@@ -408,7 +409,7 @@ class Coordinator {
           std::find(pendingFds_.begin(), pendingFds_.end(), fds[i]));
     }
     for (size_t i = 0; done && i < fds.size(); ++i) {
-      if (clients_.count(fds[i]) == 0) continue;
+      if (jobAborted_) break;
       std::vector<uint8_t> buf;
       put_u32(buf, static_cast<uint32_t>(numNodes - ids.size() + i));
       put_u32(buf, numNodes);
@@ -416,7 +417,7 @@ class Coordinator {
       send(fds[i], INTEGRATE, buf);
     }
     std::vector<uint8_t> buf;
-    put_u32(buf, done);
+    put_u32(buf, done && !jobAborted_);
     send(fd, COMMIT_REPLY, buf);
   }
 };

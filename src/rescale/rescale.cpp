@@ -493,9 +493,9 @@ static void joinJob() {
   int node = -1, numNodes = 0, got = -1;
   // a handler that runs here can register others, which the job does not have
   while (CmiRescaleNonemptyQueues() != 0) CsdSchedulePoll();
-  if (rescale_join::registerNewcomer(g_coordinator,
-                                     CmiRescaleStartupHandlerCount() +
-                                         CmiRescaleLateHandlerCount(),
+  const int handlers =
+      CmiRescaleStartupHandlerCount() + CmiRescaleLateHandlerCount();
+  if (rescale_join::registerNewcomer(g_coordinator, handlers,
                                      comm_backend::networkAddress(), &why)) {
     why = "the job has ended, or the coordinator has gone";
     while ((got = rescale_join::pollAdmitted(&node, &numNodes, &table)) == 0) {
@@ -511,6 +511,9 @@ static void joinJob() {
     longjmp(g_landing, 2);
   }
   while (CmiRescaleNonemptyQueues() != 0) CsdSchedulePoll();
+  if (CmiRescaleStartupHandlerCount() + CmiRescaleLateHandlerCount() != handlers)
+    CmiAbort("+newcomer: a Converse handler was registered while this process "
+             "waited to join; the job does not have it\n");
   comm_backend::join(table, numNodes, node);
   shareState(node);
   _Cmi_rescaleMembershipChanged = true;

@@ -891,6 +891,8 @@ the file PMI backend (no launcher) nothing else is needed.
 In a job that other processes have joined (`+coordinator`), an abort or a crash
 of any process ends the processes of the other launches too, through
 `charm_coordinator` (doc/internals/rescale.md, "When a process ends early").
+In those, flush functions (`CmiRegisterAbortFlush`, below) run on a thread that
+is no PE, where `CmiMyPe()` is 0, and the abort hook does not run.
 
 `CmiSetExitHook(fn)` registers a function that `ConverseExit` calls once per
 process with the exit code, on the thread of rank 0 (the thread that called

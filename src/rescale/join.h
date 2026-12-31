@@ -35,7 +35,7 @@ int pollAdmitted(int *node, int *numNodes, std::vector<char> *table);
 // In CmiAbort: sends the reason to the processes of the job that other launches
 // started, which end too. Does nothing in a process without such a
 // connection, or that ends because of such a message. Does not wait.
-void reportAbort(const char *text);
+void reportAbort(int pe, const char *text);
 
 // At exit, and when a rescale removes this process.
 void close();

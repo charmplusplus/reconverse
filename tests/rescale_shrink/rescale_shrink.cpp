@@ -36,6 +36,9 @@
 // -die=abort:<rank>, -die=kill:<rank>: after the last step the process of that
 // launch rank aborts, or is killed, and the PEs of all others never return to
 // the scheduler. Every process of the job must end.
+// -stopjoin=<pid>: PE 0 stops that process, which waits to join, before the first
+// step takes it in; expand.sh kills it once the coordinator has admitted it.
+// -waithandler: a process that joins registers a handler while it waits.
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
 // its number (Linux; for steps that renumber no process).
 // -distinct: in each pass every PE must be bound to one CPU, and no two to the
@@ -92,6 +95,8 @@ bool g_noWait = false;                 // -nowait
 std::string g_lateHandler;             // -latehandler=
 bool g_startRequest = false;           // -startrequest
 bool g_joinHandler = false;            // -joinhandler
+bool g_waitHandler = false;            // -waithandler
+int g_stopJoin = 0;                    // -stopjoin=<pid of the one that waits>
 bool g_moreHandlers = false;           // -morehandlers
 int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
@@ -318,6 +323,7 @@ void armHandler(void *v) {
     CmiRescaleWaiting(); // asks the coordinator
     g_stopCoord = 0;
   }
+  if (g_stopJoin > 0 && CmiMyPe() == 0) kill(g_stopJoin, SIGSTOP);
   if (g_waitExit > 0 && CmiMyPe() == 0)
     while (kill(g_waitExit, 0) == 0) usleep(1000); // until expand.sh reaps it
   g_waitExit = 0;
@@ -393,6 +399,10 @@ void start(int, char **argv) {
   if (g_moreHandlers) CmiRegisterHandler(queuedHandler);
   if (CmiRescaleJoining()) {
     if (g_joinHandler) sendEmpty(CmiMyPe(), registerH);
+    // at the first scheduler poll, which comes after the registration
+    if (g_waitHandler)
+      CcdCallOnCondition(CcdSCHEDLOOP, [](void *) { CmiRegisterHandler(queuedHandler); },
+                         nullptr);
     return;
   }
   const int pass = CmiRescalePass();
@@ -519,6 +529,10 @@ int main(int argc, char **argv) {
       g_startRequest = true;
     else if (strcmp(argv[i], "-joinhandler") == 0)
       g_joinHandler = true;
+    else if (strcmp(argv[i], "-waithandler") == 0)
+      g_waitHandler = true;
+    else if (strncmp(argv[i], "-stopjoin=", 10) == 0)
+      g_stopJoin = atoi(argv[i] + 10);
     else if (strcmp(argv[i], "-askanyway") == 0)
       g_askAnyway = true;
     else if (strcmp(argv[i], "-distinct") == 0)
