@@ -1075,7 +1075,8 @@ Processes can also be added. Start `charm_coordinator --port P`
 `+coordinator <host>:P`, and later, on any host that can reach both, the same
 program with the same options, `+pe 1` and `+newcomer`. The coordinator serves
 one job and keeps running after it ends, so the script that started it must stop
-it. The coordinator and
+it then, and not earlier: without it, an abort ends only the processes started
+with the one that aborts. The coordinator and
 all processes need the same `CHARM_COORDINATOR_TOKEN` in their environment. `CmiRescaleWaiting()` on
 process 0 returns how many wait, and a target of the number that stay plus
 `k` takes in `k` of them; they get the last numbers. In a process that is

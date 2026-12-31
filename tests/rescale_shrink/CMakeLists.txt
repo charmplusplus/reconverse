@@ -138,13 +138,22 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
-  # the handler is registered while the process waits
+  # the handler is registered before the process waits for the coordinator
   add_test(NAME rescale_expand-refusedlate-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "1"
                    $<TARGET_FILE:charm_coordinator> refused -joinhandler)
   set_tests_properties(rescale_expand-refusedlate-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "a false abort"
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  # the handler is registered while the process waits for its admission
+  add_test(NAME rescale_expand-waithandler-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1"
+                   $<TARGET_FILE:charm_coordinator> refused -waithandler)
+  set_tests_properties(rescale_expand-waithandler-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: a Converse handler was registered while it waited.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # A handler that a process that joins lacks: a request that only removes
@@ -210,10 +219,6 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
                     "Reason: (PE 2 aborted: )?asked to die")
   # killed between its admission and the barrier of the new processes
   rescale_dies_test(killadmitted stopjoin 1 "+1" ${_ended} "status 137")
-  # a handler registered while the process waits for its admission
-  rescale_dies_test(waithandler dies 1 "+1 -waithandler"
-                    "PE 0 aborted: .newcomer: a Converse handler was registered while"
-                    "Reason: .newcomer: a Converse handler was registered while")
   rescale_expand_test(rescale_expand-srcrank-multinode 3 2 "1,2+2 1 +0")
   set_tests_properties(rescale_expand-srcrank-multinode PROPERTIES
                        ENVIRONMENT "LCI_ATTR_BACKEND=ofi;LCI_OFI_RANK_FROM_SRC=1")
