@@ -183,6 +183,18 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
     PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "a false abort"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  set(_why_otherbuild "build 2., and the job .build 1.")
+  set(_why_otherpackets "network packets of [0-9]+ bytes., and the job .network packets of")
+  foreach(_other otherbuild otherpackets)
+    add_test(NAME rescale_expand-${_other}-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink> "1"
+                     $<TARGET_FILE:charm_coordinator> refused -${_other})
+    set_tests_properties(rescale_expand-${_other}-multinode PROPERTIES TIMEOUT 60
+      PASS_REGULAR_EXPRESSION "did not join: it has .${_why_${_other}}.*rescale_shrink: PASS"
+      FAIL_REGULAR_EXPRESSION "a false abort"
+      ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  endforeach()
   # the handler is registered before the process registers with the coordinator
   add_test(NAME rescale_expand-refusedlate-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"

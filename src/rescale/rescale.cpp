@@ -75,6 +75,7 @@ int g_keptNodes = 0;
 // The value of +coordinator, empty without it, and whether +newcomer is given.
 std::string g_coordinator;
 std::string g_arguments; // the command line, if there is a coordinator
+std::string g_identity;  // CmiRescaleSetIdentity
 bool g_newcomer = false;
 // The survivor pass on which this process joined, 0 if it was there at the
 // start.
@@ -538,6 +539,15 @@ char **CmiRescaleJoinOptions(char **argv) {
   return argv;
 }
 
+void CmiRescaleSetIdentity(const char *text) { g_identity = text; }
+
+// What a process that joins must have in common with the job, one item a line.
+static std::string identity() {
+  return "network packets of " +
+         std::to_string(comm_backend::getMaxEagerBytes()) + " bytes\n" +
+         g_identity;
+}
+
 // A process that joins, when its start function has returned: it is a job of
 // one process. It waits until the coordinator admits it, runs what its own queues hold, and
 // enters the survivor pass with the others.
@@ -556,8 +566,8 @@ static void joinJob() {
     return CmiRescaleStartupHandlerCount() + CmiRescaleLateHandlerCount();
   };
   const int handlers = countHandlers();
-  if (rescale_join::registerNewcomer(handlers, comm_backend::networkAddress(),
-                                     &why)) {
+  if (rescale_join::registerNewcomer(handlers, identity(),
+                                     comm_backend::networkAddress(), &why)) {
     why = "the job has ended, or the coordinator has gone";
     while ((got = rescale_join::pollAdmitted(&node, &numNodes, &table)) == 0) {
       CsdSchedulePoll();
@@ -597,7 +607,7 @@ void CmiRescaleStarted(void) {
   if (why != nullptr) CmiAbort("+coordinator: %s\n", why);
   if (CmiMyNode() == 0)
     rescale_join::registerJob(g_coordinator, CmiRescaleStartupHandlerCount(),
-                              comm_backend::networkAddress(), g_arguments);
+                              identity(), comm_backend::networkAddress(), g_arguments);
 }
 
 int ConverseCleanup(void) {
@@ -792,6 +802,7 @@ int CmiRescaleKeptNodes(void) { return CmiNumNodes(); }
 int CmiRescaleFirstPass(void) { return 0; }
 
 int CmiRescaleJoining(void) { return 0; }
+void CmiRescaleSetIdentity(const char *) {}
 
 int CmiRescaleWaiting(void) { return 0; }
 

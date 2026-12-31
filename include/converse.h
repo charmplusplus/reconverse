@@ -423,17 +423,21 @@ int CmiRescaleNewNode(int oldNode);
 /* Processes that join. A job started with +coordinator <host>:<port>
    registers with the charm_coordinator there. A process started on its own,
    with the same program and +coordinator plus +newcomer, runs the start function
-   with the job's arguments as a job of one process, waits until a rescale takes it in, and then runs the
-   survivor pass with the others. If the job ends first, it returns from
-   ConverseInitRescalable.
+   with the job's arguments as a job of one process, waits until a rescale takes
+   it in, and then runs the survivor pass with the others. If the job ends first,
+   it returns from ConverseInitRescalable.
    CmiRescaleJoining: 1 on the first pass of such a process, whose start
    function must not start the program's work.
+   CmiRescaleSetIdentity: in the start function, on one PE of the process: text
+   that names the program and its build, one item a line. A process whose text
+   is not the job's does not join.
    CmiRescaleWaiting: on process 0, the number of processes that wait to join.
    CmiRescaleFirstPass: the pass on which this process joined; 0 if it was
    there at the start.
    CmiRescaleKeptNodes: after a rescale that changed the set of processes, how
    many stayed; the processes numbered from there on have just joined. */
 int CmiRescaleJoining(void);
+void CmiRescaleSetIdentity(const char *text);
 int CmiRescaleWaiting(void);
 int CmiRescaleFirstPass(void);
 int CmiRescaleKeptNodes(void);
