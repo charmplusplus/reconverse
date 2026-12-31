@@ -2383,6 +2383,10 @@ void CmiAbort(const char *format, ...) {
   formatMessage(stackmsg, sizeof(stackmsg), &newmsg, format, args);
   va_end(args);
   CmiAbortHelper("Called CmiAbort", newmsg, NULL, 1, 0);
+#if CMK_SHRINK_EXPAND
+  /* First, as the steps below can block: other launches of this job. */
+  rescale_join::reportAbort(CmiMyPe(), newmsg);
+#endif
   CmiPrintStackTrace(1); // skip CmiAbort's own frame
 
   /* Before the hook, which may end the process (MPI_Abort). */
@@ -2394,6 +2398,16 @@ void CmiAbort(const char *format, ...) {
      its default disposition before abort(). */
   runAbortHook(1, newmsg);
   comm_backend::abortAll(1, newmsg);
+  std::signal(SIGABRT, SIG_DFL);
+  abort();
+}
+
+void CmiAbortWithJob(const char *reason) {
+  CmiError("------- Process %d Exiting: another process of the job, of another "
+           "launch, has ended ------\nReason: %s\n",
+           Cmi_mynode, reason);
+  runAbortFlush();
+  comm_backend::abortAll(1, reason);
   std::signal(SIGABRT, SIG_DFL);
   abort();
 }

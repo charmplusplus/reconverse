@@ -10,9 +10,13 @@
 #include "join.h"
 
 #include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <atomic>
+#include <thread>
 
 namespace rescale_join {
 namespace {
@@ -33,6 +37,10 @@ struct Header {
 int g_fd = -1;
 std::string g_token;
 WaitingView g_waiting; // process 0: the last poll()
+// This process's connection as a member of the job (protocol.h), and the
+// thread that reads it. -1 before it is one, and once it has left or aborts.
+std::atomic<int> g_watchFd{-1};
+std::thread *g_watcher = nullptr;
 
 std::string makeAddress(int handlers, const std::vector<char> &addr) {
   const Header h = {kMagic, handlers};
@@ -41,7 +49,7 @@ std::string makeAddress(int handlers, const std::vector<char> &addr) {
   return s;
 }
 
-void connectTo(const std::string &where) {
+int connectTo(const std::string &where) {
   const size_t colon = where.rfind(':');
   const int port =
       colon == std::string::npos ? 0 : atoi(where.c_str() + colon + 1);
@@ -52,12 +60,18 @@ void connectTo(const std::string &where) {
     CmiAbort("+coordinator: set CHARM_COORDINATOR_TOKEN to the token that "
              "charm_coordinator was started with\n");
   g_token = token;
-  g_fd = connect_blocking(where.substr(0, colon).c_str(), port);
-  if (g_fd < 0)
+  const int fd = connect_blocking(where.substr(0, colon).c_str(), port);
+  if (fd < 0)
     CmiAbort("+coordinator %s: cannot connect: %s\n", where.c_str(),
              strerror(errno));
-  set_io_timeout(g_fd, kAnswerSeconds);
+  set_io_timeout(fd, kAnswerSeconds);
   errno = 0;
+  return fd;
+}
+
+void closeRequests() {
+  if (g_fd >= 0) ::close(g_fd);
+  g_fd = -1;
 }
 
 // After a call to the coordinator that failed; errno was 0 before the call.
@@ -65,7 +79,7 @@ void connectTo(const std::string &where) {
 // first: the coordinator admits no process for one that has gone.
 void abortIfSilent() {
   if (errno != EAGAIN && errno != EWOULDBLOCK) return;
-  close();
+  closeRequests();
   CmiAbort("+coordinator: the coordinator did not answer within %d s\n",
            kAnswerSeconds);
 }
@@ -76,21 +90,43 @@ void coordinatorGone() {
   abortIfSilent();
   CmiPrintf("Reconverse> +coordinator: the coordinator has gone; no process "
             "can join this job any more\n");
-  close();
+  closeRequests();
   g_waiting = WaitingView();
+}
+
+// The thread sleeps in a read, so that the message is seen also while the PE
+// waits in a rescale's barrier or runs a long handler. If the coordinator
+// itself goes, the job goes on.
+void startWatching(int fd) {
+  set_io_timeout(fd, 0);
+  // Signals go to the PEs.
+  sigset_t all, old;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &old);
+  g_watchFd = fd;
+  g_watcher = new std::thread([fd] {
+    std::string text;
+    if (await_job_aborted(fd, &text) && g_watchFd.exchange(-1) >= 0)
+      CmiAbortWithJob(text.c_str());
+  });
+  pthread_sigmask(SIG_SETMASK, &old, nullptr);
 }
 
 } // namespace
 
 void registerJob(const std::string &where, int handlers,
                  const std::vector<char> &addr) {
-  connectTo(where);
+  g_fd = connectTo(where);
   const std::string a = makeAddress(handlers, addr);
   if (!register_job(g_fd, g_token, a.data(), (uint32_t)a.size())) {
     abortIfSilent();
     CmiAbort("+coordinator %s: the job could not register: check "
              "charm_coordinator's token and its output\n", where.c_str());
   }
+  const int fd = connectTo(where);
+  if (!watch(fd, g_token))
+    CmiAbort("+coordinator %s: the coordinator has gone\n", where.c_str());
+  startWatching(fd);
 }
 
 int poll() {
@@ -116,14 +152,14 @@ void commit(int numNodes, const std::vector<char> &table, int joining) {
                          (uint32_t)table.size(), ids))
     return;
   abortIfSilent();
-  close();
+  closeRequests();
   CmiAbort("ConverseCleanup: a process that was to join, or the "
            "coordinator, has gone\n");
 }
 
 bool registerNewcomer(const std::string &where, int handlers,
                       const std::vector<char> &addr, std::string *why) {
-  connectTo(where);
+  g_fd = connectTo(where);
   const std::string a = makeAddress(handlers, addr);
   WaitingView job;
   do {
@@ -164,16 +200,35 @@ int pollAdmitted(int *node, int *numNodes, std::vector<char> *table) {
   uint32_t id = 0, n = 0;
   std::string t;
   if (!await_integrate(g_fd, &id, &n, &t)) return -1;
-  close();
+  startWatching(g_fd);
+  g_fd = -1;
   *node = (int)id;
   *numNodes = (int)n;
   table->assign(t.begin(), t.end());
   return 1;
 }
 
+void reportAbort(int pe, const char *text) {
+  const int fd = g_watchFd.exchange(-1);
+  if (fd < 0) return;
+  char s[kMaxTextBytes + 1];
+  snprintf(s, sizeof(s), "PE %d aborted: %s", pe, text);
+  report_abort(fd, s);
+}
+
 void close() {
-  if (g_fd >= 0) ::close(g_fd);
-  g_fd = -1;
+  if (g_watcher != nullptr) {
+    const int fd = g_watchFd.exchange(-1);
+    // The thread is ending this process.
+    if (fd < 0) for (;;) pause();
+    leave(fd);
+    shutdown(fd, SHUT_RDWR); // ends the thread's read
+    g_watcher->join();
+    delete g_watcher;
+    g_watcher = nullptr;
+    ::close(fd);
+  }
+  closeRequests();
 }
 
 } // namespace rescale_join

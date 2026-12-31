@@ -189,6 +189,9 @@ int CmiRescaleNonemptyQueues(void);
 // A process that left the job at the rescale point: ends Converse here without
 // waiting for the others, and returns (convcore.cpp).
 void CmiRescaleLeave(void);
+// Ends this process because another one of the job, of another launch, has
+// ended; its launcher ends the rest of its launch. For any thread.
+[[noreturn]] void CmiAbortWithJob(const char *reason);
 // Sets this process's place in the job after a membership change
 // (convcore.cpp).
 void CmiRescaleSetNodes(int myNode, int numNodes);

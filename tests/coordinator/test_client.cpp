@@ -84,6 +84,13 @@ bool closedNow(int fd) {
   return n == 0 || (n < 0 && errno == ECONNRESET);
 }
 
+// Bytes that have arrived on fd and are not read yet; -1 if it is closed.
+int pending(int fd) {
+  char b[64];
+  ssize_t n = recv(fd, b, sizeof(b), MSG_PEEK | MSG_DONTWAIT);
+  return n > 0 ? (int)n : n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+}
+
 // Sends one frame on a fresh connection and checks that the coordinator
 // closes the connection in answer.
 bool refused(uint32_t type, const std::vector<uint8_t> &p) {
@@ -162,6 +169,25 @@ int jobEnded() {
   return 0;
 }
 
+int aborted() {
+  int j = job("zero"), m = connectOne(), nc = newcomer("new");
+  CHECK(watch(m, g_token));
+  WaitingView w;
+  CHECK(query_waiting(j, g_token, &w) && w.waiting.size() == 1);
+  // not a member yet
+  CHECK(refused(ABORT, payload("why")));
+  CHECK(commit(j, 2, "table", 5, {w.waiting[0].id}));
+  CHECK(integrated(nc, 1, 2, "table"));
+  std::string text;
+  report_abort(nc, std::string(kMaxTextBytes + 9, 'x').c_str());
+  CHECK(await_job_aborted(m, &text) && text.size() == kMaxTextBytes);
+  close(nc);
+  close(m);
+  close(j);
+  printf("coordinator_test: PASS\n");
+  return 0;
+}
+
 int givenUp(pid_t coordinator) {
   int j = job("zero");
   int nc = newcomer("new");
@@ -186,8 +212,9 @@ int givenUp(pid_t coordinator) {
 int main(int argc, char **argv) {
   const std::string mode = argc > 3 ? argv[3] : "";
   if (argc < 3 || (argc > 3 && mode != "fds" && mode != "ended" &&
+                   mode != "aborted" &&
                    (mode != "givenup" || argc != 5))) {
-    fprintf(stderr, "Usage: %s HOST PORT [fds|ended|givenup PID]\n", argv[0]);
+    fprintf(stderr, "Usage: %s HOST PORT [fds|ended|aborted|givenup PID]\n", argv[0]);
     return 1;
   }
   g_host = argv[1];
@@ -197,6 +224,7 @@ int main(int argc, char **argv) {
   g_token = tok;
   if (mode == "fds") return fdExhaustion();
   if (mode == "ended") return jobEnded();
+  if (mode == "aborted") return aborted();
   if (mode == "givenup") return givenUp(atoi(argv[4]));
 
   // Refused before the job registers: a stranger taking its place (which would
@@ -294,11 +322,18 @@ int main(int argc, char **argv) {
   CHECK(w.waiting[0].address == "new-a" && w.waiting[1].address == "new-c");
   const uint32_t ida = w.waiting[0].id, idc = w.waiting[1].id;
 
-  // Admitted: c as 3 and a as 4 of 5.
+  // Process 0 as a member, and one without the token.
+  CHECK(refused(WATCH, payload(g_token + "x")));
+  const int m = connectOne();
+  CHECK(watch(m, g_token));
+
+  // Admitted: c as 3 and a as 4 of 5. a leaves, which nobody is told.
   CHECK(commit(j, 5, "table-1", 7, {idc, ida}));
   CHECK(integrated(c, 3, 5, "table-1") && integrated(a, 4, 5, "table-1"));
+  CHECK(leave(a));
   close(a);
   CHECK(query_waiting(j, g_token, &w) && w.waiting.empty());
+  CHECK(pending(m) == 0 && pending(c) == 0);
 
   // Not admitted: d with one that has gone, with one already admitted, twice.
   const int d = newcomer("new-d");
@@ -310,8 +345,21 @@ int main(int argc, char **argv) {
   CHECK(query_waiting(j, g_token, &w) && w.waiting.size() == 1);
   CHECK(commit(j, 6, "table-3", 7, {idd}));
   CHECK(integrated(d, 5, 6, "table-3"));
+
+  // c ends without LEAVE: d and process 0 are told, once. Then none is
+  // admitted.
+  const int e = newcomer("new-e");
+  CHECK(query_waiting(j, g_token, &w) && w.waiting.size() == 1);
+  std::string text;
   close(c);
+  CHECK(await_job_aborted(d, &text) && await_job_aborted(m, &text));
+  CHECK(text.find("without exiting") != std::string::npos);
+  report_abort(d, "late");
+  CHECK(!commit(j, 7, "table-4", 7, {w.waiting[0].id}));
+  CHECK(pending(m) == 0);
   close(d);
+  close(e);
+  close(m);
   close(j);
 
   printf("coordinator_test: PASS\n");
