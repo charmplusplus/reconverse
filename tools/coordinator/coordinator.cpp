@@ -398,8 +398,6 @@ class Coordinator {
     // Process 0 may have given up while this coordinator was stopped.
     const bool done =
         fds.size() == ids.size() && stillOpen(fd) && !jobAborted_;
-    LOG("COMMIT of %u processes, %zu of %zu newcomers there: %s", numNodes,
-        fds.size(), ids.size(), done ? "done" : "refused");
     // All are members before the first is written to: if that fails, the others
     // are told, and process 0 gets a refusal.
     for (size_t i = 0; done && i < fds.size(); ++i) {
@@ -416,8 +414,11 @@ class Coordinator {
       put_bytes(buf, table.data(), static_cast<uint32_t>(table.size()));
       send(fds[i], INTEGRATE, buf);
     }
+    const bool sent = done && !jobAborted_;
+    LOG("COMMIT of %u processes, %zu of %zu newcomers there: %s", numNodes,
+        fds.size(), ids.size(), sent ? "done" : "refused");
     std::vector<uint8_t> buf;
-    put_u32(buf, done && !jobAborted_);
+    put_u32(buf, sent);
     send(fd, COMMIT_REPLY, buf);
   }
 };

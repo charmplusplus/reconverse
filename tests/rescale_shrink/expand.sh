@@ -20,7 +20,8 @@ verbose=
 [ "$7" = stopjoin ] && verbose=--verbose
 $coord --port 0 $verbose 2> $dir/coord &
 cpid=$!
-trap 'kill -9 $cpid; wait $cpid 2>/dev/null; cat $dir/coord; rm -rf "$dir"' EXIT
+stopped=
+trap 'kill -9 $cpid $stopped; wait $cpid 2>/dev/null; cat $dir/coord; rm -rf "$dir"' EXIT
 port=
 while [ -z "$port" ]; do
   kill -0 $cpid 2>/dev/null || { echo "the coordinator has exited"; exit 1; }
@@ -39,6 +40,7 @@ gonejoin)
 stopjoin)
   $prog $steps -start=$procs $at +newcomer +pe 1 > $dir/join0 2>&1 &
   pids=$!
+  stopped=$pids
   at="$at -stopjoin=$!"
   joining=0 ;;
 refused)
@@ -50,10 +52,11 @@ $launcher $procs $prog $steps -start=$procs $at +pe $procs > $dir/job 2>&1 &
 job=$!
 if [ "$7" = stopjoin ]; then
   while ! grep -q "COMMIT .*: done" $dir/coord; do
-    kill -0 $job 2>/dev/null || { echo "no COMMIT"; cat $dir/job; kill -9 $pids; exit 1; }
+    kill -0 $job 2>/dev/null || { echo "no COMMIT"; cat $dir/job; exit 1; }
     sleep 0.1
   done
-  kill -9 $pids
+  kill -9 $stopped
+  stopped=
 fi
 i=0
 while [ $i -lt $joining ]; do
