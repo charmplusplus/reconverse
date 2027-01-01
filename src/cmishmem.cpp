@@ -21,7 +21,8 @@
 
 // which backend this run settled on, and whether it is usable yet
 CsvStaticDeclare(int, ipcMode_);
-// requested on the command line but not yet bootstrapped
+// +ipc or +ipcmode given and not turned off; written only by CmiIpcCliInit,
+// before its node barrier, so every rank reads the same value
 CsvStaticDeclare(int, ipcRequested_);
 CpvStaticDeclare(int, ipcInitDone_);
 CpvStaticDeclare(long, ipcSent_);
@@ -630,8 +631,6 @@ void CmiIpcStartup(void) {
     if (CmiMyPe() == 0)
       CmiPrintf("Converse> +ipc ignored: this job has a single process, so "
                 "there is no peer to share memory with.\n");
-    if (CmiMyRank() == 0) CsvAccess(ipcRequested_) = 0;
-    CmiNodeAllBarrier();
     return;
   }
 
