@@ -6,7 +6,10 @@
 // This taskqueue implementation refers to the work-stealing queue of Cilk (THE protocol).
 // New tasks are pushed into the tail of this queue and the tasks are popped at the tail of this queue by the same thread. Thieves(other threads trying to steal) steal a task at the head of this queue.
 // So, synchronization is needed only when there is only one task in the queue because thieves and victim can try to obtain the same task.
-typedef int taskq_idx;
+// The indices only grow and wrap around at 2^32, so compare them by their
+// difference (TaskQueueDiff), never directly.
+typedef unsigned int taskq_idx;
+#define TaskQueueDiff(a, b) ((int)((a) - (b)))
 #if CMI_MSVC
 #define TaskQueueCAS(p, oldv, newv)                                            \
   (_InterlockedCompareExchange((volatile long *)(p), (newv), (oldv)) == (oldv))
@@ -28,7 +31,7 @@ inline static TaskQueue TaskQueueCreate() {
 
 inline static void TaskQueuePush(TaskQueue Q, void *data) {
   // One more task would overwrite the oldest one, which would then never run.
-  if (Q->tail - Q->head >= TaskQueueSize)
+  if (TaskQueueDiff(Q->tail, Q->head) >= TaskQueueSize)
     CmiAbort("Task queue: PE %d has %d tasks waiting, the most its queue holds (TaskQueueSize in taskqueue.h). Enqueue fewer tasks (CsdTaskEnqueue) before returning to the scheduler.", CmiMyPe(), TaskQueueSize);
   Q->data[ Q->tail % TaskQueueSize] = data;
   CmiMemoryWriteFence();
@@ -36,18 +39,18 @@ inline static void TaskQueuePush(TaskQueue Q, void *data) {
 }
 
 inline static void* TaskQueuePop(TaskQueue Q) { // Pop happens in the same worker thread which pushed the task before.
-  TaskQueueDebug("[%d] TaskQueuePop head %d tail %d\n", CmiMyPe(), Q->head, Q->tail);
+  TaskQueueDebug("[%d] TaskQueuePop head %u tail %u\n", CmiMyPe(), Q->head, Q->tail);
   taskq_idx h, t;
   t = Q->tail -1;
   Q->tail = t;
   CmiMemoryWriteFence();
   h = Q->head;
-  if (t > h) { // This means there are more than two tasks in the queue, so it is safe to pop a task from the queue.
+  if (TaskQueueDiff(t, h) > 0) { // This means there are more than two tasks in the queue, so it is safe to pop a task from the queue.
     TaskQueueDebug("[%d] returning valid data\n", CmiMyPe());
     return Q->data[t % TaskQueueSize];
   }
 
-  if (t < h) { // The taskqueue is empty and the last task has been stolen by a thief.
+  if (TaskQueueDiff(t, h) < 0) { // The taskqueue is empty and the last task has been stolen by a thief.
     Q->tail = h;
     return NULL;
   }
@@ -65,7 +68,7 @@ inline static void* TaskQueueSteal(TaskQueue Q) {
     h = Q->head;
     CmiMemoryReadFence(); // Read head before tail, and tail before the task.
     t = Q->tail;
-    if (h >= t) // The queue is empty or the last element has been stolen by other thieves or popped by the victim.
+    if (TaskQueueDiff(t, h) <= 0) // The queue is empty or the last element has been stolen by other thieves or popped by the victim.
       return NULL;
     CmiMemoryReadFence();
     // Read the task before claiming it: once head has moved, the owner may push a new task into this slot.

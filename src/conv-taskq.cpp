@@ -3,7 +3,7 @@
 /* Check if the local task queue has tasks available */
 extern "C" int TaskQueueHasWork(void) {
   TaskQueue q = (TaskQueue)CpvAccess(CsdTaskQueue);
-  return q->tail > q->head;
+  return TaskQueueDiff(q->tail, q->head) > 0;
 }
 
 /* Pop a task from the local task queue if available */
