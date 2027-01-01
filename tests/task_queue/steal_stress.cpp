@@ -1,11 +1,14 @@
 // The task queue (taskqueue.h) by itself, with plain threads: one owner pushes
 // and pops, the others steal, and every task must be taken exactly once.
 //   steal_stress [thieves] [tasks]
-// The owner alternates between a nearly full queue, where a slot is reused as
-// soon as a thief has claimed it, and one of at most two tasks, where owner and
-// thieves want the same task. The errors need unlucky timing, so an incorrect
-// queue fails often, not always. The queue's indices start just below 2^31 in
-// one run and just below 2^32 in the other, and pass it.
+// Two phases alternate. "reuse": the queue is full, and the owner pushes as soon
+// as a thief has claimed a task, which puts the new task into the slot just
+// claimed; each thief steals only with a permit, so that the owner keeps up.
+// "last": at most two tasks, which the owner and the thieves compete for. Each
+// phase runs until what it is for has happened; if it never does, the test
+// hangs (ctest's time limit). The errors themselves need unlucky timing, so an
+// incorrect queue fails often, not always. The queue's indices start just below
+// 2^31 in one run and just below 2^32 in the other, and pass it.
 //   steal_stress overflow
 // One push more than the queue holds: must abort (CmiAbort), not lose a task.
 
@@ -26,6 +29,8 @@ static void stress(int thieves, int tasks, taskq_idx start) {
       new std::atomic<unsigned char>[tasks + 1]);
   for (int i = 0; i <= tasks; i++) taken[i].store(0);
   std::atomic<bool> done{false};
+  std::atomic<bool> needPermit{true};
+  std::atomic<int> permits{0};
   std::atomic<int> stolen{0};
   auto take = [&](void *task) { taken[(intptr_t)task].fetch_add(1); };
 
@@ -33,6 +38,13 @@ static void stress(int thieves, int tasks, taskq_idx start) {
   for (int i = 0; i < thieves; i++)
     threads.emplace_back([&] {
       while (!done.load()) {
+        if (needPermit.load()) {
+          int n = permits.load();
+          if (n <= 0 || !permits.compare_exchange_strong(n, n - 1)) {
+            std::this_thread::yield();
+            continue;
+          }
+        }
         void *task = TaskQueueSteal(q);
         if (task) {
           take(task);
@@ -48,23 +60,29 @@ static void stress(int thieves, int tasks, taskq_idx start) {
     if (task) take(task);
     return task != NULL;
   };
-  auto fill = [&] {
-    while (next <= tasks && TaskQueueDiff(q->tail, q->head) < TaskQueueSize) push();
-  };
-  // Wait for a first steal: a queue that never lets a thief have a task hangs
-  // here (ctest's time limit).
-  fill();
-  while (thieves > 0 && stolen.load() == 0) std::this_thread::yield();
+  int reused = 0, lastOwner = 0, lastThief = 0;
   while (next <= tasks) {
-    for (int round = 0; round < 4; round++) {
-      fill();
-      for (int i = 0; i < TaskQueueSize / 4; i++) pop();
+    // reuse
+    needPermit.store(true);
+    while (next <= tasks && TaskQueueDiff(q->tail, q->head) < TaskQueueSize) push();
+    for (int k = 0; k < 4096 && next <= tasks; k++) {
+      permits.fetch_add(1);
+      // The only way out is a steal: the owner does not pop here.
+      for (int spin = 0; TaskQueueDiff(q->tail, q->head) >= TaskQueueSize; spin++) {
+        CmiMemoryReadFence();
+        if (spin > 1000) std::this_thread::yield();
+      }
+      push();
+      reused++;
     }
     while (pop()) {}
-    for (int k = 0; k < 1024; k++) {
+    // last
+    needPermit.store(false);
+    for (int k = 0; next <= tasks && (k < 8192 || !lastOwner || !lastThief); k++) {
       for (int i = 0; i < 2 && next <= tasks; i++) push();
-      pop();
-      pop();
+      for (int i = 0; i < 2; i++)
+        if (pop()) lastOwner++;
+        else lastThief++;
     }
   }
   while (pop()) {}
@@ -78,8 +96,10 @@ static void stress(int thieves, int tasks, taskq_idx start) {
     if (taken[i].load() > 1) repeated++;
   }
   free(q);
-  CmiPrintf("steal_stress: %d tasks, %d thieves, %d stolen: %d never taken, %d taken more than once\n",
-            tasks, thieves, stolen.load(), never, repeated);
+  CmiPrintf("steal_stress: %d tasks, %d thieves, %d stolen, %d slots reused, last tasks %d owner %d thieves: "
+            "%d never taken, %d taken more than once\n",
+            tasks, thieves, stolen.load(), reused, lastOwner, lastThief, never, repeated);
+  if (!reused || !lastOwner || !lastThief) CmiAbort("steal_stress: a phase did not run");
   if (never || repeated) CmiAbort("steal_stress: failed");
 }
 
@@ -96,7 +116,7 @@ static void start(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "overflow") == 0)
     overflow();
   else {
-    const int thieves = argc > 1 ? atoi(argv[1]) : 3;
+    const int thieves = argc > 1 ? atoi(argv[1]) : 3;  // at least 1
     const int tasks = argc > 2 ? atoi(argv[2]) : 3000000;
     stress(thieves, tasks, (taskq_idx)INT_MAX - 1000);
     stress(thieves, tasks, UINT_MAX - 1000);
