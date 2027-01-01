@@ -24,6 +24,7 @@
 // -morehandlers: registers one handler more, so that the process cannot join.
 // -otherbuild, -otherpackets, -otherprovider: another identity, another size of
 // LCI's packets or another libfabric provider, with the same effect.
+// -providerhint: names the tcp provider to LCI, which must not count as another.
 // -waitexit=<pid>: PE 0 waits for the end of that process before the first step.
 // -latehandler=handler|start|point: every PE registers a handler that a process
 // that joins lacks: before the first request, in the start function of pass 1, or
@@ -552,6 +553,8 @@ int main(int argc, char **argv) {
              std::to_string(2 * (job ? atoi(job) : 8192)).c_str(), 1);
     } else if (strcmp(argv[i], "-otherprovider") == 0)
       setenv("FI_PROVIDER", "sockets", 1);
+    else if (strcmp(argv[i], "-providerhint") == 0)
+      setenv("LCI_ATTR_OFI_PROVIDER_NAME", "tcp", 1);
     else if (strcmp(argv[i], "-morehandlers") == 0)
       g_moreHandlers = true;
     else if (strcmp(argv[i], "-nowait") == 0)
