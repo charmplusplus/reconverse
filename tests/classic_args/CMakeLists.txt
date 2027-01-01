@@ -37,7 +37,7 @@ foreach(opt auto-provision autoProvision)
   _classic_refusal(${opt} "+${opt} keep"
     "\\+${opt} ${_classic} give the size with \\+pe or \\+ppn")
 endforeach()
-foreach(opt processPerHost processPerSocket processPerCore processPerPU)
+foreach(opt processPerHost processPerSocket processPerCore processPerPU numHosts)
   _classic_refusal(${opt} "++${opt} 2 keep" "\\+\\+${opt} ${_classic} ${_launcher}")
 endforeach()
 _classic_refusal(plusplus-p "++p 32 keep"
@@ -51,7 +51,7 @@ _classic_refusal(quiet "++quiet +oneWthPerCore keep"
   "\\+oneWthPerCore ${_classic} ${_no_comm_thread}")
 # ++ppn is +ppn, so with +p it is two size options
 _classic_refusal(p-and-ppn "+p 32 ++ppn 8 keep"
-  "only one of \\+pe, \\+ppn and \\+p may be specified")
+  "only one of \\+pe, \\+ppn and \\+p may be specified \\(\\+\\+ppn is the same as \\+ppn\\): give the total with \\+pe alone")
 
 # ++ppn, the classic spelling of +ppn, sizes the run
 add_test(NAME classic_args-plusplus-ppn COMMAND classic_args ++ppn 2 keep)
@@ -73,6 +73,10 @@ if(RECONVERSE_ENABLE_COMM_LCI2)
     "\\+oneWthPerCore ${_classic} ${_no_comm_thread}"
     "-DLAUNCHER=${_classic_launcher} -n 2"
     "-DFORBID=Fatal signal|Segmentation fault|Stack trace|Error: .*Error: ")
+  # ++p N, where +pe N would be refused too
+  _classic_refusal(plusplus-p-indivisible "++p 3 keep"
+    "\\+\\+p 3 is charmrun's total number of PEs, not used by Reconverse: give the total with \\+pe, as a multiple of the number of processes, and start processes"
+    "-DLAUNCHER=${_classic_launcher} -n 2")
   # Several processes given +p: process 0 prints the total, and points to +pe
   # where +pe would accept the same number; nothing with ++quiet or +ppn.
   add_test(NAME classic_args-p-notice COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
@@ -87,6 +91,12 @@ if(RECONVERSE_ENABLE_COMM_LCI2)
   set_tests_properties(classic_args-p-notice-indivisible PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION
       "Reconverse> \\+p 3 means 3 PEs per process \\(6 in all\\)\\..*classic_args: ok \\(PE 0\\)"
+    FAIL_REGULAR_EXPRESSION "use \\+pe;classic_args: FAIL;Reason: ")
+  add_test(NAME classic_args-p-notice-one COMMAND ${RECONVERSE_TEST_LAUNCHER}
+           -n 2 $<TARGET_FILE:classic_args> +p 1 keep)
+  set_tests_properties(classic_args-p-notice-one PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION
+      "Reconverse> \\+p 1 means 1 PE per process \\(2 in all\\)\\..*classic_args: ok \\(PE 0\\)"
     FAIL_REGULAR_EXPRESSION "use \\+pe;classic_args: FAIL;Reason: ")
   add_test(NAME classic_args-p-quiet COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
            $<TARGET_FILE:classic_args> +p 2 ++quiet keep)

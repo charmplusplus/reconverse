@@ -940,9 +940,10 @@ static bool tuneGlibcMalloc(std::string &line) {
 }
 #endif
 
-// Classic Charm++ layout options and charmrun's sizes, which Reconverse does
-// not act on. Returns the error for the first one found in argv, or an empty
-// string. Their descriptions are NULL, which keeps them out of the usage text.
+// Classic Charm++ layout options and charmrun's sizes except ++p, which
+// Reconverse does not act on. Returns the error for the first one found in
+// argv, or an empty string. Their descriptions are NULL, which keeps them out
+// of the usage text.
 static std::string classicLayoutOptionError(char **argv) {
   static const char *const useLauncher =
       "start processes with your launcher (lcrun -n, srun, mpirun) and give "
@@ -966,7 +967,8 @@ static std::string classicLayoutOptionError(char **argv) {
       {"processPerHost", true, useLauncher},
       {"processPerSocket", true, useLauncher},
       {"processPerCore", true, useLauncher},
-      {"processPerPU", true, useLauncher}};
+      {"processPerPU", true, useLauncher},
+      {"numHosts", true, useLauncher}};
   int count = 0;
   for (const Refused &r : refused)
     for (const char *prefix : {"+", "++"}) {
@@ -976,12 +978,6 @@ static std::string classicLayoutOptionError(char **argv) {
         return opt + " is a classic Charm++ option, not used by Reconverse: " +
                r.remedy;
     }
-  if (CmiGetArgIntDesc(argv, "++p", &count, nullptr))
-    return "++p " + std::to_string(count) +
-           " is charmrun's total number of PEs, not used by Reconverse: use "
-           "+pe " +
-           std::to_string(count) +
-           " and start processes with your launcher (lcrun -n, srun, mpirun)";
   for (const char *opt : {"++n", "++np", "+n", "+np"})
     if (CmiGetArgIntDesc(argv, opt, &count, nullptr))
       return std::string(opt) + " " + std::to_string(count) +
@@ -1030,7 +1026,10 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   plusPPNSet += CmiGetArgIntDesc(argv, "++ppn", &pesPerProcess,
                                  "same as +ppn");
   // reported with the size errors below, once the process count is known
-  const std::string classicLayoutError = classicLayoutOptionError(argv);
+  std::string classicLayoutError = classicLayoutOptionError(argv);
+  int charmrunPes = 0; // value of charmrun's ++p
+  const int charmrunPesSet =
+      CmiGetArgIntDesc(argv, "++p", &charmrunPes, nullptr);
   Cmi_argvcopy = CmiCopyArgs(argv); // init for tracing
 
   CmiSaveInitThreadMask();
@@ -1052,10 +1051,26 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   // global PE 0 (rank 0 of node 0, which is this thread) reports the failure.
   // All of these are fatal, so every process exits.
   const char *sizeArgError = nullptr;
+  // whether the checks below accept n as the value of +pe
+  const auto validTotal = [](int n) {
+    return n >= Cmi_numnodes && n % Cmi_numnodes == 0;
+  };
+  if (charmrunPesSet && classicLayoutError.empty())
+    classicLayoutError =
+        "++p " + std::to_string(charmrunPes) +
+        " is charmrun's total number of PEs, not used by Reconverse: " +
+        (validTotal(charmrunPes)
+             ? "use +pe " + std::to_string(charmrunPes)
+             : std::string("give the total with +pe, as a multiple of the "
+                           "number of processes,")) +
+        " and start processes with your launcher (lcrun -n, srun, mpirun)";
   if (!classicLayoutError.empty())
     sizeArgError = classicLayoutError.c_str();
   else if (plusPeSet + plusPSet + plusPPNSet > 1)
-    sizeArgError = "only one of +pe, +ppn and +p may be specified";
+    sizeArgError =
+        "only one of +pe, +ppn and +p may be specified (++ppn is the same as "
+        "+ppn): give the total with +pe alone and start processes with your "
+        "launcher (lcrun -n, srun, mpirun)";
   else if (plusPeSet && totalPes < 1)
     sizeArgError = "+pe must be at least 1";
   else if ((plusPPNSet || plusPSet) && pesPerProcess < 1)
@@ -1105,16 +1120,16 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     std::string ppnType = (Cmi_mynodesize == 1) ? "PE per process" : "PEs per process";
       CmiPrintf("Reconverse> Starting Reconverse with %d %s, %d %s (1 PE = 1 thread), and %d %s\n",
            Cmi_numnodes, processType.c_str(), Cmi_npes, peType.c_str(), Cmi_mynodesize, ppnType.c_str());
-    // +pe N is suggested only where it is accepted (the checks above)
+    // +pe N is suggested only where it is accepted
     if (plusPSet && Cmi_numnodes > 1) {
-      if (pesPerProcess >= Cmi_numnodes && pesPerProcess % Cmi_numnodes == 0)
-        CmiPrintf("Reconverse> +p %d means %d PEs per process (%d in all); "
+      if (validTotal(pesPerProcess))
+        CmiPrintf("Reconverse> +p %d means %d %s (%d in all); "
                   "for %d in total, use +pe %d.\n",
-                  pesPerProcess, pesPerProcess, Cmi_npes, pesPerProcess,
-                  pesPerProcess);
+                  pesPerProcess, pesPerProcess, ppnType.c_str(), Cmi_npes,
+                  pesPerProcess, pesPerProcess);
       else
-        CmiPrintf("Reconverse> +p %d means %d PEs per process (%d in all).\n",
-                  pesPerProcess, pesPerProcess, Cmi_npes);
+        CmiPrintf("Reconverse> +p %d means %d %s (%d in all).\n",
+                  pesPerProcess, pesPerProcess, ppnType.c_str(), Cmi_npes);
     }
     CmiCheckCacheLineSize();
 #ifdef RECONVERSE_USE_JEMALLOC
