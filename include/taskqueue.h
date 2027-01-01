@@ -27,6 +27,9 @@ inline static TaskQueue TaskQueueCreate() {
 }
 
 inline static void TaskQueuePush(TaskQueue Q, void *data) {
+  // One more task would overwrite the oldest one, which would then never run.
+  if (Q->tail - Q->head >= TaskQueueSize)
+    CmiAbort("Task queue: PE %d has %d tasks waiting, the most its queue holds (TaskQueueSize in taskqueue.h). Enqueue fewer tasks (CsdTaskEnqueue) before returning to the scheduler.", CmiMyPe(), TaskQueueSize);
   Q->data[ Q->tail % TaskQueueSize] = data;
   CmiMemoryWriteFence();
   Q->tail +=1;
@@ -57,14 +60,19 @@ inline static void* TaskQueuePop(TaskQueue Q) { // Pop happens in the same worke
 
 inline static void* TaskQueueSteal(TaskQueue Q) {
   taskq_idx h, t;
+  void *task;
   while (1) {
     h = Q->head;
+    CmiMemoryReadFence(); // Read head before tail, and tail before the task.
     t = Q->tail;
     if (h >= t) // The queue is empty or the last element has been stolen by other thieves or popped by the victim.
       return NULL;
+    CmiMemoryReadFence();
+    // Read the task before claiming it: once head has moved, the owner may push a new task into this slot.
+    task = *(void *volatile *)&Q->data[h % TaskQueueSize];
     if (!TaskQueueCAS(&(Q->head), h, h+1)) // Check whether the task this thief is trying to steal is still in the queue and not stolen by the other thieves.
       continue;
-    return Q->data[h % TaskQueueSize];
+    return task;
   }
 }
 
