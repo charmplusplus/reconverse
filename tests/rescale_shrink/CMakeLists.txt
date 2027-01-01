@@ -180,17 +180,29 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
                    $<TARGET_FILE:rescale_shrink> "1"
                    $<TARGET_FILE:charm_coordinator> refused)
   set_tests_properties(rescale_expand-refused-multinode PROPERTIES TIMEOUT 60
-    PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
-    FAIL_REGULAR_EXPRESSION "a false abort"
+    PASS_REGULAR_EXPRESSION "did not join: it has .[0-9]+ Converse handlers at its start.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]|REGISTER_NEWCOMER fd="
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  set(_why_otherbuild "build 2., and the job .build 1.")
+  set(_why_otherpackets "eager messages of up to [0-9]+ bytes .LCI_ATTR_PACKET_SIZE.., and the job .eager")
+  foreach(_other otherbuild otherpackets)
+    add_test(NAME rescale_expand-${_other}-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink> "1"
+                     $<TARGET_FILE:charm_coordinator> refused -${_other})
+    set_tests_properties(rescale_expand-${_other}-multinode PROPERTIES TIMEOUT 60
+      PASS_REGULAR_EXPRESSION "did not join: it has .${_why_${_other}}.*rescale_shrink: PASS"
+      FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]|REGISTER_NEWCOMER fd="
+      ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
+  endforeach()
   # the handler is registered before the process registers with the coordinator
   add_test(NAME rescale_expand-refusedlate-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "1"
                    $<TARGET_FILE:charm_coordinator> refused -joinhandler)
   set_tests_properties(rescale_expand-refusedlate-multinode PROPERTIES TIMEOUT 60
-    PASS_REGULAR_EXPRESSION "did not join: it registered [0-9]+ handlers at its start.*rescale_shrink: PASS"
-    FAIL_REGULAR_EXPRESSION "a false abort"
+    PASS_REGULAR_EXPRESSION "did not join: it has .[0-9]+ Converse handlers at its start.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]|REGISTER_NEWCOMER fd="
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # the handler is registered while the process waits for its admission
   add_test(NAME rescale_expand-waithandler-multinode
@@ -199,7 +211,7 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
                    $<TARGET_FILE:charm_coordinator> refused -waithandler)
   set_tests_properties(rescale_expand-waithandler-multinode PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "did not join: a Converse handler was registered while it waited.*rescale_shrink: PASS"
-    FAIL_REGULAR_EXPRESSION "a false abort"
+    FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]"
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   # A handler that a process that joins lacks: a request that only removes
   # processes is carried out, one that adds some aborts, or its rescale point

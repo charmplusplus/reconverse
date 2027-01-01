@@ -22,6 +22,8 @@
 // -waitonly: the first step waits for one process more than it takes in, which
 // is refused when the job ends.
 // -morehandlers: registers one handler more, so that the process cannot join.
+// -otherbuild, -otherpackets: another identity, or another size of LCI's packets,
+// with the same effect.
 // -waitexit=<pid>: PE 0 waits for the end of that process before the first step.
 // -latehandler=handler|start|point: every PE registers a handler that a process
 // that joins lacks: before the first request, in the start function of pass 1, or
@@ -103,6 +105,7 @@ bool g_checkOptions = false;           // -checkoptions
 bool g_noTopology = false;             // -notopology
 int g_stopJoin = 0;                    // -stopjoin=<pid of the one that waits>
 bool g_moreHandlers = false;           // -morehandlers
+bool g_otherBuild = false;             // -otherbuild
 int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
 int g_dies = -1;                       // -die=...:<rank>
@@ -410,6 +413,8 @@ void start(int, char **argv) {
   seedInfoH = CldRegisterInfoFn(seedInfo);
   const int registerH = CmiRegisterHandler(registerHandler);
   if (g_moreHandlers) CmiRegisterHandler(queuedHandler);
+  CmiRescaleSetIdentity(g_otherBuild ? "program rescale_shrink\nbuild 2\n"
+                                     : "program rescale_shrink\nbuild 1\n");
   if (CmiRescaleJoining()) {
     if (g_joinHandler) sendEmpty(CmiMyPe(), registerH);
     // at the first scheduler poll, which comes after the registration
@@ -533,6 +538,13 @@ int main(int argc, char **argv) {
       g_waitExit = atoi(argv[i] + 10);
     else if (strcmp(argv[i], "-waitonly") == 0)
       g_waitOnly = true;
+    else if (strcmp(argv[i], "-otherbuild") == 0)
+      g_otherBuild = true;
+    else if (strcmp(argv[i], "-otherpackets") == 0) {
+      const char *job = getenv("LCI_ATTR_PACKET_SIZE"); // LCI's default is 8192
+      setenv("LCI_ATTR_PACKET_SIZE",
+             std::to_string(2 * (job ? atoi(job) : 8192)).c_str(), 1);
+    }
     else if (strcmp(argv[i], "-morehandlers") == 0)
       g_moreHandlers = true;
     else if (strcmp(argv[i], "-nowait") == 0)
