@@ -200,13 +200,13 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
       ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   endforeach()
   set_tests_properties(rescale_expand-otherprovider-multinode PROPERTIES
-    ENVIRONMENT "LCI_ATTR_BACKEND=ofi;LCI_ATTR_OFI_PROVIDER_NAME=tcp")
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi;FI_PROVIDER=tcp")
   add_test(NAME rescale_expand-otherprogram-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
                    $<TARGET_FILE:rescale_shrink> "1"
                    $<TARGET_FILE:charm_coordinator> refused -start=2)
   set_tests_properties(rescale_expand-otherprogram-multinode PROPERTIES TIMEOUT 60
-    PASS_REGULAR_EXPRESSION "did not join: it has .build id [0-9a-f]+., and the job .build id [0-9a-f]+.:.*rescale_shrink: PASS"
+    PASS_REGULAR_EXPRESSION "did not join: it has .build id [0-9a-f ]+., and the job .build id [0-9a-f ]+.:.*rescale_shrink: PASS"
     FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]|REGISTER_NEWCOMER fd="
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi;REFUSED_PROG=$<TARGET_FILE:rescale_shrink_other>")
   # the handler is registered before the process registers with the coordinator

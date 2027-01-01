@@ -551,7 +551,7 @@ int main(int argc, char **argv) {
       setenv("LCI_ATTR_PACKET_SIZE",
              std::to_string(2 * (job ? atoi(job) : 8192)).c_str(), 1);
     } else if (strcmp(argv[i], "-otherprovider") == 0)
-      setenv("LCI_ATTR_OFI_PROVIDER_NAME", "sockets", 1);
+      setenv("FI_PROVIDER", "sockets", 1);
     else if (strcmp(argv[i], "-morehandlers") == 0)
       g_moreHandlers = true;
     else if (strcmp(argv[i], "-nowait") == 0)

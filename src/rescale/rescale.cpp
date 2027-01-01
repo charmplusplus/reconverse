@@ -587,13 +587,17 @@ static std::string buildId() {
     Found &f = *(Found *)arg;
     bool wanted = f.first;
     f.first = false;
+    for (int i = 0; i < file->dlpi_phnum; i++) {
+      const ElfW(Phdr) &h = file->dlpi_phdr[i];
+      const size_t at = (size_t)&buildId - file->dlpi_addr - h.p_vaddr;
+      if (h.p_type == PT_LOAD && at < h.p_memsz) wanted = true;
+    }
+    if (!wanted) return 0;
     std::string id = " none";
     for (int i = 0; i < file->dlpi_phnum; i++) {
       const ElfW(Phdr) &h = file->dlpi_phdr[i];
       const char *p = (const char *)(file->dlpi_addr + h.p_vaddr);
       const char *end = p + h.p_memsz;
-      const char *self = (const char *)&buildId;
-      if (h.p_type == PT_LOAD && self >= p && self < end) wanted = true;
       const size_t align = h.p_align == 8 ? 8 : 4;
       while (h.p_type == PT_NOTE && p + sizeof(ElfW(Nhdr)) <= end) {
         const auto *n = (const ElfW(Nhdr) *)p;
@@ -604,7 +608,7 @@ static std::string buildId() {
         p += CMIALIGN(desc + n->n_descsz, align);
       }
     }
-    if (wanted) f.ids += id;
+    f.ids += id;
     return 0;
   }, &found);
   return found.ids;
