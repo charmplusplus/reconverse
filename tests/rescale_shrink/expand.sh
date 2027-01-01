@@ -7,7 +7,7 @@
 # joining process is started first, and process 0 kills it before the rescale;
 # with "refused" it is started first with the option of an 8th argument, by default
 # -morehandlers, for which it is refused; it must end with status 1, and the job
-# waits for its end.
+# waits for its end. The program of that process is $REFUSED_PROG, if set.
 # With "options" the job gets the argument -joboption, and those that join
 # -ownoption instead; with "ownmap" each has its own +pemap; with "devices"
 # only the job has +lci_ndevices 2; with "affinity" only the job has
@@ -60,7 +60,7 @@ stopjoin)
   at="$at -stopjoin=$!"
   joining=0 ;;
 refused)
-  $prog $steps ${8:--morehandlers} $at +newcomer +pe 1 &
+  ${REFUSED_PROG:-$prog} $steps ${8:--morehandlers} $at +newcomer +pe 1 &
   refused=$!
   at="$at -waitexit=$!"
   joining=0 ;;

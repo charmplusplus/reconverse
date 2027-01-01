@@ -339,6 +339,10 @@ std::vector<char> networkAddress(void) {
                                  : gCommBackend->networkAddress();
 }
 
+std::string networkProvider(void) {
+  return gCommBackend == nullptr ? "" : gCommBackend->networkProvider();
+}
+
 void join(const std::vector<char> &table, int numNodes, int nodeId) {
   if (gCommBackend == nullptr) CmiAbort("join: no network backend");
   gCommBackend->join(table, numNodes, nodeId);

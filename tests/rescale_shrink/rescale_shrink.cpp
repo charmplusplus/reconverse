@@ -22,8 +22,8 @@
 // -waitonly: the first step waits for one process more than it takes in, which
 // is refused when the job ends.
 // -morehandlers: registers one handler more, so that the process cannot join.
-// -otherbuild, -otherpackets: another identity, or another size of LCI's packets,
-// with the same effect.
+// -otherbuild, -otherpackets, -otherprovider: another identity, another size of
+// LCI's packets or another libfabric provider, with the same effect.
 // -waitexit=<pid>: PE 0 waits for the end of that process before the first step.
 // -latehandler=handler|start|point: every PE registers a handler that a process
 // that joins lacks: before the first request, in the start function of pass 1, or
@@ -62,6 +62,12 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+
+#ifndef RESCALE_SHRINK_VARIANT
+#define RESCALE_SHRINK_VARIANT 1
+#endif
+// Gives the two programs built from this file different build ids.
+extern const int rescaleShrinkVariant = RESCALE_SHRINK_VARIANT;
 
 namespace {
 const int kSizes[] = {64, 4000, 300000};
@@ -544,7 +550,8 @@ int main(int argc, char **argv) {
       const char *job = getenv("LCI_ATTR_PACKET_SIZE"); // LCI's default is 8192
       setenv("LCI_ATTR_PACKET_SIZE",
              std::to_string(2 * (job ? atoi(job) : 8192)).c_str(), 1);
-    }
+    } else if (strcmp(argv[i], "-otherprovider") == 0)
+      setenv("LCI_ATTR_OFI_PROVIDER_NAME", "sockets", 1);
     else if (strcmp(argv[i], "-morehandlers") == 0)
       g_moreHandlers = true;
     else if (strcmp(argv[i], "-nowait") == 0)
