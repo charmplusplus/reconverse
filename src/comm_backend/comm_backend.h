@@ -1,6 +1,7 @@
 #ifndef RECONVERSE_COMM_BACKEND_H
 #define RECONVERSE_COMM_BACKEND_H
 
+#include <string>
 #include <vector>
 #include <cstddef>
 #include <cstdint>
@@ -201,6 +202,11 @@ void reconfigure(const std::vector<int> &survivors, int newNodeId,
  * job. Its size is the same on every process.
  */
 std::vector<char> networkAddress(void);
+/**
+ * @brief The name of the network provider in use (libfabric's), which two
+ * processes must have in common to communicate.
+ */
+std::string networkProvider(void);
 /**
  * @brief Make this process, a job of its own, node nodeId of a job of numNodes
  * processes whose addresses are in table. The others are in reconfigure.

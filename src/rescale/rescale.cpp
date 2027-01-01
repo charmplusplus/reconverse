@@ -11,7 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dlfcn.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#elif defined(__linux__)
+#include <link.h>
+#endif
 
 #include <algorithm>
 #include <string>
@@ -541,17 +548,88 @@ char **CmiRescaleJoinOptions(char **argv) {
 
 void CmiRescaleSetIdentity(const char *text) { g_identity = text; }
 
+static std::string hex(const void *bytes, size_t n) {
+  std::string s;
+  char two[3];
+  for (size_t i = 0; i < n; i++) {
+    snprintf(two, sizeof(two), "%02x", ((const unsigned char *)bytes)[i]);
+    s += two;
+  }
+  return s;
+}
+
+// The ids that the linker gave the program and, if it is another file, the
+// library with this function. "none" for a file linked without an id.
+#if defined(__APPLE__)
+static std::string buildId() {
+  Dl_info self = {};
+  dladdr((void *)&buildId, &self);
+  std::string ids;
+  for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    const auto *h = (const mach_header_64 *)_dyld_get_image_header(i);
+    if (h->filetype != MH_EXECUTE && (const void *)h != self.dli_fbase) continue;
+    std::string id = " none";
+    const char *p = (const char *)(h + 1);
+    for (uint32_t c = 0; c < h->ncmds; c++, p += ((const load_command *)p)->cmdsize)
+      if (((const load_command *)p)->cmd == LC_UUID)
+        id = " " + hex(((const uuid_command *)p)->uuid, 16);
+    ids += id;
+  }
+  return ids;
+}
+#elif defined(__linux__)
+static std::string buildId() {
+  struct Found {
+    std::string ids;
+    bool first = true; // the program comes first
+  } found;
+  dl_iterate_phdr([](dl_phdr_info *file, size_t, void *arg) {
+    Found &f = *(Found *)arg;
+    bool wanted = f.first;
+    f.first = false;
+    for (int i = 0; i < file->dlpi_phnum; i++) {
+      const ElfW(Phdr) &h = file->dlpi_phdr[i];
+      const size_t at = (size_t)&buildId - file->dlpi_addr - h.p_vaddr;
+      if (h.p_type == PT_LOAD && at < h.p_memsz) wanted = true;
+    }
+    if (!wanted) return 0;
+    std::string id = " none";
+    for (int i = 0; i < file->dlpi_phnum; i++) {
+      const ElfW(Phdr) &h = file->dlpi_phdr[i];
+      const char *p = (const char *)(file->dlpi_addr + h.p_vaddr);
+      const char *end = p + h.p_memsz;
+      const size_t align = h.p_align == 8 ? 8 : 4;
+      while (h.p_type == PT_NOTE && p + sizeof(ElfW(Nhdr)) <= end) {
+        const auto *n = (const ElfW(Nhdr) *)p;
+        const size_t desc = CMIALIGN(sizeof(*n) + n->n_namesz, align);
+        if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 &&
+            memcmp(n + 1, "GNU", 4) == 0)
+          id = " " + hex(p + desc, n->n_descsz);
+        p += CMIALIGN(desc + n->n_descsz, align);
+      }
+    }
+    f.ids += id;
+    return 0;
+  }, &found);
+  return found.ids;
+}
+#else
+static std::string buildId() { return " none"; }
+#endif
+
 // What a process that joins must have in common with the job, one item a line.
 static std::string identity(int handlers) {
   return std::to_string(handlers) +
          " Converse handlers at its start (register none in a mainchare)\n" +
+         "network provider " + comm_backend::networkProvider() +
+         " (LCI_ATTR_OFI_PROVIDER_NAME, FI_PROVIDER)\n" +
          "network addresses of " +
          std::to_string(comm_backend::networkAddress().size()) +
          " bytes (network and number of devices)\n" +
          "eager messages of up to " +
          std::to_string(comm_backend::getMaxEagerBytes()) +
          " bytes (LCI_ATTR_PACKET_SIZE)\n" +
-         g_identity;
+         g_identity + "build id" + buildId() + "\n";
 }
 
 // A process that joins, when its start function has returned: it is a job of

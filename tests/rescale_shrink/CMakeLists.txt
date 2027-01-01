@@ -4,6 +4,10 @@ if(NOT RECONVERSE_SHRINK_EXPAND OR CMK_USE_SHMEM OR NOT RECONVERSE_ENABLE_COMM_L
   return()
 endif()
 add_reconverse_executable(rescale_shrink rescale_shrink.cpp)
+# the same program but for one constant
+add_reconverse_executable(rescale_shrink_other rescale_shrink.cpp)
+target_compile_definitions(rescale_shrink_other PRIVATE RESCALE_SHRINK_VARIANT=2)
+include(FetchContent)
 string(JOIN " " _launcher ${RECONVERSE_TEST_LAUNCHER})
 if(NOT RECONVERSE_LCI_RECONFIGURE)
   # An LCI without reconfigure_peers (RECONVERSE_RESCALE_LCI2_TAG empty, or an
@@ -185,7 +189,28 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
     ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   set(_why_otherbuild "build 2., and the job .build 1.")
   set(_why_otherpackets "eager messages of up to [0-9]+ bytes .LCI_ATTR_PACKET_SIZE.., and the job .eager")
-  foreach(_other otherbuild otherpackets)
+  set(_why_otherprovider "network provider sockets .*, and the job .network provider tcp")
+  set(_others otherbuild otherpackets)
+  # an LCI that names the provider in use, and libfabric's sockets provider
+  FetchContent_GetProperties(lci)
+  if(lci_POPULATED AND RECONVERSE_AUTOFETCH_LCI2_TAG STREQUAL RECONVERSE_RESCALE_LCI2_TAG)
+    add_test(NAME rescale_expand-providerhint-multinode
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                     $<TARGET_FILE:rescale_shrink> "+1"
+                     $<TARGET_FILE:charm_coordinator> providerhint)
+    set_tests_properties(rescale_expand-providerhint-multinode PROPERTIES TIMEOUT 60
+      PASS_REGULAR_EXPRESSION "rescale_shrink: PASS"
+      FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]|did not join"
+      ENVIRONMENT "LCI_ATTR_BACKEND=ofi;FI_PROVIDER=tcp")
+    execute_process(COMMAND ${CMAKE_COMMAND} -E env --unset=FI_PROVIDER fi_info -p sockets
+                    RESULT_VARIABLE _sockets OUTPUT_QUIET ERROR_QUIET)
+    if(_sockets EQUAL 0)
+      list(APPEND _others otherprovider)
+    else()
+      message(STATUS "No rescale_expand-otherprovider test: fi_info lists no sockets provider")
+    endif()
+  endif()
+  foreach(_other ${_others})
     add_test(NAME rescale_expand-${_other}-multinode
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
                      $<TARGET_FILE:rescale_shrink> "1"
@@ -195,6 +220,18 @@ if(RECONVERSE_LCI_RECONFIGURE AND TARGET charm_coordinator)
       FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]|REGISTER_NEWCOMER fd="
       ENVIRONMENT "LCI_ATTR_BACKEND=ofi")
   endforeach()
+  if(otherprovider IN_LIST _others)
+    set_tests_properties(rescale_expand-otherprovider-multinode PROPERTIES
+      ENVIRONMENT "LCI_ATTR_BACKEND=ofi;FI_PROVIDER=tcp")
+  endif()
+  add_test(NAME rescale_expand-otherprogram-multinode
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"
+                   $<TARGET_FILE:rescale_shrink> "1"
+                   $<TARGET_FILE:charm_coordinator> refused -start=2)
+  set_tests_properties(rescale_expand-otherprogram-multinode PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "did not join: it has .build id [0-9a-f ]+., and the job .build id [0-9a-f ]+.:.*rescale_shrink: PASS"
+    FAIL_REGULAR_EXPRESSION "expand.sh: exit [1-9]|REGISTER_NEWCOMER fd="
+    ENVIRONMENT "LCI_ATTR_BACKEND=ofi;REFUSED_PROG=$<TARGET_FILE:rescale_shrink_other>")
   # the handler is registered before the process registers with the coordinator
   add_test(NAME rescale_expand-refusedlate-multinode
            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expand.sh 2 1 "${_launcher} -n"

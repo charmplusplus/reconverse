@@ -80,6 +80,7 @@ public:
              "of processes");
   }
   virtual std::vector<char> networkAddress(void) { return {}; }
+  virtual std::string networkProvider(void) { return ""; }
   virtual void join(const std::vector<char> &table, int numNodes, int nodeId) {
     (void)table;
     (void)numNodes;

@@ -7,10 +7,11 @@
 # joining process is started first, and process 0 kills it before the rescale;
 # with "refused" it is started first with the option of an 8th argument, by default
 # -morehandlers, for which it is refused; it must end with status 1, and the job
-# waits for its end.
+# waits for its end. The program of that process is $REFUSED_PROG, if set.
 # With "options" the job gets the argument -joboption, and those that join
 # -ownoption instead; with "ownmap" each has its own +pemap; with "devices"
-# only the job has +lci_ndevices 2; with "affinity" only the job has
+# only the job has +lci_ndevices 2; with "providerhint" only the job has the
+# option -providerhint; with "affinity" only the job has
 # +setcpuaffinity, and those that join the 8th argument. With "badtoken" only one process that wants
 # to join runs, with a wrong token.
 # With "stopjoin" one is started first and stopped by process 0 while it waits;
@@ -37,6 +38,7 @@ done
 at="+coordinator 127.0.0.1:$port"
 jobopt= ownopt=
 [ "$7" = options ] && jobopt=-joboption ownopt=-ownoption
+[ "$7" = providerhint ] && jobopt=-providerhint
 [ "$7" = devices ] && jobopt="+lci_ndevices 2"
 [ "$7" = affinity ] && jobopt=+setcpuaffinity ownopt=$8
 [ "$7" = ownmap ] && jobopt="+pemap 0-1" ownopt="+pemap 2"
@@ -60,7 +62,7 @@ stopjoin)
   at="$at -stopjoin=$!"
   joining=0 ;;
 refused)
-  $prog $steps ${8:--morehandlers} $at +newcomer +pe 1 &
+  ${REFUSED_PROG:-$prog} $steps ${8:--morehandlers} $at +newcomer +pe 1 &
   refused=$!
   at="$at -waitexit=$!"
   joining=0 ;;

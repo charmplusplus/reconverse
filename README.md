@@ -95,7 +95,7 @@ Currently, Reconverse has two communication backends:
   The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with. In a build with `RECONVERSE_SHRINK_EXPAND=ON` the next variable chooses the LCI, unless this one is set to another commit than the pin.
 
 * **`RECONVERSE_RESCALE_LCI2_TAG`** (defaults to a commit of charmplusplus/lci)
-  Only with `RECONVERSE_SHRINK_EXPAND=ON`: the commit fetched from https://github.com/charmplusplus/lci instead of the pin, because removing and adding processes needs LCI functions (`reconfigure_peers`) that uiuc-hpc/lci does not have. It is not used when `RECONVERSE_AUTOFETCH_LCI2_TAG` is set to another commit than the pin. Set it to the empty string to fetch the pin itself. With an LCI without these functions a rescale can keep every process, and a request to change them is refused.
+  Only with `RECONVERSE_SHRINK_EXPAND=ON`: the commit fetched from https://github.com/charmplusplus/lci instead of the pin, because removing and adding processes needs LCI functions (`reconfigure_peers`) that uiuc-hpc/lci does not have, and because its attribute `ofi_provider_name` names the provider in use, by which a process that joins is compared with the job. It is not used when `RECONVERSE_AUTOFETCH_LCI2_TAG` is set to another commit than the pin. Set it to the empty string to fetch the pin itself. With an LCI without these functions a rescale can keep every process, and a request to change them is refused.
 
 * **`FETCHCONTENT_SOURCE_DIR_LCI`** (not set by default)
   Path to a local LCI source tree, built in place of the fetched one (for working on LCI itself).
