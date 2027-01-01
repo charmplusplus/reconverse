@@ -1,7 +1,8 @@
 // The classic options +commap and +idlepoll are accepted and removed from argv,
 // both from the caller's array (initret, as NAMD calls ConverseInit) and from
 // the start function's. ctest passes +pe, the options and "keep", which must
-// survive.
+// survive. The run-size entries (+p, ++ppn, ++quiet, the classic layout
+// options that are refused) use the program too.
 #include "converse.h"
 #include <cstring>
 
