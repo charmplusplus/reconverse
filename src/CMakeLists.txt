@@ -1,14 +1,22 @@
 target_include_directories(reconverse PRIVATE .)
+
+# Seed balancer: places messages enqueued with CLD_ANYWHERE (Charm++ chares
+# created on CK_PE_ANY). Compiles cldb.<strategy>.cpp.
+set(RECONVERSE_SEED_LB "neighborhood" CACHE STRING
+    "Seed balancer: neighborhood or rand")
+set_property(CACHE RECONVERSE_SEED_LB PROPERTY STRINGS neighborhood rand)
+
 target_sources(reconverse PRIVATE conv-conds.cpp convcore.cpp random.cpp 
                 scheduler.cpp scheduler_registry.cpp scheduler_registered.cpp scheduler_randomized.cpp
                 scheduler_old.cpp cpuaffinity.cpp mempool.C collectives.cpp
-                comm_backend/comm_backend_internal.cpp threads.cpp cldb.rand.cpp cldb.cpp cmirdmautils.cpp 
+                comm_backend/comm_backend_internal.cpp threads.cpp cldb.${RECONVERSE_SEED_LB}.cpp cldb.cpp cmirdmautils.cpp 
                 conv-rdma.cpp conv-topology.cpp msgmgr.cpp queueing.cpp cmishmem.cpp
                 conv-taskq.cpp persist-comm.cpp backtrace.cpp futures.cpp memory_usage.cpp
                 conv-region.cpp conv-region-attach.cpp conv-region-shm.cpp
                 conv-region-device.cpp conv-region-device-native.cpp
                 ccs/conv-ccs.cpp ccs/middle-ccs.cpp ccs/ccs-server.cpp
-                ccs/ccs-auth.cpp ccs/sockRoutines.cpp rescale/rescale.cpp)
+                ccs/ccs-auth.cpp ccs/sockRoutines.cpp rescale/rescale.cpp
+                rescale/join.cpp)
 
 # CCS client library: a program outside the parallel job links it to send
 # requests to a ++server run. It needs no Converse; ccs-client.cpp includes

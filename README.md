@@ -55,6 +55,15 @@ Some general options include:
   header reconverse puts in front of each message is unaffected. Startup prints
   `Reconverse> allocator: jemalloc` when this is on.
 
+* **`RECONVERSE_SEED_LB`** (`neighborhood` by default)
+  The seed balancer: where messages that may run on any PE, such as Charm++
+  chares created on `CK_PE_ANY`, run. `rand` sends each to a random PE.
+  `neighborhood` keeps it on the PE that created it until a neighbor in a
+  random graph has less work, and prefers neighbors in the same process. Its
+  run-time options (`+cldC`, `+cldSeedStats`
+  and others) and its limits are in
+  [Seed balancing](doc/internals/seed-balancing.md).
+
 * **`RECONVERSE_SHRINK_EXPAND`** (`OFF` by default; Charm++ passes it as `CMK_SHRINK_EXPAND`)
   Lets a program rescale its job without a restart (see
   [No-restart rescale](#no-restart-rescale-reconverse_shrink_expand)). Defines
@@ -83,7 +92,10 @@ Currently, Reconverse has two communication backends:
   Fetches and builds the pinned LCI commit when no installed LCI is named. `OFF` turns the fetch off: an installed LCI is then looked for wherever CMake looks by default, and without one the LCI backend is left out.
 
 * **`RECONVERSE_AUTOFETCH_LCI2_TAG`** (defaults to the pinned commit hash)
-  The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with.
+  The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with. In a build with `RECONVERSE_SHRINK_EXPAND=ON` the next variable chooses the LCI, unless this one is set to another commit than the pin.
+
+* **`RECONVERSE_RESCALE_LCI2_TAG`** (defaults to a commit of charmplusplus/lci)
+  Only with `RECONVERSE_SHRINK_EXPAND=ON`: the commit fetched from https://github.com/charmplusplus/lci instead of the pin, because removing and adding processes needs LCI functions (`reconfigure_peers`) that uiuc-hpc/lci does not have, and because its attribute `ofi_provider_name` names the provider in use, by which a process that joins is compared with the job. It is not used when `RECONVERSE_AUTOFETCH_LCI2_TAG` is set to another commit than the pin. Set it to the empty string to fetch the pin itself. With an LCI without these functions a rescale can keep every process, and a request to change them is refused.
 
 * **`FETCHCONTENT_SOURCE_DIR_LCI`** (not set by default)
   Path to a local LCI source tree, built in place of the fetched one (for working on LCI itself).
@@ -97,7 +109,7 @@ Currently, Reconverse has two communication backends:
 ##### Which LCI is used
 
 Reconverse is tested with one LCI commit, `RECONVERSE_AUTOFETCH_LCI2_TAG` in
-`CMakeLists.txt`, and builds that commit unless told otherwise. In order:
+`CMakeLists.txt` (with `RECONVERSE_SHRINK_EXPAND=ON`, `RECONVERSE_RESCALE_LCI2_TAG`), and builds that commit unless told otherwise. In order:
 
 1. `FETCHCONTENT_SOURCE_DIR_LCI` set: that source tree.
 2. An installed LCI named by `LCI_ROOT` (`-DLCI_ROOT=` or the environment), `-DLCI_DIR=`, or `LCI_DIR` in the environment. Only those locations are searched; if no usable LCI 2 is there, configuring stops with an error.
@@ -238,7 +250,9 @@ first, setting it here may have no effect. See
 [doc/internals/comm-backend.md](doc/internals/comm-backend.md), "Locked memory".
 
 ### Runtime Options
-- **`+pe <num>`**: specify the total number of PEs across all processes.
+- **`+pe <num>`**: specify the total number of PEs across all processes. **`+ppn <num>`** (or `++ppn <num>`, the classic spelling) and **`+p <num>`** give the number of PEs per process instead; give at most one of the three (default: one PE per process).
+
+  `+p` is per process, unlike classic Charm++ under charmrun, where it was the total. In a run of several processes, process 0 therefore prints a line after the startup line, for example `Reconverse> +p 32 means 32 PEs per process (128 in all); for 32 in total, use +pe 32.`; the `+pe` advice is left out when `+pe` would refuse that number. `++quiet` omits the line. The classic layout options `oneWthPerHost`, `oneWthPerSocket`, `oneWthPerCore`, `oneWthPerPU`, `auto-provision` (or `autoProvision`), `processPerHost`, `processPerSocket`, `processPerCore`, `processPerPU` and `numHosts`, spelled with `+` or `++`, and charmrun's sizes `++p`, `++n`, `++np`, `+n` and `+np`, stop the run at startup like the other size errors: process 0 prints `Error:` and the option to use instead, and every process exits with status 1.
 - **`+thread_queue_max <num>`**: with `+old-scheduler`, after this many consecutive messages taken from the PE's thread queue (the queue other PEs and the network push into), one message from the PE's priority queue runs if there is one, so a stream from outside cannot starve the PE's own queued work (default 16).
 - **`+thread_queue_per_producer`**: give each PE's thread queue, and its urgent queue, one sub-queue per producer (moodycamel's `ConcurrentQueue`, the queue before #271) instead of the default single FIFO that every producer shares. Taking a message then walks every PE that has ever pushed to this one, so delivery slows down as the PEs per process grow, while the default queue costs the same with any number of producers. Kept for comparison, and for many-to-one traffic from producers in different NUMA domains: with 8 PEs per process spread one per NUMA domain on a Delta node, it delivered 1.3x faster than the default. With more PEs than cores (a laptop, a CI runner, `+pe` above the core count), a producer descheduled between taking its slot in the default queue and storing its message holds back every later message to that PE until it runs again, where with sub-queues only its own messages wait. On a 128-core Delta node with 256 unpinned PEs the default queue was still the faster one: `thread_queue_order` took 0.7–1.1 s against 5.2–7.3 s, and ping-pong latency varied up to tenfold from run to run with both. In the default queue, a push that crosses a segment boundary (one in 1024) waits for the producer that links the next segment, and the pushing thread waits with it: when that thread is inside a network completion, it holds the backend's progress lock meanwhile, so with more threads than cores the process's network delivery can stop for up to a time slice. Not a deadlock.
 - **`+node_queue_max <num>`**: the default scheduler runs node-level messages (the node queue, and node priority queue messages whose priority is at least as high as the PE's own next message) ahead of the PE's own queued work, and `+old-scheduler` runs the node queue ahead of it and takes the node priority queue whenever its lock is free; after this many node-level messages in a row, one of the PE's own messages runs if there is one, so a stream of node messages cannot starve it (default 16).
@@ -260,7 +274,7 @@ first, setting it here may have no effect. See
 - **`+msg_free_history <N>`**: in builds with error checking (`RECONVERSE_ERROR_CHECKING`), each PE holds the last N messages it freed out of reuse (default 64; 1 to 65536; a message over 64 KiB is not held) and records where each was freed, so that a duplicate free of one aborts with the stack of the first free as well as its own. Without the option those builds still abort on a duplicate free, and on sending a freed message or receiving a freed shared-memory (IPC) block, while the message is among the last 64 its PE freed. Production builds have neither and leave the option in argv. See [Duplicate frees of messages](doc/internals/message-free-checks.md).
 - **`+randomized_msgq`**: run messages in a uniformly random order, for shaking out message-order races. See [Randomized message order](#randomized-message-order-randomized_msgq). Cannot be combined with `+old-scheduler`.
 - **`+randomized_seed <N>`**: base seed for `+randomized_msgq`. Defaults to a value taken from the wall clock; the startup banner prints the seed in use.
-- **`+glibc_tuned_malloc`**: on glibc systems, raise glibc's malloc thresholds at startup (`mallopt`: mmap threshold 32 MB, trim threshold 1 GB, top pad 256 MB) and print `Reconverse> glibc malloc (+glibc_tuned_malloc): ...`. Off by default; accepted and ignored on other C libraries. See [glibc malloc tuning](#glibc-malloc-tuning-glibc_tuned_malloc).
+- **`+glibc_tuned_malloc`**, **`+noglibc_tuned_malloc`**: on glibc systems, raise glibc's malloc thresholds at startup (`mallopt`: mmap threshold 32 MB, trim threshold 32 MB, top pad 32 MB) and print `Reconverse> glibc malloc tuned: ...`. On by default for processes of 8 or more PEs; `+glibc_tuned_malloc` turns it on for any process, `+noglibc_tuned_malloc` (also spelled `+no_glibc_tuned_malloc`) off. A setting that the environment gives (`GLIBC_TUNABLES` or glibc's `MALLOC_*_` variables) is kept. Accepted and ignored on other C libraries and with `RECONVERSE_USE_JEMALLOC`. See [glibc malloc tuning](#glibc-malloc-tuning-glibc_tuned_malloc).
 - **`+nomempool_remote_free`**: with the LCI backend, a PE that frees a message from another PE's pool (a receive buffer another thread polled in, or a message another PE allocated) takes that pool's lock, as before. By default it instead pushes the block on a lock-free stack that the owner empties under its own lock the next time it allocates or frees one of its own blocks. `+mempool_remote_free`, the flag that turned this on before it was the default, is still accepted.
 - **`+lci_max_rdv_sends <num>`**: with the LCI backend, the most messages above LCI's buffer-copy limit (8116 bytes at the default 8 KiB packet) that a process keeps in flight. Each such message goes by LCI's rendezvous protocol and holds a packet of the pool receives are posted from until it completes; without a limit, a process sending many of them at once could take every packet and hang, unable to receive the replies that would release them (issue #257). Further ones wait in the queue described under [Sends that LCI cannot take at once](#sends-that-lci-cannot-take-at-once), and the PE carries on. Default: half of the LCI packets (`LCI_ATTR_NPACKETS`) that the preposted receives do not take, 30720 with one device and the default pool.
 - **`+lci_poll_yields_to_mr`** / **`+nolci_poll_yields_to_mr`**: with the LCI backend, while a PE registers or deregisters memory on a device (a zero-copy buffer, a message-pool block, or a get or put from unregistered memory of more than LCI's buffer-copy limit, 8116 bytes at the default packet size, which LCI registers itself), the other PEs leave that device unpolled; once it has gone unpolled for 1 ms, one poll goes ahead and the wait starts over. On by default on macOS with the OFI backend, off elsewhere. The libfabric providers take the lock a poll holds to register memory (tcp: the domain's progress lock; cxi: the endpoint's), and on macOS a PE polling in a loop took it back before the registering PE woke up: a two-process zero-copy example with two PEs per process ran 60-142 s instead of 1.4 s (issue #346). No such wait was seen on Linux, in reconverse's CI. With `+lci_send_stats`, each process prints at exit how many polls were skipped.
@@ -288,10 +302,54 @@ Messages are allocated by one thread and freed by another. With glibc's
 default thresholds, freed message memory is returned to the OS (munmap of
 large blocks, trimming of heap tops) and faulted back in on the next
 allocation, and with many PEs in one process the faults and munmaps serialize
-on the process's memory-map lock. `+glibc_tuned_malloc` keeps that memory in
-the process instead. It is opt-in because the retained memory raises the
-resident set. Measured on Anvil, 2 nodes, one process per node, against
-reconverse main without the flag:
+on the process's memory-map lock. glibc's thresholds are also dynamic: they
+follow the largest mmapped block the process has freed so far, so the same
+program can trim and refault its heaps every step in one runtime and not in
+another. The tuning keeps that memory in the process instead. It sets, with
+`mallopt`:
+
+- mmap threshold 32 MB: smaller blocks come from glibc's heaps, not from mmap;
+- trim threshold 32 MB: the top of a heap is not given back below that;
+- top pad 32 MB: the extra memory glibc takes when it grows a heap, and keeps
+  at the top when it gives memory back.
+
+The top pad is what keeps the memory of a burst of messages in the process: a
+trim returns only what lies above the pad, so the next burst reuses resident
+pages. NAMD below ran as fast, with at most one page fault per step, with any trim
+threshold from glibc's default to 1 GB; 32 MB gives back more of what a PE
+freed.
+
+It is on by default for processes of 8 or more PEs, whichever of `+p`, `+ppn`
+and `+pe` sets their number; `+noglibc_tuned_malloc` (or
+`+no_glibc_tuned_malloc`) turns it off, and `+glibc_tuned_malloc` turns it on
+for a process of any size. Startup prints `Reconverse> glibc malloc tuned: ...`
+with the values set. Builds with `RECONVERSE_USE_JEMALLOC` do no tuning.
+
+**Settings from the environment.** A setting that the environment gives,
+in `GLIBC_TUNABLES` (`glibc.malloc.mmap_threshold`,
+`glibc.malloc.trim_threshold`, `glibc.malloc.top_pad`) or in glibc's
+variables `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_` and
+`MALLOC_TOP_PAD_`, is kept; the tuning sets the others, and the startup line
+names the ones it left. Other malloc tunables do not change the tuning. Once
+any of the three is set, by the tuning or by the environment, glibc's dynamic
+thresholds are off.
+
+**Memory.** The memory kept raises the resident set. glibc gives each thread
+but the main one heaps of 64 MB, and unmaps an empty heap only if the heap
+before it has at least the top pad free at its end. A pad of 64 MB or more
+would therefore keep every heap a PE ever filled, and the process would hold
+the sum of the PEs' own peaks. With 8 PEs that in turn allocate, touch and
+free 400 MB in blocks of 64 KB (900 KB), the peak resident set was 660 (470)
+MB with glibc's defaults and 890-950 (760) MB tuned, on x86 and on Grace;
+with a trim threshold of 1 GB it was 1450 (1250) MB, and a top pad of 256 MB
+gave 3220 (3250) MB.
+
+**Multi-process runs with LCI.** Messages under 16 MB come from each PE's
+message pool, whose blocks are mmapped with or without the tuning, so the gain
+there is smaller than within one process, while the memory cost remains.
+
+Measured on Anvil, 2 nodes, one process per node, with a top pad of 256 MB,
+against reconverse without the tuning:
 
 | Application | Speedup | Peak RSS |
 |---|---|---|
@@ -300,8 +358,15 @@ reconverse main without the flag:
 | Task Bench | 1.14x | 1.02x |
 | SSSP | 1.36x | 2.19x |
 
-A `GLIBC_TUNABLES` setting containing `glibc.malloc.` takes precedence: the
-`mallopt` calls are skipped and startup says so.
+NAMD (ApoA1) on one 72-core NVIDIA Grace socket, one process, with a Colvars
+input that broadcasts a 0.9 MB result to every PE each step (ms per step,
+median of 3, and peak resident set):
+
+| Colvars input | Without the tuning | Tuned | Charm++ 8.1.3 |
+|---|---|---|---|
+| none | 4.73, 656 MB | 4.70, 798 MB | 4.68, 653 MB |
+| coordination number | 8.91, 772 MB | 6.96, 1487 MB | 7.15, 1140 MB |
+| radius of gyration | 8.95, 858 MB | 6.51, 1576 MB | 6.57, 1186 MB |
 
 ### CPU affinity (`+setcpuaffinity`, `+pemap`)
 
@@ -882,6 +947,12 @@ process-manager step goes through LCI's `LCT_pmi_abort`: under `srun` with
 `lcrun` ends the other processes itself when one exits with a failure; with
 the file PMI backend (no launcher) nothing else is needed.
 
+In a job that other processes have joined (`+coordinator`), an abort or a crash
+of any process ends the processes of the other launches too, through
+`charm_coordinator` (doc/internals/rescale.md, "When a process ends early").
+In those, flush functions (`CmiRegisterAbortFlush`, below) run on a thread that
+is no PE, where `CmiMyPe()` is 0, and the abort hook does not run.
+
 `CmiSetExitHook(fn)` registers a function that `ConverseExit` calls once per
 process with the exit code, on the thread of rank 0 (the thread that called
 `ConverseInit`), after every PE of the process has stopped and the node is
@@ -971,10 +1042,9 @@ Built with `-DRECONVERSE_SHRINK_EXPAND=ON`, a program can rescale its job
 while it runs, without restarting its processes. Every PE leaves the
 scheduler at a moment called the rescale point, and every process then runs
 initialization a second time (the survivor pass). This is the Converse part
-of Charm++'s no-restart shrink/expand. This version carries out only the
-no-op rescale, in which every process stays. Rescales that remove or add
-processes (through `charm_coordinator`) will use the same rescale point. How
-the rescale point works inside is described in
+of Charm++'s no-restart shrink/expand. A rescale keeps every process (the
+no-op), removes some, adds some, or both; removing and adding processes is
+experimental. How the rescale point works inside is described in
 [doc/internals/rescale.md](doc/internals/rescale.md).
 
 ### Starting and rescaling
@@ -986,7 +1056,9 @@ refused at startup with exit status 1.
 To rescale:
 
 1. Every process calls `CmiRescaleRequest(NULL, CmiNumNodes(), CmiNumNodes())`
-   and then `CmiSetRescalePending(1)`.
+   for the no-op, or `CmiRescaleRequest(stays, CmiNumNodes(), n)` to remove
+   processes (see [Removing processes](#removing-processes)), with the same
+   arguments everywhere, and then `CmiSetRescalePending(1)`.
 2. Every PE calls `ConverseCleanup()` from a handler on its main thread, not
    from a user-level thread or a Ccd callback (`CcdCallOnCondition`,
    `CcdCallFnAfter`, a periodic one), and only after the current pass's start
@@ -1019,12 +1091,79 @@ destructors do not run, so the handler must not hold, for example, a
    or calls `ConverseCleanup` again at a later point.
 3. It checks the layer above's check, if one is set (see below). If it
    fails, the rescale is postponed in the same way, and the warning names
-   the entry.
-4. It does not return. Every process jumps back into
+   the entry. If processes are to leave, a message in any scheduler queue
+   of the job postpones the rescale too.
+4. It does not return. Every process that stays jumps back into
    `ConverseInitRescalable`, which calls the hook set with
    `CmiSetRescaleResumeHook` and then `ConverseInit` again. PE 0 prints
    `Reconverse> Rescale N: the job was quiet after ...` and
    `Reconverse> Rescale N: continuing with ...`.
+
+### Removing processes
+
+```c
+void CmiRescaleRequest(const char *availVector, int numOldNodes,
+                       int targetNumNodes);
+const char *CmiRescaleMembershipRefusal(void);
+const char *CmiRescaleJoinRefusal(void);
+int CmiRescaleMembershipChanged(void);
+int CmiRescaleNewNode(int oldNode);
+```
+
+`availVector` has one byte per process, nonzero for a process that stays
+(`NULL`: all do), and `targetNumNodes` is the number that stay. Process 0
+must stay. The processes that stay keep their order and are numbered from 0
+without gaps: when 1 of 4 leaves, 2 becomes 1 and 3 becomes 2. After the rescale,
+`CmiRescaleNewNode(old)` gives the new number of the process that was `old`
+(-1 if it left), and `CmiRescaleMembershipChanged()` is nonzero if the last
+rescale removed or added processes.
+
+A process that leaves loses its Converse state and everything the program
+kept in it. `ConverseInitRescalable` returns in it, usually to `main`, which
+ends the process; the exit hook (`CmiSetExitHook`) is not called there. The
+process has left the job and must not call Converse again. In the others
+the PE and process numbers can change, so a program that keeps such numbers
+translates them with `CmiRescaleNewNode`.
+
+A message in a scheduler queue postpones a rescale that removes or adds processes,
+so the program reaches the rescale point when every message has been
+handled.
+
+Processes can also be added. Start `charm_coordinator --port P`
+(it is built with Reconverse), the job with
+`+coordinator <host>:P`, and later, on any host that can reach both, the same
+program with the same `+coordinator`, `+pe 1` and `+newcomer`. Its start function gets
+the job's arguments, which the coordinator has; only `+pe`, `+p`, `+ppn` and `+pemap`
+are taken from its own command line. A program that reads its
+arguments before `ConverseInitRescalable` sees its own. The coordinator serves
+one job and keeps running after it ends, so the script that started it must stop
+it then, and not earlier: without it, an abort ends only the processes started
+with the one that aborts. The coordinator and
+all processes need the same `CHARM_COORDINATOR_TOKEN` in their environment. `CmiRescaleWaiting()` on
+process 0 returns how many wait, and a target of the number that stay plus
+`k` takes in `k` of them; they get the last numbers. In a process that is
+to join, the start function runs once before that, with
+`CmiRescaleJoining()` nonzero: it registers its handlers and starts nothing,
+and it runs again when the process has joined. `CmiRescaleKeptNodes()` is
+the number of processes that were in the job before. A process that joins
+applies `+pemap` when it has its PE number. The others keep their CPUs, so
+that CPU can be one that another process holds. With `+setcpuaffinity` alone it
+runs unbound. It ignores `++server` and
+`++server-port`: process 0 has the CCS server.
+
+`CmiRescaleMembershipRefusal()` returns `NULL` when the run can remove
+processes, and otherwise the reason: one of `CmiRescaleRefusal()` (below), a
+run of one process, or a communication backend that cannot change the set of
+processes. It needs LCI with its libfabric (OFI) backend, which
+`LCI_ATTR_BACKEND=ofi` selects where LCI's default is another one, and an LCI
+that has `reconfigure_peers`. `CmiRescaleRequest` aborts with this reason, when
+process 0 is to leave, and when the target is below the number that stay.
+`CmiRescaleJoinRefusal()` is the same for a request that adds processes. Its
+further reasons are a job without `+coordinator`, and a handler registered after
+the first pass's start function: a process that joins runs the start function
+only and would give the next handler that number. While
+fewer processes wait to join than the target needs, the rescale point is
+postponed.
 
 ### A check of the layer above
 
@@ -1042,7 +1181,7 @@ Each of the `n` entries is `CMI_RESCALE_POINT_OPEN`, one long that must sum
 to zero over the job (something still open), or `CMI_RESCALE_POINT_PAIR`,
 two longs, "sent" then "done", whose sums over the job must be equal. In
 each flush round of the rescale point, `fn` fills the longs in the order of
-the entries, at most `CMI_RESCALE_POINT_MAX` (8). They are summed in the
+the entries, at most `CMI_RESCALE_POINT_MAX` (16). They are summed in the
 same allreduce as Converse's own counts. If, once the messages are quiet,
 an OPEN sum is not zero or a PAIR's sums differ, `ConverseCleanup` returns
 `CMI_RESCALE_POSTPONED` on every PE, and PE 0 prints
@@ -1092,14 +1231,16 @@ Code above Converse must:
   first pass, up to the end of the start function, or keep them. Each
   registration gets the index it got on the first pass. A different function
   at an index, or fewer registrations by the end of the start function,
-  aborts the run. Later registrations are appended as usual;
+  aborts the run. Later registrations are appended as usual, but no process
+  can join after one;
 - call `CmiNumberHandler` only on an index that `CmiRegisterHandler`
   returned;
 - not register Ccd callbacks again (they are kept);
 - not reach the rescale point while the topology gather of
   `CmiInitCPUTopology`, a one-sided transfer, or a send on a persistent
   channel (`CmiUsePersistentHandle`) is in progress. The rescale point does
-  not detect these. `CmiPersistentHandleCount()` (`persistent.h`) returns
+  not detect these, and when processes leave the data can be lost.
+  `CmiPersistentHandleCount()` (`persistent.h`) returns
   the number of persistent channel ends on the calling PE: its send ends, and
   the receive ends whose buffers it holds (a channel from
   `CmiCreatePersistent` to a PE of the same node has none). Every live
@@ -1158,7 +1299,8 @@ with the same reason when it is not `NULL`.
 with and without a reduction open at the rescale point, with a check of the
 layer above that postpones each rescale twice (`-pointcheck`), with
 survivors that keep their registrations (`-keep`), and checks the refusals
-and `CmiRescaleRefusal()`.
+and `CmiRescaleRefusal()`. `tests/rescale_shrink` removes the last process,
+an interior one, two at once, and one at a time until one is left.
 
 ## Example Steps to Build and Run Reconverse
 

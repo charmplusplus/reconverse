@@ -805,10 +805,54 @@ static int set_auto_affinity(void)
   return pu;
 }
 
+#if defined(CPU_OR)
+// Binds this PE by the pemap, or without one (+setcpuaffinity) spreads the
+// host's PEs across its sockets, cores and PUs. Uses the PE's number.
+static void bindPe(char *pemap, int logical, int show) {
+  int pu;
+  if (pemap != NULL) {
+    pu = search_pemap(pemap, CmiMyPeGlobal());
+    if (logical) {
+      if (CmiSetCPUAffinityLogical(pu) == -1) CmiAbort("CmiSetCPUAffinityLogical failed");
+    }
+    else {
+      if (CmiSetCPUAffinity(pu) == -1) CmiAbort("CmiSetCPUAffinity failed!");
+    }
+  }
+  else {
+    pu = set_auto_affinity();
+    logical = 1;
+  }
+  if (show)
+    CmiPrintf("Charm++> set PE %d on node %d to PU %c#%d\n", CmiMyPe(), CmiMyNode(),
+              logical ? 'L' : 'P', pu);
+}
+#endif
+
+#if CMK_SHRINK_EXPAND
+// The +pemap of a process that is to join, empty if none; it has no PE number
+// of the job yet. One PE per process.
+static struct {
+  std::string pemap;
+  int logical, show;
+} joinBinding;
+
+void CmiRescaleBindJoined(void) {
+#if defined(CPU_OR)
+  if (!joinBinding.pemap.empty())
+    bindPe(&joinBinding.pemap[0], joinBinding.logical, joinBinding.show);
+#endif
+  joinBinding.pemap.clear();
+}
+#endif
+
 void CmiInitCPUAffinity(char **argv) {
     #if defined(CPU_OR)
     // check for flags
     int affinity_flag = CmiGetArgFlagDesc(argv,"+setcpuaffinity", "set cpu affinity");
+    // Not without the flag, nor depending on +pemap, which a process that joins
+    // a job has of its own: the call registers handlers.
+    const bool needsTopology = affinity_flag;
     int pemap_logical_flag = 0;
     int show_affinity_flag = 0;
     char *pemap = NULL;
@@ -822,7 +866,7 @@ void CmiInitCPUAffinity(char **argv) {
     CmiAssignOnce(&cpuPhyNodeAffinityRecvHandlerIdx, CmiRegisterHandler((CmiHandler)cpuPhyNodeAffinityRecvHandler));
     // A survivor pass keeps the first pass's binding. It calls
     // CmiInitCPUTopology only if the first pass called it here. See
-    // doc/internals/rescale.md, "Topology on a no-op rescale".
+    // doc/internals/rescale.md, "Topology on a survivor pass".
     // Every PE of the process may write it.
     static std::atomic<bool> gatheredTopology{false};
     if (_Cmi_rescalePass > 0) {
@@ -866,33 +910,22 @@ void CmiInitCPUAffinity(char **argv) {
        CmiPrintf("Charm++> cpuaffinity PE-core map (%s): %s\n",
            pemap_logical_flag ? "logical indices" : "OS indices", pemap);
     }
-    // If no pemap provided (+setcpuaffinity) make sure topology is ready
-    if (pemap == NULL) {
+    if (needsTopology) {
       CmiInitCPUTopology(argv);
       gatheredTopology.store(true, std::memory_order_relaxed);
     }
-    // if a pemap is provided
-    if (pemap != NULL){
-      int mycore = search_pemap(pemap, CmiMyPeGlobal());
-      if (pemap_logical_flag) {
-        if (CmiSetCPUAffinityLogical(mycore) == -1) CmiAbort("CmiSetCPUAffinityLogical failed");
-      }
-      else {
-        if (CmiSetCPUAffinity(mycore) == -1) CmiAbort("CmiSetCPUAffinity failed!");
-      }
-      if (show_affinity_flag) {
-        CmiPrintf("Charm++> set PE %d on node %d to PU %c#%d\n", CmiMyPe(), CmiMyNode(),
-            pemap_logical_flag ? 'L' : 'P', mycore);
-      }
+#if CMK_SHRINK_EXPAND
+    if (CmiRescaleJoining()) {
+      if (pemap != NULL)
+        joinBinding = {pemap, pemap_logical_flag, show_affinity_flag};
+      else
+        CmiError("Reconverse> +newcomer: the job's +setcpuaffinity does not bind "
+                 "this process, which runs unbound (its own +pemap binds it)\n");
+      CmiNodeAllBarrier();
+      return;
     }
-    // if we are just using +setcpuaffinity, automatically spread worker PEs across
-    // the machine's sockets/cores/PUs
-    else {
-      int pu = set_auto_affinity();
-      if (show_affinity_flag) {
-        CmiPrintf("Charm++> set PE %d on node %d to PU L#%d\n", CmiMyPe(), CmiMyNode(), pu);
-      }
-    }
+#endif
+    bindPe(pemap, pemap_logical_flag, show_affinity_flag);
     #else
     // hwloc is present, so this is the affinity-enabled build, but the binding
     // above needs cpu_set_t and the CPU_* macros, which are glibc's; on macOS
@@ -1086,6 +1119,10 @@ void CmiInitCPUAffinity(char **argv) {
 }
 
 void CmiCheckAffinity(void) {}
+
+#if CMK_SHRINK_EXPAND
+void CmiRescaleBindJoined(void) {}
+#endif
 
 // Without hwloc there is no binding to read; every process counts as unbound.
 unsigned int CmiStartBindingFingerprint(void) { return 0; }

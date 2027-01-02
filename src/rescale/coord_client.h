@@ -2,12 +2,9 @@
 // depends on wire.h alone.
 //
 // Every call blocks until its reply arrives and returns false if the
-// connection fails or the reply is not the expected one. A process cannot
-// recover its place in the job after that, so callers treat false as fatal.
-// Waits that may last long by design: register_initial (until every initial
-// process has registered) and await_integrate (until a rescale admits the
-// newcomer). set_io_timeout (wire.h) bounds the others; it stays on the
-// socket, so it bounds every later wait too until it is reset.
+// connection fails or the reply is not the expected one. await_integrate may
+// wait long by design, until a rescale admits the newcomer; set_io_timeout
+// (wire.h) bounds the others, and every later wait on the socket too.
 //
 // token is the job's coordinator token (protocol.h). A runtime takes it from
 // the environment variable CHARM_COORDINATOR_TOKEN, which the launcher sets
@@ -74,45 +71,45 @@ inline int connect_blocking(const char *host, int port, int retries = 50,
   return fd;
 }
 
-struct ClusterView {
-  uint32_t nodeId = 0;
-  uint32_t epoch = 0;
-  std::vector<Member> members;  // members[i].nodeId == i
-};
-
-namespace detail {
-// nodeId, epoch, members: REGISTER_INITIAL_REPLY and INTEGRATE.
-inline bool read_view(const Frame &f, ClusterView *out) {
-  Reader r(f.payload);
-  ClusterView v;
-  v.nodeId = r.u32();
-  v.epoch = r.u32();
-  v.members = r.members();
-  if (!r.done() || v.nodeId >= v.members.size()) return false;
-  for (size_t i = 0; i < v.members.size(); ++i)
-    if (v.members[i].nodeId != i) return false;
-  *out = std::move(v);
-  return true;
-}
-}  // namespace detail
-
-// rank is the launcher's rank for this process; it becomes its nodeId.
-inline bool register_initial(int fd, const std::string &token, uint32_t rank,
-                             const void *addr, uint32_t addrLen,
-                             ClusterView *out) {
+// Process 0 of the job registers.
+inline bool register_job(int fd, const std::string &token, const void *addr,
+                         uint32_t addrLen, const std::string &arguments) {
   std::vector<uint8_t> p;
   put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
-  put_u32(p, rank);
   put_bytes(p, addr, addrLen);
-  if (!send_frame(fd, REGISTER_INITIAL, p)) return false;
+  put_bytes(p, arguments.data(), static_cast<uint32_t>(arguments.size()));
+  if (!send_frame(fd, REGISTER_JOB, p)) return false;
   Frame f = read_frame(fd);
-  return f.type == REGISTER_INITIAL_REPLY && detail::read_view(f, out) &&
-         out->nodeId == rank;
+  return f.type == REGISTER_JOB_REPLY && f.payload.empty();
+}
+
+// What QUERY_JOB returns: process 0's address and the job's arguments, once it
+// has registered.
+struct JobView {
+  bool started = false;
+  std::string address;
+  std::string arguments;
+};
+
+inline bool query_job(int fd, const std::string &token, JobView *out) {
+  std::vector<uint8_t> p;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
+  if (!send_frame(fd, QUERY_JOB, p)) return false;
+  Frame f = read_frame(fd);
+  if (f.type != QUERY_JOB_REPLY) return false;
+  Reader r(f.payload);
+  JobView v;
+  v.started = r.u32() != 0;
+  v.address = r.bytes();
+  v.arguments = r.bytes();
+  if (!r.done()) return false;
+  *out = std::move(v);
+  return true;
 }
 
 // A newcomer registers in two steps. register_newcomer returns once the
 // coordinator has queued it for admission; await_integrate then blocks until
-// a COMMIT admits it and returns the membership it joins.
+// a COMMIT admits it, and returns its place in the job.
 inline bool register_newcomer(int fd, const std::string &token,
                               const void *addr, uint32_t addrLen) {
   std::vector<uint8_t> p;
@@ -123,46 +120,95 @@ inline bool register_newcomer(int fd, const std::string &token,
   return f.type == REGISTER_NEWCOMER_REPLY && f.payload.empty();
 }
 
-inline bool await_integrate(int fd, ClusterView *out) {
+inline bool await_integrate(int fd, uint32_t *nodeId, uint32_t *numNodes,
+                            std::string *table) {
   Frame f = read_frame(fd);
-  return f.type == INTEGRATE && detail::read_view(f, out);
+  if (f.type != INTEGRATE) return false;
+  Reader r(f.payload);
+  *nodeId = r.u32();
+  *numNodes = r.u32();
+  *table = r.bytes();
+  return r.done() && *nodeId < *numNodes;
 }
 
-// Commits a rescale: the members in kills (old ids) leave, and up to take
-// waiting newcomers join (fewer if fewer are waiting; delta->added says how
-// many did). view is the caller's current membership. On success out is the
-// new membership and, if delta is given, the change that produced it, which
-// the other survivors need (decode_delta in wire.h).
-inline bool commit(int fd, const ClusterView &view,
-                   const std::vector<uint32_t> &kills, uint32_t take,
-                   ClusterView *out, Delta *delta = nullptr) {
+// What QUERY_WAITING returns.
+struct Waiting {
+  uint32_t id;
+  std::string address;
+};
+struct WaitingView {
+  std::vector<Waiting> waiting;  // first to register first
+};
+
+inline bool query_waiting(int fd, const std::string &token, WaitingView *out) {
   std::vector<uint8_t> p;
-  put_u32(p, view.epoch);
-  put_u32_vec(p, kills);
-  put_u32(p, take);
-  if (!send_frame(fd, COMMIT, p)) return false;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
+  if (!send_frame(fd, QUERY_WAITING, p)) return false;
   Frame f = read_frame(fd);
-  if (f.type != COMMIT_REPLY || f.payload.size() < 4) return false;
-  Reader r(f.payload.data(), 4);
-  ClusterView v;
-  v.nodeId = r.u32();
-  Delta d;
-  if (!decode_delta(f.payload.data() + 4, f.payload.size() - 4, view.epoch,
-                    view.members, &d, &v.members))
-    return false;
-  // The initiator survives, renumbered past the killed members below it.
-  uint32_t expectId = view.nodeId;
-  for (uint32_t k : d.killedOldIds)
-    if (k < view.nodeId) --expectId;
-  if (v.nodeId != expectId) return false;
-  v.epoch = d.epoch;
+  if (f.type != QUERY_WAITING_REPLY) return false;
+  Reader r(f.payload);
+  WaitingView v;
+  const uint32_t n = r.u32();
+  for (uint32_t i = 0; i < n && r.ok(); ++i) {
+    const uint32_t id = r.u32();
+    v.waiting.push_back({id, r.bytes()});
+  }
+  if (!r.done()) return false;
   *out = std::move(v);
-  if (delta) *delta = std::move(d);
   return true;
 }
 
-// A member being removed: true once DIE arrives.
-inline bool await_die(int fd) { return read_frame(fd).type == DIE; }
+// Process 0: admits the newcomers ids as the last of numNodes processes, whose
+// network addresses are in table. False also if one of them has gone; then
+// none is admitted.
+inline bool commit(int fd, uint32_t numNodes, const void *table,
+                   uint32_t tableLen, const std::vector<uint32_t> &ids) {
+  std::vector<uint8_t> p;
+  put_u32(p, numNodes);
+  put_bytes(p, table, tableLen);
+  put_u32_vec(p, ids);
+  if (!send_frame(fd, COMMIT, p)) return false;
+  Frame f = read_frame(fd);
+  Reader r(f.payload);
+  return f.type == COMMIT_REPLY && r.u32() == 1 && r.done();
+}
+
+// Process 0, on a connection of its own: a member of the job from now on.
+inline bool watch(int fd, const std::string &token) {
+  std::vector<uint8_t> p;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
+  return send_frame(fd, WATCH, p) && read_frame(fd).type == WATCH_REPLY;
+}
+
+// A member that exits or is removed.
+inline bool leave(int fd) { return send_frame(fd, LEAVE, {}); }
+
+// A member that aborts. Does not wait: a frame that does not fit in the
+// socket's buffer is not sent. Allocates nothing.
+inline void report_abort(int fd, const char *text) {
+  const uint32_t n = static_cast<uint32_t>(strnlen(text, kMaxTextBytes));
+  const uint32_t head[3] = {htonl(4 + 4 + n),
+                            htonl(ABORT ^ (kProtocolVersion << 16)), htonl(n)};
+  char f[sizeof(head) + kMaxTextBytes];
+  memcpy(f, head, sizeof(head));
+  memcpy(f + sizeof(head), text, n);
+#ifdef MSG_NOSIGNAL
+  const int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+#else
+  const int flags = MSG_DONTWAIT;
+#endif
+  (void)!::send(fd, f, sizeof(head) + n, flags);
+}
+
+// Blocks until another member has aborted or ended (true), or the connection
+// has closed (false).
+inline bool await_job_aborted(int fd, std::string *text) {
+  Frame f = read_frame(fd);
+  if (f.type != JOB_ABORTED) return false;
+  Reader r(f.payload);
+  *text = r.bytes();
+  return r.done();
+}
 
 }  // namespace coord
 }  // namespace cmi

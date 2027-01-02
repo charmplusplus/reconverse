@@ -5,6 +5,7 @@
 #include "queue.h"
 #include "taskqueue.h"
 #include "scheduler.h"
+#include "cldb.h"
 
 #include <cerrno>
 #include <chrono>
@@ -29,6 +30,7 @@
 #ifdef _WIN32
 #include "win32_compat.h"
 #else
+#include "rescale/join.h"
 #include <pthread.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -196,6 +198,7 @@ int backend_poll_thread;
 extern "C" {
 int _Cmi_rescalePass = 0;
 }
+bool _Cmi_rescaleKeepNetwork = false;
 
 #if CMK_SHRINK_EXPAND
 // This run may rescale. Set by ConverseInitRescalable.
@@ -205,7 +208,6 @@ bool _Cmi_rescalable = false;
 void (*CmiTraceFn)(char **argv) = nullptr;
 void (*CmiIsomallocInitFn)(char **argv) = nullptr;
 
-void CldModuleInit(char **);
 
 // PE LOCALS that need global access sometimes
 static ConverseQueue<void *> **Cmi_queues; // array of queue pointers
@@ -302,6 +304,25 @@ void CmiRescaleSubtractAmCounts(long sent, long arrived) {
   Cmi_amSent.fetch_sub(sent, std::memory_order_relaxed);
   Cmi_amArrived.fetch_sub(arrived, std::memory_order_relaxed);
 }
+
+int CmiRescaleNonemptyQueues(void) {
+  const int r = CmiMyRank();
+  return (Cmi_queues[r]->empty() ? 0 : 1) +
+         (Cmi_urgentQueues[r]->empty() ? 0 : 1) +
+         (CmiNodeQueue->empty() ? 0 : 1) +
+         (QueueEmpty(CpvAccess(CsdSchedQueue)) ? 0 : 1) +
+         (QueueEmpty(CsvAccess(CsdNodeQueue)) ? 0 : 1) +
+         (CldSeedCount() == 0 ? 0 : 1)
+#if CMK_TASKQUEUE
+         + (CpvAccess(CsdTaskQueue)->head == CpvAccess(CsdTaskQueue)->tail ? 0 : 1)
+#endif
+      ;
+}
+
+void CmiRescaleSetNodes(int myNode, int numNodes) {
+  Cmi_mynode = myNode;
+  Cmi_numnodes = numNodes;
+}
 #else
 #define CMI_COUNT_AM_SENT() ((void)0)
 #endif
@@ -347,9 +368,11 @@ void converseRunPe(int rank, int everReturn) {
   CmiTaskQueueInit();
   #endif
 
+  // before the slot table is built: the seed balancer may ask for a slot
+  CldModuleInit(CmiMyArgv);
+
   CmiQueueRegisterInitThread();
 
-  CldModuleInit(CmiMyArgv);
   CfutureModuleInit();
   // registers handlers, so at the same place on every PE of every process
   CmiRegionPeInit();
@@ -429,6 +452,10 @@ void converseRunPe(int rank, int everReturn) {
   * rank 0 calls it from CharmLibExit, joins them, and returns to the user.
   */
 
+  // The caller (initret, interop) gets argv without the options the PEs
+  // consumed. Every rank copied argv before the node barriers above.
+  if (rank == 0) for (int i = 0; (Cmi_argv[i] = CmiMyArgv[i]) != nullptr; i++) {}
+
   if(!everReturn)
   {
 #if CMK_SHRINK_EXPAND
@@ -440,13 +467,18 @@ void converseRunPe(int rank, int everReturn) {
     if (_Cmi_rescalable) {
       _Cmi_startFnReturned = true;
       CmiHandlerCheckStartupReplay();
+      CmiRescaleStarted();
     }
 #endif
     if (Cmi_usched == 0) {
       CsdScheduler();
     }
-    if (CharmLibInterOperate)
+    if (CharmLibInterOperate) {
+      // Charm++ parses its options in the start function, so the caller of
+      // ConverseInit gets rank 0's argv as it is now.
+      if (rank == 0) for (int i = 0; (Cmi_argv[i] = CmiMyArgv[i]) != nullptr; i++) {}
       return;
+    }
     CmiFreeArgs(CmiMyArgv);
     ConverseExit();
   }
@@ -473,6 +505,9 @@ static void CmiNodeTeardown(const char *caller) {
   static std::atomic<int> arrived{0};
 #if CMI_MSG_FREE_CHECKS
   CmiFreedRingDrain();
+#endif
+#if CMK_SHRINK_EXPAND
+  rescale_join::close();
 #endif
   comm_backend::exitThread();
   int n = std::atomic_fetch_add_explicit(&arrived, 1, std::memory_order_release) + 1;
@@ -548,6 +583,7 @@ void ConverseExit(int exitcode)
              "run, or withdraw the request first.\n");
   _Cmi_exitStarted.store(true, std::memory_order_relaxed);
 #endif
+  CldCallback();
   // increment number of PEs ready for exit
   std::atomic_fetch_add_explicit(&numPEsReadyForExit, 1, std::memory_order_release);
   // we need everyone to spin unlike old converse to be able to exit threads
@@ -613,6 +649,13 @@ void ConverseInteropFinalize() {
   CmiNodeTeardown("ConverseInteropFinalize");
   CmiRestoreTerminateHandler();
 }
+
+#if CMK_SHRINK_EXPAND
+void CmiRescaleLeave(void) {
+  CmiNodeTeardown("CmiRescaleLeave");
+  CmiRestoreTerminateHandler();
+}
+#endif
 
 void StartInteropScheduler();
 
@@ -828,6 +871,121 @@ static void CmiRedirectStdout(char **argv) {
 static void ConverseInitSurvivor(CmiStartFn fn);
 #endif
 
+#if defined(__GLIBC__) && !defined(RECONVERSE_USE_JEMALLOC)
+// Processes with at least this many PEs get the glibc malloc tuning by default.
+static const int glibcTunedMallocMinPes = 8;
+
+// One of the glibc malloc settings that the tuning sets; see "glibc malloc
+// tuning" in README.md for the values.
+struct GlibcMallocSetting {
+  int param;           // mallopt parameter
+  long value;          // tuned value
+  const char *shown;   // the value in the startup line
+  const char *name;    // in the startup line
+  const char *tunable; // GLIBC_TUNABLES name
+  const char *envVar;  // glibc's environment variable for the same setting
+};
+
+static const GlibcMallocSetting glibcMallocSettings[] = {
+    {M_MMAP_THRESHOLD, 32L << 20, "32 MB", "mmap threshold",
+     "glibc.malloc.mmap_threshold", "MALLOC_MMAP_THRESHOLD_"},
+    {M_TRIM_THRESHOLD, 32L << 20, "32 MB", "trim threshold",
+     "glibc.malloc.trim_threshold", "MALLOC_TRIM_THRESHOLD_"},
+    // below the size of a thread's heap (64 MB), so that glibc can unmap empty ones
+    {M_TOP_PAD, 32L << 20, "32 MB", "top pad", "glibc.malloc.top_pad",
+     "MALLOC_TOP_PAD_"},
+};
+
+// True if the environment sets this setting, through its variable or GLIBC_TUNABLES
+// (name=value pairs separated by ':').
+static bool glibcMallocSetByEnv(const GlibcMallocSetting &s) {
+  const char *v = getenv(s.envVar);
+  if (v && *v)
+    return true;
+  const size_t n = strlen(s.tunable);
+  for (const char *t = getenv("GLIBC_TUNABLES"); t && *t;) {
+    if (strncmp(t, s.tunable, n) == 0 && t[n] == '=')
+      return true;
+    t = strchr(t, ':');
+    if (t)
+      t++;
+  }
+  return false;
+}
+
+// Sets each setting that the environment does not set, and returns the
+// startup line in line. Returns false if mallopt rejected a value.
+static bool tuneGlibcMalloc(std::string &line) {
+  std::string tuned, fromEnv;
+  bool ok = true;
+  for (const GlibcMallocSetting &s : glibcMallocSettings) {
+    if (glibcMallocSetByEnv(s)) {
+      fromEnv += fromEnv.empty() ? "" : ", ";
+      fromEnv += s.name;
+    } else {
+      ok = mallopt(s.param, s.value) != 0 && ok;
+      tuned += tuned.empty() ? "" : ", ";
+      tuned += std::string(s.name) + " " + s.shown;
+    }
+  }
+  if (tuned.empty()) {
+    line = "glibc malloc: " + fromEnv + " from the environment; not tuned";
+  } else {
+    line = "glibc malloc tuned: " + tuned;
+    if (!fromEnv.empty())
+      line += "; from the environment: " + fromEnv;
+    line += " (+noglibc_tuned_malloc: glibc defaults)";
+  }
+  return ok;
+}
+#endif
+
+// Classic Charm++ layout options and charmrun's sizes except ++p, which
+// Reconverse does not act on. Returns the error for the first one found in
+// argv, or an empty string. Their descriptions are NULL, which keeps them out
+// of the usage text.
+static std::string classicLayoutOptionError(char **argv) {
+  static const char *const useLauncher =
+      "start processes with your launcher (lcrun -n, srun, mpirun) and give "
+      "the size with +pe (total) or +ppn";
+  static const char *const noCommThread =
+      "give the size with +pe (total) or +ppn (per process); there is no "
+      "communication thread in 9.0";
+  static const char *const giveSize = "give the size with +pe or +ppn";
+  struct Refused {
+    const char *name; // without its "+" or "++"
+    bool takesCount;
+    const char *remedy;
+  };
+  static const Refused refused[] = {
+      {"oneWthPerHost", false, noCommThread},
+      {"oneWthPerSocket", false, noCommThread},
+      {"oneWthPerCore", false, noCommThread},
+      {"oneWthPerPU", false, noCommThread},
+      {"auto-provision", false, giveSize},
+      {"autoProvision", false, giveSize},
+      {"processPerHost", true, useLauncher},
+      {"processPerSocket", true, useLauncher},
+      {"processPerCore", true, useLauncher},
+      {"processPerPU", true, useLauncher},
+      {"numHosts", true, useLauncher}};
+  int count = 0;
+  for (const Refused &r : refused)
+    for (const char *prefix : {"+", "++"}) {
+      const std::string opt = std::string(prefix) + r.name;
+      if (r.takesCount ? CmiGetArgIntDesc(argv, opt.c_str(), &count, nullptr)
+                       : CmiGetArgFlagDesc(argv, opt.c_str(), nullptr))
+        return opt + " is a classic Charm++ option, not used by Reconverse: " +
+               r.remedy;
+    }
+  for (const char *opt : {"++n", "++np", "+n", "+np"})
+    if (CmiGetArgIntDesc(argv, opt, &count, nullptr))
+      return std::string(opt) + " " + std::to_string(count) +
+             " is charmrun's number of processes, not used by Reconverse: " +
+             useLauncher;
+  return std::string();
+}
+
 void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
                   int initret) {
 #if CMK_SHRINK_EXPAND
@@ -835,12 +993,19 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     ConverseInitSurvivor(fn);
     return;
   }
+  argv = CmiRescaleJoinOptions(argv);
 #endif
-  // Opt-in glibc malloc tuning. The flag is parsed on every platform so it
-  // never reaches the application's argv; it has an effect only with glibc.
+  // glibc malloc tuning, applied below once the number of PEs per process is
+  // known. The flags are parsed on every platform so they never reach the
+  // application's argv; they have an effect only with glibc.
   bool glibcTunedMalloc = CmiGetArgFlagDesc(
       argv, "+glibc_tuned_malloc",
       "raise glibc's mmap/trim/top-pad malloc thresholds (glibc only)");
+  bool glibcUntunedMalloc = CmiGetArgFlagDesc(
+      argv, "+noglibc_tuned_malloc",
+      "keep glibc's default malloc thresholds (glibc only)");
+  if (CmiGetArgFlag(argv, "+no_glibc_tuned_malloc"))
+    glibcUntunedMalloc = true;
   // ++quiet suppresses CmiPrintf output and the Charm++ startup banners
   // (charm reads quietModeRequested). The flag is removed from argv here so
   // it never reaches the application.
@@ -848,37 +1013,24 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     quietModeRequested = quietMode = 1;
   // Stack traces on fatal signals (see backtrace.cpp); +truecrash opts out.
   CmiInitCrashHandlers(argv);
-#if defined(__GLIBC__)
-  // Keep glibc freed memory inside the process to avoid serialization
-  // on the process memory-map lock
-  // 0: not requested, 1: applied, 2: skipped (GLIBC_TUNABLES sets malloc
-  // tunables), 3: a mallopt call failed.
-  int glibcMallocTuning = 0;
-  if (glibcTunedMalloc) {
-    const char *tunables = getenv("GLIBC_TUNABLES");
-    if (tunables && strstr(tunables, "glibc.malloc."))
-      glibcMallocTuning = 2;
-    else if (mallopt(M_MMAP_THRESHOLD, 32L << 20) == 0 ||
-             mallopt(M_TRIM_THRESHOLD, 1L << 30) == 0 ||
-             mallopt(M_TOP_PAD, 256L << 20) == 0)
-      glibcMallocTuning = 3;
-    else
-      glibcMallocTuning = 1;
-  }
-#else
-  (void)glibcTunedMalloc;
-#endif
-
   // Run size options. Exactly one of these may be given:
   //   +pe <N>  : total number of PEs across all processes
-  //   +ppn <N> : number of PEs per process
-  //   +p <N>   : same as +ppn, kept for backward compatibility with Converse
+  //   +ppn <N> : number of PEs per process (also spelled ++ppn)
+  //   +p <N>   : same as +ppn; with several processes, process 0 prints a
+  //              line that gives the total and points to +pe
   // If none is given, we default to one PE per process.
   int totalPes = 0;      // value of +pe
   int pesPerProcess = 0; // value of +ppn or +p
   int plusPeSet = CmiGetArgInt(argv, "+pe", &totalPes);
   int plusPSet = CmiGetArgInt(argv, "+p", &pesPerProcess);
   int plusPPNSet = CmiGetArgInt(argv, "+ppn", &pesPerProcess);
+  plusPPNSet += CmiGetArgIntDesc(argv, "++ppn", &pesPerProcess,
+                                 "same as +ppn");
+  // reported with the size errors below, once the process count is known
+  std::string classicLayoutError = classicLayoutOptionError(argv);
+  int charmrunPes = 0; // value of charmrun's ++p
+  const int charmrunPesSet =
+      CmiGetArgIntDesc(argv, "++p", &charmrunPes, nullptr);
   Cmi_argvcopy = CmiCopyArgs(argv); // init for tracing
 
   CmiSaveInitThreadMask();
@@ -897,8 +1049,26 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   // global PE 0 (rank 0 of node 0, which is this thread) reports the failure.
   // All of these are fatal, so every process exits.
   const char *sizeArgError = nullptr;
-  if (plusPeSet + plusPSet + plusPPNSet > 1)
-    sizeArgError = "only one of +pe, +ppn and +p may be specified";
+  // whether the checks below accept n as the value of +pe
+  const auto validTotal = [](int n) {
+    return n >= Cmi_numnodes && n % Cmi_numnodes == 0;
+  };
+  if (charmrunPesSet && classicLayoutError.empty())
+    classicLayoutError =
+        "++p " + std::to_string(charmrunPes) +
+        " is charmrun's total number of PEs, not used by Reconverse: " +
+        (validTotal(charmrunPes)
+             ? "use +pe " + std::to_string(charmrunPes)
+             : std::string("give the total with +pe, as a multiple of the "
+                           "number of processes,")) +
+        " and start processes with your launcher (lcrun -n, srun, mpirun)";
+  if (!classicLayoutError.empty())
+    sizeArgError = classicLayoutError.c_str();
+  else if (plusPeSet + plusPSet + plusPPNSet > 1)
+    sizeArgError =
+        "only one of +pe, +ppn and +p may be specified (++ppn is the same as "
+        "+ppn): give the total with +pe alone and start processes with your "
+        "launcher (lcrun -n, srun, mpirun)";
   else if (plusPeSet && totalPes < 1)
     sizeArgError = "+pe must be at least 1";
   else if ((plusPPNSet || plusPSet) && pesPerProcess < 1)
@@ -929,6 +1099,17 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     Cmi_npes = Cmi_numnodes;
   }
   comm_backend::checkThreads(Cmi_mynodesize);
+#if defined(__GLIBC__) && !defined(RECONVERSE_USE_JEMALLOC)
+  // Before any PE thread starts.
+  std::string glibcMallocLine;
+  bool glibcMallocOk = true;
+  if (!glibcUntunedMalloc &&
+      (glibcTunedMalloc || Cmi_mynodesize >= glibcTunedMallocMinPes))
+    glibcMallocOk = tuneGlibcMalloc(glibcMallocLine);
+#else
+  (void)glibcTunedMalloc;
+  (void)glibcUntunedMalloc;
+#endif
 
   if (Cmi_mynode == 0)
   {
@@ -937,6 +1118,17 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     std::string ppnType = (Cmi_mynodesize == 1) ? "PE per process" : "PEs per process";
       CmiPrintf("Reconverse> Starting Reconverse with %d %s, %d %s (1 PE = 1 thread), and %d %s\n",
            Cmi_numnodes, processType.c_str(), Cmi_npes, peType.c_str(), Cmi_mynodesize, ppnType.c_str());
+    // +pe N is suggested only where it is accepted
+    if (plusPSet && Cmi_numnodes > 1) {
+      if (validTotal(pesPerProcess))
+        CmiPrintf("Reconverse> +p %d means %d %s (%d in all); "
+                  "for %d in total, use +pe %d.\n",
+                  pesPerProcess, pesPerProcess, ppnType.c_str(), Cmi_npes,
+                  pesPerProcess, pesPerProcess);
+      else
+        CmiPrintf("Reconverse> +p %d means %d %s (%d in all).\n",
+                  pesPerProcess, pesPerProcess, ppnType.c_str(), Cmi_npes);
+    }
     CmiCheckCacheLineSize();
 #ifdef RECONVERSE_USE_JEMALLOC
     {
@@ -978,16 +1170,12 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
       }
     }
 #endif
-#if defined(__GLIBC__)
-    if (glibcMallocTuning == 1)
-      printf("Reconverse> glibc malloc (+glibc_tuned_malloc): mmap threshold "
-             "32 MB, trim 1 GB, top pad 256 MB\n");
-    else if (glibcMallocTuning == 2)
-      printf("Reconverse> glibc malloc: GLIBC_TUNABLES sets malloc tunables; "
-             "keeping the environment setting, +glibc_tuned_malloc ignored\n");
-    else if (glibcMallocTuning == 3)
+#if defined(__GLIBC__) && !defined(RECONVERSE_USE_JEMALLOC)
+    if (!glibcMallocOk)
       fprintf(stderr, "Reconverse> WARNING: glibc mallopt rejected a malloc "
                       "threshold setting; glibc defaults may be in effect\n");
+    else if (!glibcMallocLine.empty())
+      CmiPrintf("Reconverse> %s\n", glibcMallocLine.c_str());
 #endif
   }
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
@@ -1055,6 +1243,21 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
              "use one seed everywhere.\n",
              Cmi_numnodes - 1, Cmi_numnodes == 2 ? "" : "es");
   }
+
+  // Classic Converse options with nothing to act on here. They are removed, so
+  // that they neither reach the program nor stop it.
+  char *commap = nullptr;
+  bool commapGiven = false, idlepollGiven = false;
+  while (CmiGetArgStringDesc(argv, "+commap", &commap,
+                             "ignored: there are no communication threads"))
+    commapGiven = true;
+  while (CmiGetArgFlagDesc(argv, "+idlepoll", "ignored: idle PEs never sleep"))
+    idlepollGiven = true;
+  if (Cmi_mynode == 0 && commapGiven)
+    printf("Reconverse> +commap ignored: there are no communication threads to "
+           "bind.\n");
+  if (Cmi_mynode == 0 && idlepollGiven)
+    printf("Reconverse> +idlepoll ignored: idle PEs never sleep.\n");
 
   Cmi_argv = argv;
   Cmi_startfn = fn;
@@ -1162,7 +1365,9 @@ static void converseResumePe(int rank) {
   char **argv = CmiCopyArgs(Cmi_startArgv[rank]);
   Cmi_passArgv[rank] = argv;
   _Cmi_startFnReturned = false;
+  CldRescale();
   CmiNodeBarrier();
+  CmiRescaleBindJoined();
 
   Cmi_startfn(CmiGetArgc(argv), argv);
   _Cmi_startFnReturned = true;
@@ -1181,11 +1386,13 @@ static void ConverseInitSurvivor(CmiStartFn fn) {
   Cmi_npes = Cmi_mynodesize * Cmi_numnodes;
   Cmi_nodestart = Cmi_mynode * Cmi_mynodesize;
   // one partition: a run with several cannot rescale
+  _partitionInfo.partitionSize[0] = Cmi_numnodes;
   _Cmi_numnodes_global = Cmi_numnodes;
   _Cmi_mynode_global = Cmi_mynode;
   _Cmi_numpes_global = Cmi_npes;
   Cmi_nodestartGlobal = _Cmi_mynode_global * Cmi_mynodesize;
   Cmi_startfn = fn;
+  if (_Cmi_rescaleMembershipChanged) CmiRescaleGatherTopology();
   if (Cmi_mynode == 0)
     CmiPrintf("Reconverse> Rescale %d: continuing with %d %s, %d %s\n",
               _Cmi_rescalePass, Cmi_numnodes,
@@ -1832,6 +2039,13 @@ int CmiRescaleStartupHandlerCount(void) {
   if (!_Cmi_startFnReturned) return (int)CmiGetHandlerTable()->size() - base;
   return Cmi_handlerStartupCount[rank] - base;
 }
+
+int CmiRescaleLateHandlerCount(void) {
+  const int rank = CmiMyRank();
+  // in the first pass's start function: every registration so far is its own
+  if (!_Cmi_startFnReturned && Cmi_handlerReplayNext[rank] < 0) return 0;
+  return (int)CmiGetHandlerTable()->size() - Cmi_handlerStartupCount[rank];
+}
 #endif
 
 //decrement to enqueue
@@ -2311,6 +2525,10 @@ void CmiAbort(const char *format, ...) {
   formatMessage(stackmsg, sizeof(stackmsg), &newmsg, format, args);
   va_end(args);
   CmiAbortHelper("Called CmiAbort", newmsg, NULL, 1, 0);
+#if CMK_SHRINK_EXPAND
+  /* First, as the steps below can block: other launches of this job. */
+  rescale_join::reportAbort(CmiMyPe(), newmsg);
+#endif
   CmiPrintStackTrace(1); // skip CmiAbort's own frame
 
   /* Before the hook, which may end the process (MPI_Abort). */
@@ -2322,6 +2540,16 @@ void CmiAbort(const char *format, ...) {
      its default disposition before abort(). */
   runAbortHook(1, newmsg);
   comm_backend::abortAll(1, newmsg);
+  std::signal(SIGABRT, SIG_DFL);
+  abort();
+}
+
+void CmiAbortWithJob(const char *reason) {
+  CmiError("------- Process %d Exiting: another process of the job, of another "
+           "launch, has ended ------\nReason: %s\n",
+           Cmi_mynode, reason);
+  runAbortFlush();
+  comm_backend::abortAll(1, reason);
   std::signal(SIGABRT, SIG_DFL);
   abort();
 }

@@ -2,6 +2,13 @@ add_reconverse_executable(ipc_test ipc_test.cpp)
 # One process: nothing to share memory with, so +ipc declines and every
 # message still has to arrive.
 add_test(NAME ipc-onenode COMMAND ipc_test +pe 2 +ipc)
+# The same with more ranks than cores, each of which must pass the startup
+# barriers; before the fix, 9 of 10 such runs hung on an 8-core machine.
+add_test(NAME ipc-onenode-pe16 COMMAND ipc_test +pe 16 +ipc)
+set_tests_properties(ipc-onenode-pe16 PROPERTIES TIMEOUT 60
+  PASS_REGULAR_EXPRESSION
+  "ipc ignored: this job has a single process.*0 deliveries acknowledged"
+  FAIL_REGULAR_EXPRESSION "Called CmiAbort;Stack trace;Segmentation")
 # The cases that matter: the same traffic with the pool on and with it off.
 add_test(NAME ipc-off COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
          $<TARGET_FILE:ipc_test> +pe 4)

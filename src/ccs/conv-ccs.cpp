@@ -484,12 +484,14 @@ void CcsInit(char **argv)
   char *ccs_serverAuth=NULL;
   if (CmiGetArgFlagDesc(argv,"++server", "Create a CCS server port") |
       CmiGetArgIntDesc(argv,"++server-port",&ccs_serverPort, "Listen on this TCP/IP port number") |
-      CmiGetArgStringDesc(argv,"++server-auth",&ccs_serverAuth, "Use this CCS authentication file"))
-    if (CmiMyPe()==0)
+      CmiGetArgStringDesc(argv,"++server-auth",&ccs_serverAuth, "Use this CCS authentication file")) {
+    // the server of a job that takes this process in is on its process 0
+    if (CmiMyPe()==0 && !CmiRescaleJoining())
     {/*Create and occasionally poll on a CCS server port*/
       CcsServer_new(NULL,&ccs_serverPort,ccs_serverAuth);
       CcdCallOnConditionKeep(CcdPERIODIC,CcsServerCheck,NULL);
     }
+  }
 }
 
 #endif /*CMK_CCS_AVAILABLE*/

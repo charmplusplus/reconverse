@@ -168,6 +168,9 @@ else()
                       "16 3000 2 +pe 2" "${_pass} 2")
     rescale_noop_pass(rescale_noop-keep-multinode "${_launcher} -n 3"
                       "16 3000 2 -keep +pe 3" "${_pass} 2")
+    # seeds that wait, and the seed balancer's messages, cross rescale points
+    rescale_noop_pass(rescale_noop-seeds-multinode "${_launcher} -n 3"
+                      "16 3000 2 -seeds +pe 3" "${_pass} 2")
     # a reduction open at the rescale point postpones it once; the retry
     # succeeds
     rescale_noop_pass(rescale_noop-reduce-multinode "${_launcher} -n 3"

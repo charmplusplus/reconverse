@@ -114,6 +114,15 @@ public:
   void barrier(void) override;
   bool canAllreduce(void) override { return true; }
   void allreduceSumLong(long *inout, int n) override;
+#if RECONVERSE_LCI_RECONFIGURE
+  bool canReconfigure(void) override;
+  void reconfigure(const std::vector<int> &survivors, int newNodeId,
+                   const std::vector<std::vector<char>> &newcomers,
+                   QuietFn quiet) override;
+  std::vector<char> networkAddress(void) override;
+  std::string networkProvider(void) override;
+  void join(const std::vector<char> &table, int numNodes, int nodeId) override;
+#endif
   mr_t registerMemory(void *addr, size_t size) override;
   // registerMemory, then registered on every device at once; aborts if the
   // network refuses it
@@ -226,6 +235,14 @@ private:
   // Read without the lock on the send path: operations waiting for each
   // rank, in all, and their bytes. A count drops only once one is posted.
   std::unique_ptr<std::atomic<uint32_t>[]> m_pendingOfRank;
+  // Sizes the tables indexed by rank for the current number of ranks, empty.
+  void resetRankTables();
+#if RECONVERSE_LCI_RECONFIGURE
+  void setPeers(const std::vector<char> &table, int numNodes, int nodeId);
+  void meetNewPeers();
+#endif
+  // This process left the job (reconfigure): exit() waits for no other.
+  bool m_left = false;
   alignas(CMI_CACHE_LINE_SIZE) std::atomic<size_t> m_nPending{0};
   std::atomic<size_t> m_pendingBytes{0};
   // Totals since start, written under m_pendingMutex; +lci_send_stats prints

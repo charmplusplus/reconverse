@@ -284,7 +284,7 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
     endif()
     FetchContent_Declare(
       lci
-      GIT_REPOSITORY https://github.com/uiuc-hpc/lci.git
+      GIT_REPOSITORY ${RECONVERSE_LCI2_REPOSITORY}
       GIT_TAG ${RECONVERSE_AUTOFETCH_LCI2_TAG})
     FetchContent_MakeAvailable(lci)
     # LCI vendors a UCX snapshot whose ucs/sys/stubs.h declares
@@ -375,6 +375,28 @@ if(RECONVERSE_TRY_ENABLE_COMM_LCI2)
     if(RECONVERSE_LCI_ALLOCATE_WITH_MR)
       target_compile_definitions(reconverse PRIVATE RECONVERSE_LCI_ALLOCATE_WITH_MR=1)
     endif()
+    # Whether this LCI can change the set of processes (RECONVERSE_SHRINK_EXPAND).
+    # LCI has no version or macro that says so: look for the function in its
+    # header, which is there before a fetched LCI is built.
+    set(RECONVERSE_LCI_RECONFIGURE OFF)
+    foreach(_dir IN LISTS LCI_INCLUDE_DIRS ITEMS "${lci_SOURCE_DIR}/src/api")
+      if(EXISTS "${_dir}/lci.hpp")
+        file(STRINGS "${_dir}/lci.hpp" _lci_reconfigure
+             REGEX "^bool supports_reconfigure_peers\\(")
+        if(_lci_reconfigure)
+          set(RECONVERSE_LCI_RECONFIGURE ON)
+        endif()
+        break()
+      endif()
+    endforeach()
+    if(RECONVERSE_LCI_RECONFIGURE)
+      target_compile_definitions(reconverse PRIVATE RECONVERSE_LCI_RECONFIGURE=1)
+    elseif(RECONVERSE_SHRINK_EXPAND)
+      message(WARNING "LCI: this LCI has no reconfigure_peers, so a rescale can "
+                      "keep every process but not remove or add any.")
+    endif()
+    set(RECONVERSE_LCI_RECONFIGURE ${RECONVERSE_LCI_RECONFIGURE}
+        CACHE INTERNAL "LCI can change the set of processes")
     set(RECONVERSE_ENABLE_COMM_LCI2 ON PARENT_SCOPE)
   elseif(_lci_no_backend)
     message(WARNING "${_lci_no_backend} The LCI backend is not enabled.")
