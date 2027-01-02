@@ -13,6 +13,7 @@
 #include <conv-rdma.h>
 #include <csignal>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdio.h>
@@ -2517,7 +2518,23 @@ static void runAbortHook(int code, const char *msg) {
   waitForAbortStep(abortHookState);
 }
 
+/* Ends the process as CmiAbort does when something calls exit() during an
+   abort, before the static destructors run (doc/internals/comm-backend.md,
+   "Abort"). */
+static void abortAtExit() {
+  std::signal(SIGABRT, SIG_DFL);
+  abort();
+}
+
+/* Registers abortAtExit once per process; another aborting thread waits
+   until it is registered. */
+static void registerAbortAtExit() {
+  static const int registered = std::atexit(abortAtExit);
+  (void)registered;
+}
+
 void CmiAbort(const char *format, ...) {
+  registerAbortAtExit(); // first: anything below may call exit()
   char stackmsg[1024];
   char *newmsg; // not freed: abort() below ends the process
   va_list args;
@@ -2545,6 +2562,7 @@ void CmiAbort(const char *format, ...) {
 }
 
 void CmiAbortWithJob(const char *reason) {
+  registerAbortAtExit();
   CmiError("------- Process %d Exiting: another process of the job, of another "
            "launch, has ended ------\nReason: %s\n",
            Cmi_mynode, reason);

@@ -60,18 +60,21 @@ copy per task of a job step on purpose is a valid use.
 
 ## Abort
 
-`CmiAbort` and `CmiAbortWithJob` (`src/convcore.cpp`) call
-`comm_backend::abortAll`, which asks the backend to end every process of the
-job (`LCT_pmi_abort`, `MPI_Abort`), and then `abort()`. A PMI library may end
-this process inside that call with `exit()`, as `PMI2_Abort` in LCI's own
-PMI-2 client does. `exit()` runs the static destructors, among them the one
-that unmaps the shared-memory IPC pool (`managers_`), while the process's
-other PE threads still poll the pool, and one of them then faults in
-`refillInbox_` (seen on Frontier). So `abortAll` first registers, once per
-process, an `atexit` handler that calls `abort()`: a handler registered after
-a static object was constructed runs before its destructor, so such an
-`exit()` ends the process as `CmiAbort` does, with SIGABRT and the pool still
-mapped.
+`CmiAbort` and `CmiAbortWithJob` (`src/convcore.cpp`) run the flush
+functions and the program's abort hook, call `comm_backend::abortAll`, which
+asks the backend to end every process of the job (`LCT_pmi_abort`,
+`MPI_Abort`), and then `abort()`. Any of these steps may end this process
+with `exit()` instead: `PMI2_Abort` in LCI's own PMI-2 client does, and so
+may an `MPI_Abort` in a hook. `exit()` runs the static destructors while the
+process's other PE threads still run; one of them unmapped the
+shared-memory IPC pool (`managers_`), and a PE polling the pool then faulted
+in `refillInbox_` (seen on Frontier). So the first step of both functions
+registers, once per process, an `atexit` handler that calls `abort()`: a
+handler registered after a static object was constructed runs before its
+destructor, so such an `exit()` ends the process as `CmiAbort` does, with
+SIGABRT. A hook that ends the process itself should call `_Exit(code)` or
+`MPI_Abort`: an `exit()` from the hook, or from anything else during the
+abort, ends in `abort()`.
 
 ## Locked memory
 

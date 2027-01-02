@@ -1,10 +1,8 @@
 #include "comm_backend/comm_backend_internal.h"
 #include "converse_internal.h"
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <mutex>
 
 namespace comm_backend {
 
@@ -143,19 +141,8 @@ void exit() {
   }
 }
 
-// Ends the process as CmiAbort does when the backend's abort returns.
-static void abortAtExit() {
-  std::signal(SIGABRT, SIG_DFL);
-  abort();
-}
-
 void abortAll(int exit_code, const char *msg) {
   if (gCommBackend) {
-    // A PMI abort can end this process with exit() (PMI2_Abort does), whose
-    // static destructors would unmap the IPC pool while other PE threads
-    // poll it. A handler registered now runs before those destructors.
-    static std::once_flag registered;
-    std::call_once(registered, [] { std::atexit(abortAtExit); });
     gCommBackend->abortAll(exit_code, msg);
   }
 }

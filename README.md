@@ -956,7 +956,11 @@ from `main` uses it to call `MPI_Finalize` on the thread that initialized MPI.
 A program that owns the job can end it its own way: `CmiSetAbortHook(fn)`
 registers a function that `CmiAbort` calls once per process, with code 1 and
 the formatted reason, after printing and before the process-manager step.
-If the hook returns, `CmiAbort` goes on as usual. Another PE that aborts
+If the hook returns, `CmiAbort` goes on as usual. A hook that ends the
+process itself should call `_Exit(code)` or `MPI_Abort`: an `exit()` from the
+hook, or from anything else during the abort, ends in `abort()`, because
+`exit()` would run the static destructors while the other PEs run. Another PE
+that aborts
 meanwhile waits for the hook, so that its `abort()` does not end the process
 before the hook has ended the job, but for at most 10 s; the hook must not
 take Converse locks, which an aborting PE may hold. Reconverse registers no
