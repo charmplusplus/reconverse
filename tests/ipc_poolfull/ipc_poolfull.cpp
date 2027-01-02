@@ -17,6 +17,8 @@
  *     as full-segment sends again.
  *
  * Run with 2 processes, +ipc and a small ++ipcpoolsize; other PEs only wait.
+ * If the two processes are on two hosts, it prints "ipc_poolfull SKIP" and
+ * exits.
  */
 #include <converse.h>
 #include <stdio.h>
@@ -154,8 +156,14 @@ static void mymain(int argc, char** argv) {
   CmiBarrier();
   if (CmiMyPe() != 0) return;
   if (!CmiIpcEnabled()) {
-    // nothing to fill: the pool is off or the processes are on two hosts
+    // nothing to fill: the pool is off (no +ipc)
     CmiPrintf("ipc_poolfull: pool not in use, nothing to test\n");
+    exitAll();
+    return;
+  }
+  if (CmiIpcNumPeers() < CmiNumNodes()) {
+    // the pool is up, but process 1 is on another host and never uses it
+    CmiPrintf("ipc_poolfull SKIP: the 2 processes are not on one host\n");
     exitAll();
     return;
   }

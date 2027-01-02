@@ -4,9 +4,12 @@ add_reconverse_executable(bcast_rank0_barrier bcast_rank0_barrier.cpp)
 # Over the network: the copy for process 1 comes off the backend.
 add_test(NAME bcast_rank0_barrier COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
          $<TARGET_FILE:bcast_rank0_barrier> +pe 4)
-# Over the shared-memory pool: the two processes share this host.
+# Over the shared-memory pool: the two processes share this host (it skips
+# if they do not).
 add_test(NAME bcast_rank0_barrier-ipc COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
          $<TARGET_FILE:bcast_rank0_barrier> +pe 4 +ipc +expect-ipc)
+set_tests_properties(bcast_rank0_barrier-ipc PROPERTIES
+  SKIP_REGULAR_EXPRESSION "bcast_rank0_barrier SKIP")
 # Six processes: process 1 relays to process 5 while its rank 0 is blocked.
 add_test(NAME bcast_rank0_barrier-6proc COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 6
          $<TARGET_FILE:bcast_rank0_barrier> +pe 12)

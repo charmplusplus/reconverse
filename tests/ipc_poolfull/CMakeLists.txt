@@ -11,3 +11,8 @@ if(RECONVERSE_ENABLE_XPMEM)
   add_test(NAME ipc_poolfull-xpmem COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
            $<TARGET_FILE:ipc_poolfull> +pe 4 +ipcmode xpmem ++ipcpoolsize 65536)
 endif()
+
+# A run whose two processes are not on one host skips.
+get_property(_ipc_poolfull_tests DIRECTORY PROPERTY TESTS)
+set_tests_properties(${_ipc_poolfull_tests} PROPERTIES
+  SKIP_REGULAR_EXPRESSION "ipc_poolfull SKIP")

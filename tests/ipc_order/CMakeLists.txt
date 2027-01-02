@@ -19,3 +19,8 @@ if(RECONVERSE_ENABLE_XPMEM)
   add_test(NAME ipc_order-xpmem COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
            $<TARGET_FILE:ipc_order> +pe 8 +ipcmode xpmem +expect-ipc)
 endif()
+
+# A +expect-ipc run skips when the two processes are not on one host.
+get_property(_ipc_order_tests DIRECTORY PROPERTY TESTS)
+set_tests_properties(${_ipc_order_tests} PROPERTIES
+  SKIP_REGULAR_EXPRESSION "ipc_order SKIP")

@@ -20,6 +20,9 @@
  * with the pool off reports what it saw and fails only if a message is lost,
  * duplicated or corrupted -- the backend makes no ordering promise either.
  *
+ * With +expect-ipc, a run whose two processes are not on one host prints
+ * "ipc_order SKIP" and exits.
+ *
  * Several PEs per process work too: each PE has its own receive queue in its
  * process's segment and is the only one that takes from it, so a block never
  * reaches its destination by a second hop through another PE. With k PEs per
@@ -203,6 +206,16 @@ static void ipcOrderInit(int argc, char **argv) {
     CmiAbort("ipc_order: PE %d: +expect-ipc, but the shared-memory pool is "
              "not up, so there is no pool queue to test.",
              CmiMyPe());
+  if (expectIpc && CmiIpcNumPeers() < CmiNumNodes()) {
+    if (CmiMyPe() == 0) {
+      CmiPrintf("ipc_order SKIP: +expect-ipc, and the 2 processes are not on "
+                "one host\n");
+      void *stop = CmiAlloc(sizeof(CmiMessageHeader));
+      CmiSetHandler(stop, CpvAccess(exitHIdx));
+      CmiSyncBroadcastAllAndFree(sizeof(CmiMessageHeader), stop);
+    }
+    return;
+  }
 
   if (CmiMyPe() == 0)
     CmiPrintf("ipc_order: %d messages of %d bytes, pool %s\n", BURST,

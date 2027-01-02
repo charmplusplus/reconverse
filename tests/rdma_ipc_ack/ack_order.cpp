@@ -32,7 +32,8 @@
  *
  * Needs two processes on one host: +ipc only carries messages between peer
  * processes that share memory, and a put within one process short-circuits to
- * a memcpy.
+ * a memcpy. With +expect-ipc, a run whose processes are on two hosts prints
+ * "rdma_ipc_ack SKIP" and exits.
  */
 #include "conv-rdma.h"
 #include <converse.h>
@@ -336,6 +337,15 @@ void ackOrderInit(int argc, char **argv) {
              "Without it the destination ack has nothing to overtake the put "
              "with and this test proves nothing.\n",
              CmiMyPe());
+  if (expectIpc && CmiIpcNumPeers() < CmiNumNodes()) {
+    if (CmiMyPe() == 0) {
+      CmiPrintf("rdma_ipc_ack SKIP: +expect-ipc, and the 2 processes are not "
+                "on one host\n");
+      CmiSyncBroadcastAllAndFree(sizeof(PlainMsg),
+                                 newMsg<PlainMsg>(CpvAccess(exitHIdx)));
+    }
+    return;
+  }
 
   if (CmiMyPe() == 0) {
     CmiPrintf("rdmaPut ack ordering: %d sizes x %d rounds, %s, ipc=%s\n",
