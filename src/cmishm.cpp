@@ -30,8 +30,8 @@ static void openAllShared_(ipcManagerShm_*);
 
 #define CMI_SHARED_FMT "cmi_pid%lu_node%d_shared_"
 
-// opens a shared memory segment for a given physical rank
-static std::pair<int, ipc_shared_*> openShared_(int node) {
+// opens and maps the shared memory segment of a given process
+static ipc_shared_* openShared_(int node) {
   // determine the size of the shared segment
   // (adding the size of the queues and what nots)
   auto size = CpvAccess(kSegmentSize) + sizeof(ipc_shared_);
@@ -83,41 +83,25 @@ static std::pair<int, ipc_shared_*> openShared_(int node) {
                                  MAP_SHARED, fd, 0);
   CmiEnforceMsg(res != MAP_FAILED, "could not map shm segment %s (%zu bytes): "
                 "%s", name, size, strerror(errno));
+  // the mapping keeps the segment; the descriptor is not needed again
+  close(fd);
   // then delete the name
   delete[] name;
-  // return the file descriptor/shared
-  return std::make_pair(fd, res);
+  return res;
 }
 
+// This process's segment name, removed at exit by unlinkOwnSegment_.
+static char ownSegment_[64];
+
+// At exit: removes this process's segment name, and nothing else, as in the
+// region arena's atExit (conv-region-shm.cpp). An exit() called on one PE
+// runs this while other PEs still poll the pool, so nothing is unmapped or
+// freed; the kernel does that at process end.
+static void unlinkOwnSegment_() { shm_unlink(ownSegment_); }
+
 struct ipcManagerShm_ : public CmiIpcManager {
-  std::map<int, int> fds;
-  // cached to avoid touching Cpv/Csv at static teardown
-  std::size_t node_pid_val;
-
   ipcManagerShm_(std::size_t key) : CmiIpcManager(key) {
-    // node_pid_val is captured in openAllShared_ once the node pid is known
     CsvInitialize(pid_t, node_pid);
-    this->node_pid_val = 0;
-  }
-
-  // Runs at static teardown (ipc_manager_at_exit_). Nothing is unmapped, as
-  // in the region arena's atExit (conv-region-shm.cpp).
-  void atExit() override {
-    // for each rank/descriptor pair
-    for (auto& pair : this->fds) {
-      auto proc = pair.first;
-      auto fd = pair.second;
-      // close the file if valid
-      if (fd >= 0) close(fd);
-      // unlinking the shm segment for our pe (use cached node pid)
-      if (proc == this->mine) {
-        auto slen = snprintf(NULL, 0, CMI_SHARED_FMT, this->node_pid_val, proc);
-        auto name = new char[slen + 1];
-        snprintf(name, slen + 1, CMI_SHARED_FMT, this->node_pid_val, proc);
-        shm_unlink(name);
-        delete[] name;
-      }
-    }
   }
 };
 
@@ -128,22 +112,22 @@ static void openAllShared_(ipcManagerShm_* meta) {
   CmiGetPesOnPhysicalNode(thisNode, &pes, &nPes);
   int nSize = CmiMyNodeSize();
   int nProcs = nPes / nSize;
-  // the node pid is known by now (set by ipcBootstrapShm_); cache it for the
-  // shm_unlink in atExit()
-  meta->node_pid_val = (std::size_t)CsvAccess(node_pid);
+  // the node pid is known by now (set by ipcBootstrapShm_)
+  snprintf(ownSegment_, sizeof(ownSegment_), CMI_SHARED_FMT,
+           (std::size_t)CsvAccess(node_pid), meta->mine);
+  static const int registered = atexit(unlinkOwnSegment_);
+  (void)registered;
   // for each rank in this physical node:
   for (auto rank = 0; rank < nProcs; rank++) {
     // open its shared segment
     auto pe = pes[rank * nSize];
     auto proc = CmiNodeOf(pe);
-    auto res = openShared_(proc);
+    auto* seg = openShared_(proc);
     // initializing it if it's ours
-    if (proc == meta->mine) initIpcShared_(res.second);
-    // store the retrieved data
-    meta->fds[proc] = res.first;
+    if (proc == meta->mine) initIpcShared_(seg);
     // release-store: publishes the mapped (and, for ours, initialized)
     // segment to PE threads polling metadataReady_/CmiAllocIpcBlock
-    meta->shared[proc].store(res.second, std::memory_order_release);
+    meta->shared[proc].store(seg, std::memory_order_release);
   }
   DEBUGF(("%d> finished opening all shared\n", meta->mine));
   finishSetup_(meta);

@@ -236,15 +236,16 @@ every peer segment on the host is mapped; until then sends use the network.
 
 ## Exit
 
-At static teardown `managers_` runs `ipc_manager_at_exit_`
-(`src/cmi-shmem-common.h`) on each manager. It calls the manager's
-`atExit`, which for shm closes the segment files and removes this process's
-segment name. Nothing is freed or unmapped: an `exit()` called on one PE
-while the others run (a program's own `exit()`, the CCS socket abort's
-`exit(1)`) runs it while other PEs still read the manager and poll the
-pool, and they would fault in memory freed or unmapped under them. The
-kernel frees and unmaps at process end. The region arena's `atExit`
-(`src/conv-region-shm.cpp`) follows the same rule.
+At exit one `atexit` function, `unlinkOwnSegment_` (`src/cmishm.cpp`),
+removes this process's segment name. Nothing is freed or unmapped: the
+manager list `managers_` (`src/cmi-shmem-common.h`) is a pointer that is
+never freed, and so are the managers. An `exit()` called on one PE while
+the others run (a program's own `exit()`, the CCS socket abort's `exit(1)`)
+runs the exit functions and static destructors while other PEs still read
+the managers and poll the pool, and they would fault in memory freed or
+unmapped under them. The kernel frees and unmaps at process end. The region
+arena's `atExit` (`src/conv-region-shm.cpp`) follows the same rule. A
+segment's descriptor is closed as soon as the segment is mapped.
 
 ## Regions and counters
 
