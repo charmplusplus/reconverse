@@ -22,7 +22,8 @@ struct Request {
   int pe;
 };
 
-thread_local Token *ring;  // sentinel; ring->succ is the oldest
+thread_local Token sentinel;  // not a message: CldModuleInit runs before CmiAlloc works
+thread_local Token *ring;     // = &sentinel; ring->succ is the oldest
 thread_local int tokens;
 thread_local bool stealing;
 thread_local int tokenHandler, stolenHandler, askHandler, refusedHandler;
@@ -131,7 +132,7 @@ void CldModuleInit(char **argv) {
   stolenHandler = CmiRegisterHandler((CmiHandler)stolenArrived);
   askHandler = CmiRegisterHandler((CmiHandler)asked);
   refusedHandler = CmiRegisterHandler((CmiHandler)refused);
-  ring = (Token *)CmiAlloc(sizeof(Token));
+  ring = &sentinel;
   ring->pred = ring->succ = ring;
   ring->seed = nullptr;
   CcdCallOnConditionKeep(CcdPROCESSOR_STILL_IDLE, (CcdCondFn)stillIdle, nullptr);
