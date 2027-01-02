@@ -129,7 +129,7 @@ static void openAllShared_(ipcManagerShm_* meta) {
   int nSize = CmiMyNodeSize();
   int nProcs = nPes / nSize;
   // the node pid is known by now (set by ipcBootstrapShm_); cache it for the
-  // destructor's shm_unlink
+  // shm_unlink in atExit()
   meta->node_pid_val = (std::size_t)CsvAccess(node_pid);
   // for each rank in this physical node:
   for (auto rank = 0; rank < nProcs; rank++) {
