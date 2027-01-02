@@ -91,34 +91,23 @@ static std::pair<int, ipc_shared_*> openShared_(int node) {
 
 struct ipcManagerShm_ : public CmiIpcManager {
   std::map<int, int> fds;
-  // cached values to avoid touching Cpv/Csv at static teardown
-  std::size_t mapped_size;
+  // cached to avoid touching Cpv/Csv at static teardown
   std::size_t node_pid_val;
 
   ipcManagerShm_(std::size_t key) : CmiIpcManager(key) {
-    // cache map size while CPV/CSV systems are valid; node_pid_val is
-    // captured in openAllShared_ once the node pid is actually known
-    this->mapped_size = CpvAccess(kSegmentSize) + sizeof(ipc_shared_);
+    // node_pid_val is captured in openAllShared_ once the node pid is known
     CsvInitialize(pid_t, node_pid);
     this->node_pid_val = 0;
   }
 
+  // Runs at static teardown. Nothing is unmapped, as in the region arena's
+  // atExit (conv-region-shm.cpp): another PE may still poll the pool, and the
+  // kernel unmaps at process end.
   virtual ~ipcManagerShm_() {
-    // use cached mapped size (set at construction) to avoid touching CPV/CSV
-    // during static teardown
-    std::size_t map_size = this->mapped_size;
-
     // for each rank/descriptor pair
     for (auto& pair : this->fds) {
       auto proc = pair.first;
       auto fd = pair.second;
-      // only unmap if we have a valid pointer and a non-zero mapping size
-      auto* seg = (proc >= 0 && proc < (int)this->shared.size())
-                      ? this->shared[proc].load(std::memory_order_relaxed)
-                      : nullptr;
-      if (seg != nullptr && map_size > 0) {
-        munmap(seg, map_size);
-      }
       // close the file if valid
       if (fd >= 0) close(fd);
       // unlinking the shm segment for our pe (use cached node pid)

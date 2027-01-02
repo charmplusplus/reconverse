@@ -234,6 +234,18 @@ not ready (`CMI_IPC_TIMEOUT`); `CmiMsgToIpcBlock` retries a few times
 `CmiIpcManager::ready` is set once
 every peer segment on the host is mapped; until then sends use the network.
 
+## Exit
+
+The pool's destructor (`~ipcManagerShm_`, `src/cmishm.cpp`) runs at static
+teardown. It closes the segment files and removes this process's segment
+name, but unmaps nothing: an `exit()` called on one PE while the others run
+(a program's own `exit()`, the CCS socket abort's `exit(1)`) runs it while
+other PEs still poll the pool, and they would fault in a mapping removed
+under them. The kernel unmaps at process end. The region arena's `atExit`
+(`src/conv-region-shm.cpp`) follows the same rule. The manager objects
+(`managers_`) are still freed then, so such an `exit()` can still fault in
+the pool's code (`refillInbox_`, `CmiAllocIpcBlock`).
+
 ## Regions and counters
 
 The persistent family ([Regions, counters and targets](persistent-family.md))
