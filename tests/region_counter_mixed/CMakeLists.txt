@@ -506,23 +506,24 @@ if(NOT WIN32)
     PASS_REGULAR_EXPRESSION "mmap 262144 B: .*fill.*region_put_bench PASS")
   # The same-host ping-pong (development numbers only on this kind of run):
   # a CmiPut through the region arena, and the same bytes in a message
-  # through the IPC pool.
+  # through the IPC pool. samehost: skip when the processes are on two hosts.
   add_test(NAME region_put_bench_samehost
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
-            fixed iters=5 min=8 max=65536 factor=8 +pe 2 +ipc +region_verbose)
+            fixed iters=5 min=8 max=65536 factor=8 +pe 2 +ipc +region_verbose
+            samehost)
   set_tests_properties(region_put_bench_samehost PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION
     "travels through shared memory \\(region arena\\).*65536 B: .*region_put_bench PASS")
   add_test(NAME region_put_bench_msg
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
-            msg iters=5 min=8 max=65536 factor=8 +pe 2 +ipc)
+            msg iters=5 min=8 max=65536 factor=8 +pe 2 +ipc samehost)
   set_tests_properties(region_put_bench_msg PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "msg 65536 B: .*region_put_bench PASS")
   # A CmiSignal-only round trip: a host peer's decrement of the owner's
   # counter in shared memory, and its firing through the fired list.
   add_test(NAME region_put_bench_signal
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
-            signal iters=5 min=8 max=8 +pe 2 +ipc)
+            signal iters=5 min=8 max=8 +pe 2 +ipc samehost)
   set_tests_properties(region_put_bench_signal PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "signal 8 B: .*region_put_bench PASS")
 endif()
@@ -552,7 +553,9 @@ if(RECONVERSE_REGION_CHECKS AND RECONVERSE_ENABLE_COMM_LCI2)
     PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
 endif()
 
-# A case run with +ipc skips itself when the processes are not all on one host.
+# A region_counter_mixed case run with +ipc, and a region_put_bench run with
+# +ipc and samehost, skip themselves when the processes are not all on one
+# host.
 get_property(_region_tests DIRECTORY PROPERTY TESTS)
 set_tests_properties(${_region_tests} PROPERTIES
-  SKIP_REGULAR_EXPRESSION "region_counter_mixed [a-z_]+ SKIP")
+  SKIP_REGULAR_EXPRESSION "region_(counter_mixed|put_bench) [a-z0-9_]+ SKIP")
