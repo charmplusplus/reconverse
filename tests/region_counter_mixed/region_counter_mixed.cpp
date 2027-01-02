@@ -164,7 +164,6 @@
 static const char *g_mode = "";
 static int g_rounds = 1000;
 static bool g_ownerLast = false; // owner=last
-static bool g_ipc = false;       // +ipc
 // +region_test_registration_delay, read here as well (the library reads it
 // too): detach_done checks its destroys against it
 static int g_regDelayMs = 0;
@@ -2304,7 +2303,7 @@ CmiStartFn mymain(int argc, char **argv) {
   CpvAccess(pd) = new PeData();
   CmiNodeBarrier();
   if (CmiMyPe() != owner()) return 0;
-  if (g_ipc && CmiIpcNumPeers() < CmiNumNodes()) {
+  if (CmiIpcEnabled() && CmiIpcNumPeers() < CmiNumNodes()) {
     CmiPrintf("region_counter_mixed %s SKIP: +ipc, and only %d of the %d "
               "processes are on the owner's host\n",
               g_mode, CmiIpcNumPeers(), CmiNumNodes());
@@ -2353,7 +2352,6 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     if (strncmp(argv[i], "rounds=", 7) == 0) g_rounds = atoi(argv[i] + 7);
     if (strcmp(argv[i], "owner=last") == 0) g_ownerLast = true;
-    if (strcmp(argv[i], "+ipc") == 0) g_ipc = true;
     if (strcmp(argv[i], "+region_test_registration_delay") == 0 && i + 1 < argc)
       g_regDelayMs = atoi(argv[i + 1]);
     if (strcmp(argv[i], "+region_test_take_delay") == 0 && i + 1 < argc)
