@@ -1355,8 +1355,8 @@ the same pid and process number still collide, as the pool's segments do.
 macOS limits a name to 31 characters; these have at most 26.
 
 The owner unlinks `/cmi<pid>n<node>c` and `/cmi<pid>n<node>r` at exit (an
-`atexit` function, the way the IPC pool's destructor unlinks its segments in
-cmishm.cpp). It first clears `CmiRegionFiredHeads`, which every scheduler
+`atexit` function, as the IPC pool's `unlinkOwnSegment_` in cmishm.cpp
+unlinks this process's segment). It first clears `CmiRegionFiredHeads`, which every scheduler
 loop reads, and it unmaps nothing: the kernel unmaps at exit, and an `exit()`
 called from one PE while the others still run (a user's, not `ConverseExit`,
 which parks the other ranks first) would otherwise leave them faulting in a
