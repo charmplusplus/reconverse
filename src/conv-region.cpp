@@ -2628,6 +2628,9 @@ void cmi_region::deviceEntryDone(const DeviceCopy &c) {
     getDone(ctx);
     return;
   }
+  case kNotify: // a copy of the layer above
+    c.notify(c.net);
+    return;
   default:
     CmiAbort("regions: a device batch entry of unknown kind %d\n", (int)c.kind);
   }
