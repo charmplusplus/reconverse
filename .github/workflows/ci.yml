@@ -55,7 +55,18 @@ jobs:
             # the ordinary build keeps the pinned LCI, which has no reconfigure_peers
             grep -x 'RECONVERSE_LCI_RECONFIGURE:INTERNAL=OFF' build/CMakeCache.txt
             cmake --build build --target all
-            ctest --test-dir build --extra-verbose --timeout 60
+            set -o pipefail
+            ctest --test-dir build --extra-verbose --timeout 60 2>&1 | tee build/ctest.log
+            # This runner is one host, so the same-host tests must run, not
+            # skip: a skip means their host check is wrong. Other skips (the
+            # device refusal row) are expected.
+            same_host='bcast_rank0_barrier|ipc_order|ipc_poolfull|rdma_ipc_ack|region_put_bench|region_counter_mixed'
+            if awk '/^The following tests did not run:/ { b = 1; next }
+                    b && /^[ \t]+[0-9]+ - / { print; next } { b = 0 }' build/ctest.log |
+               grep -E " - (${same_host})[^ ]* \(Skipped\)\$"; then
+              echo "::error::same-host tests skipped on a one-host runner (listed above)"
+              exit 1
+            fi
 
       # neighborhood, the default strategy, is tested above
       - name: Random seed balancer
@@ -244,7 +255,18 @@ jobs:
                 -DRECONVERSE_SHRINK_EXPAND=ON \
                 .
             cmake --build build --target all
-            ctest --test-dir build --extra-verbose --timeout 60
+            set -o pipefail
+            ctest --test-dir build --extra-verbose --timeout 60 2>&1 | tee build/ctest.log
+            # This runner is one host, so the same-host tests must run, not
+            # skip: a skip means their host check is wrong. Other tests' skips
+            # are not checked.
+            same_host='bcast_rank0_barrier|ipc_order|ipc_poolfull|rdma_ipc_ack|region_put_bench|region_counter_mixed'
+            if awk '/^The following tests did not run:/ { b = 1; next }
+                    b && /^[ \t]+[0-9]+ - / { print; next } { b = 0 }' build/ctest.log |
+               grep -E " - (${same_host})[^ ]* \(Skipped\)\$"; then
+              echo "::error::same-host tests skipped on a one-host runner (listed above)"
+              exit 1
+            fi
 
   cpu-affinity:
     runs-on: ubuntu-latest
