@@ -76,6 +76,9 @@ void keep(char *seed) {
 void stolenArrived(void *seed) {
   CldRestoreHandler((char *)seed);
   keep((char *)seed);
+  // A queued seed may be stolen from here before it runs, and then nothing
+  // else would clear this. A token always runs, even one whose seed is gone.
+  if (useQueue) stealing = false;
 }
 
 void refused(void *msg) {
