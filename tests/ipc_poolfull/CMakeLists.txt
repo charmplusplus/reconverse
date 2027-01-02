@@ -14,7 +14,7 @@ endif()
 
 # A run passes only on the line printed after both bursts, followed by
 # process 0's line at exit on the pool's teardown, so a run without the pool
-# fails; one whose two processes are not on one host aborts.
+# fails; one whose two processes are not on one host aborts (label samehost).
 get_property(_ipc_poolfull_tests DIRECTORY PROPERTY TESTS)
-set_tests_properties(${_ipc_poolfull_tests} PROPERTIES
+set_tests_properties(${_ipc_poolfull_tests} PROPERTIES LABELS samehost
   PASS_REGULAR_EXPRESSION "ipc_poolfull: passed.*ipc_poolfull: at exit, the segment is mapped")

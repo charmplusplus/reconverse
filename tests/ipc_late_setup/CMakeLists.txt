@@ -15,4 +15,5 @@ add_test(NAME ipc_late_setup-reverse COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
 add_test(NAME ipc_late_setup-randomized COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 3
          $<TARGET_FILE:ipc_late_setup> +pe 3 +randomized_msgq)
 set_tests_properties(ipc_late_setup ipc_late_setup-3proc ipc_late_setup-reverse
-                     ipc_late_setup-randomized PROPERTIES TIMEOUT 120)
+                     ipc_late_setup-randomized PROPERTIES TIMEOUT 120
+                     LABELS samehost)

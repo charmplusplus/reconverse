@@ -21,3 +21,10 @@ if(RECONVERSE_ENABLE_XPMEM)
   add_test(NAME rdma_ipc_ack-xpmem COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
            $<TARGET_FILE:rdma_ipc_ack> +pe 2 +ipcmode xpmem +expect-ipc)
 endif()
+
+# The +expect-ipc rows need their processes on one host.
+set_tests_properties(rdma_ipc_ack rdma_ipc_ack-nordma PROPERTIES
+  LABELS samehost)
+if(RECONVERSE_ENABLE_XPMEM)
+  set_tests_properties(rdma_ipc_ack-xpmem PROPERTIES LABELS samehost)
+endif()

@@ -14,3 +14,5 @@ add_test(NAME bcast_rank0_barrier-6proc COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 6
 set_tests_properties(bcast_rank0_barrier bcast_rank0_barrier-ipc
   bcast_rank0_barrier-6proc PROPERTIES TIMEOUT 60
   PASS_REGULAR_EXPRESSION "every PE received the broadcast PASS")
+# The +expect-ipc row needs its processes on one host.
+set_tests_properties(bcast_rank0_barrier-ipc PROPERTIES LABELS samehost)
