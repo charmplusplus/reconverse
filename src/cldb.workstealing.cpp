@@ -3,9 +3,14 @@
 // runs. A seed stays on its PE as a token in the scheduler's queue. A PE that
 // stays idle asks one random PE for a seed, one request at a time; that PE
 // sends its oldest seed, or a refusal, and the idle PE asks again.
+//
+// With +cldStealQueue (not in the original) a seed without a priority waits in
+// a queue of its own instead, as in cldb.neighborhood.cpp: the PE runs the
+// newest one, and the oldest one is stolen. Seeds with a priority stay tokens.
 
 #include "converse_internal.h"
 #include "cldb.h"
+#include <deque>
 
 namespace {
 
@@ -26,6 +31,8 @@ thread_local Token sentinel;  // not a message: CldModuleInit runs before CmiAll
 thread_local Token *ring;     // = &sentinel; ring->succ is the oldest
 thread_local int tokens;
 thread_local bool stealing;
+thread_local bool useQueue;          // +cldStealQueue
+thread_local std::deque<char *> waiting;
 thread_local int tokenHandler, stolenHandler, askHandler, refusedHandler;
 
 void unlink(Token *t) {
@@ -59,9 +66,16 @@ void runToken(void *v) {
   stealing = false;
 }
 
+void keep(char *seed) {
+  if (useQueue && !CldHasPriority(seed, CmiGetInfo(seed)))
+    waiting.push_back(seed);
+  else
+    putToken(seed);
+}
+
 void stolenArrived(void *seed) {
   CldRestoreHandler((char *)seed);
-  putToken((char *)seed);
+  keep((char *)seed);
 }
 
 void refused(void *msg) {
@@ -80,13 +94,18 @@ void asked(void *msg) {
   int pe = ((Request *)msg)->pe;
   CmiFree(msg);
   Token *t = ring->succ;
-  if (t == ring) {
+  void *seed;
+  if (!waiting.empty()) {
+    seed = waiting.front();
+    waiting.pop_front();
+  } else if (t != ring) {
+    unlink(t);
+    seed = t->seed;
+    t->seed = nullptr;
+  } else {
     sendRequest(pe, refusedHandler);
     return;
   }
-  unlink(t);
-  void *seed = t->seed;
-  t->seed = nullptr;
   int len, queueing, priobits;
   unsigned int *prioptr;
   CldPackFn pfn;
@@ -122,12 +141,14 @@ void CldPlaceSeed(void *msg, int infofn) {
   ((CldInfoFn)CmiHandlerToFunction(infofn))(msg, &pfn, &len, &queueing, &priobits, &prioptr);
   if (pfn && CmiNumNodes() > 1) pfn(&msg);
   CmiSetInfo(msg, infofn);
-  putToken((char *)msg);
+  keep((char *)msg);
 }
 void CldPlaceNodeSeed(void *msg, int infofn) { CldNodeEnqueue(CmiMyNode(), msg, infofn); }
 
 void CldModuleInit(char **argv) {
   CldModuleGeneralInit(argv);
+  useQueue = CmiGetArgFlagDesc(argv, "+cldStealQueue",
+                               "seed balancer: a queue for seeds instead of tokens");
   tokenHandler = CmiRegisterHandler((CmiHandler)runToken);
   stolenHandler = CmiRegisterHandler((CmiHandler)stolenArrived);
   askHandler = CmiRegisterHandler((CmiHandler)asked);
@@ -138,9 +159,15 @@ void CldModuleInit(char **argv) {
   CcdCallOnConditionKeep(CcdPROCESSOR_STILL_IDLE, (CcdCondFn)stillIdle, nullptr);
 }
 
-// The tokens wait in the scheduler's queue, not in a queue of this file.
-void *CldTakeSeed() { return nullptr; }
-int CldSeedCount() { return 0; }
-int CldSeedPollWeight() { return 0; }
+// Tokens wait in the scheduler's queue, so these are for +cldStealQueue.
+void *CldTakeSeed() {
+  if (waiting.empty()) return nullptr;
+  char *seed = waiting.back();
+  waiting.pop_back();
+  stealing = false; // as runToken
+  return seed;
+}
+int CldSeedCount() { return (int)waiting.size(); }
+int CldSeedPollWeight() { return useQueue ? 8 : 0; } // as in cldb.neighborhood.cpp
 void CldRescale() {}
 void CldCallback(void) {}
