@@ -86,6 +86,8 @@ static thread_local bool statusOwed = false;
 
 static thread_local int CldSeedBatchHandlerIndex;
 static thread_local int CldStatusHandlerIndex;
+static thread_local int CldAskHandlerIndex;
+static thread_local int CldRefusalHandlerIndex;
 
 // knobs (same values on every PE; parsed from the command line)
 static thread_local int cldC = 6;
@@ -96,6 +98,12 @@ static thread_local int batchMax = 64;
 static constexpr int BATCH_BYTES = 65536;
 static thread_local int seedWeight = 8;
 static thread_local bool seedStats = false;
+// Experiment: a PE whose load is below askBelow asks neighbors for seeds, askWidth
+// of them at a time, and one more for each refusal. Each is asked once; the next
+// round starts when seeds have arrived, or in the next status period.
+static thread_local int askWidth = 0; // 0: never ask
+static thread_local int askBelow = 2;
+static thread_local int tellHalved = 1; // 0: no status at once when the load has halved
 
 // stats
 static thread_local long statSeedsLocal = 0;    // seeds enqueued by this PE
@@ -105,6 +113,7 @@ static thread_local long statSeedsExported = 0;
 static thread_local long statSeedsRemote = 0; // exported to another process
 static thread_local long statBatches = 0;
 static thread_local long statStatusMsgs = 0;
+static thread_local long statAsks = 0, statRefusals = 0; // sent, received
 static thread_local size_t statMaxLoad = 0; // longest deque
 
 // ---------------------------------------------------------------------------
@@ -124,6 +133,7 @@ struct BatchHeader {
   LoadReport report; // the sender's load (loadFor) after this export
   int count;
   int pointers; // whether it holds pointers
+  int reply;    // whether it answers a request for seeds
 };
 
 static size_t alignUp(size_t x) {
@@ -261,7 +271,7 @@ static bool sendStatusIfStale(int i, Load load, bool newTick) {
   Load last = lastSent[i];
   if (load.total == last.total && load.messages == last.messages)
     return false;
-  if (!newTick && load.total > last.total / 2)
+  if (!newTick && (!tellHalved || load.total > last.total / 2))
     return true;
   StatusMsg *m = (StatusMsg *)CmiAlloc(sizeof(StatusMsg));
   m->report = reportTo(i);
@@ -277,7 +287,7 @@ static bool sendStatusIfStale(int i, Load load, bool newTick) {
 
 // Sends neighbor nbrIdx up to `want` seeds, the oldest first, as one message.
 // The caller has at least `want` of them, and `want` is at least 1.
-static void exportBatch(int nbrIdx, int want) {
+static void exportBatch(int nbrIdx, int want, bool reply = false) {
   int destPe = nbrs[nbrIdx];
   BatchHeader *batch;
   size_t bytes = BATCH_BODY;
@@ -330,6 +340,7 @@ static void exportBatch(int nbrIdx, int want) {
   }
   batch->report = reportTo(nbrIdx);
   batch->count = count;
+  batch->reply = reply;
   CmiSetHandler(batch, CldSeedBatchHandlerIndex);
   CmiSyncSendAndFree(destPe, (int)bytes, (char *)batch);
 
@@ -364,6 +375,91 @@ static void levelWith(int begin, int end, int &next) {
     while (nbrLoad[i].total < level && spare() > 0)
       exportBatch(i, std::min({level - nbrLoad[i].total, spare(), batchMax}));
   }
+}
+
+// ---------------------------------------------------------------------------
+// Asking for seeds
+// ---------------------------------------------------------------------------
+
+static thread_local int asksOut = 0;            // requests without an answer
+static thread_local std::vector<char> asked;    // in this round, per neighbor
+static thread_local long askTick = -1;          // when the round started
+static thread_local int nextAsk = 0;
+
+static void startAskRound() {
+  std::fill(asked.begin(), asked.end(), 0);
+  askTick = currentTick();
+}
+
+// Who to ask: one that last reported at least two seeds, in this process
+// first, and then the one with the most; otherwise any, this process first.
+static int chooseVictim() {
+  int n = static_cast<int>(nbrs.size()), best = -1;
+  long bestKey = -1;
+  for (int k = 0; k < n; ++k) {
+    int i = (nextAsk + k) % n;
+    if (asked[i])
+      continue;
+    long seeds = std::max(0, nbrLoad[i].total - nbrLoad[i].messages);
+    long key = (seeds >= 2 ? 1L << 40 : 0) + (i < nLocal ? 1L << 36 : 0) + seeds;
+    if (key > bestKey) {
+      bestKey = key;
+      best = i;
+    }
+  }
+  if (n > 0)
+    nextAsk = (nextAsk + 1) % n;
+  return best;
+}
+
+static void askIfLow() {
+  if (askWidth == 0 || sinceSeed >= QUIET_AFTER || myLoad().total >= askBelow)
+    return;
+  if (asksOut == 0 && currentTick() != askTick)
+    startAskRound();
+  while (asksOut < askWidth) {
+    int i = chooseVictim();
+    if (i < 0)
+      return;
+    asked[i] = 1;
+    ++asksOut;
+    ++statAsks;
+    StatusMsg *m = (StatusMsg *)CmiAlloc(sizeof(StatusMsg));
+    m->report = reportTo(i);
+    CmiSetHandler(m, CldAskHandlerIndex);
+    CmiSyncSendAndFree(nbrs[i], sizeof(StatusMsg), (char *)m);
+  }
+}
+
+// Gives half of this PE's seeds. It keeps a single one: it would run it next.
+static void CldAskHandler(void *vmsg) {
+  StatusMsg *m = static_cast<StatusMsg *>(vmsg);
+  int i = applyReport(m->report);
+  if (i < 0) { // from before a rescale
+    CmiFree(m);
+    return;
+  }
+  balanceDue = true;
+  int give = std::min(mySeeds() / 2, batchMax);
+  if (give > 0) {
+    CmiFree(m);
+    exportBatch(i, give, true);
+    return;
+  }
+  m->report = reportTo(i);
+  CmiSetHandler(m, CldRefusalHandlerIndex);
+  CmiSyncSendAndFree(nbrs[i], sizeof(StatusMsg), (char *)m);
+}
+
+static void CldRefusalHandler(void *vmsg) {
+  StatusMsg *m = static_cast<StatusMsg *>(vmsg);
+  if (applyReport(m->report) >= 0) {
+    --asksOut;
+    ++statRefusals;
+    balanceDue = true;
+  }
+  CmiFree(m);
+  askIfLow();
 }
 
 // Neighbors in this process come first; what is then still surplus goes to
@@ -401,12 +497,15 @@ void *CldTakeSeed() {
   long tick = currentTick();
   if (balanceDue || queueLength() != queueSeen || tick != lastTick)
     balance(tick);
-  if (seedDeque.empty())
+  if (seedDeque.empty()) {
+    askIfLow();
     return nullptr;
+  }
   char *msg = seedDeque.back();
   seedDeque.pop_back();
   balanceDue = true;
   ++statSeedsExecuted;
+  askIfLow(); // before the seed runs, so that the answer comes meanwhile
   return msg;
 }
 
@@ -444,6 +543,9 @@ static void CldSeedBatchHandler(void *vmsg) {
     // this, a PE that is sent one seed, runs it and is empty again would see
     // no change to report, and the sender would believe it has a seed forever.
     lastSent[i].total += batch->count;
+    if (batch->reply)
+      --asksOut;
+    startAskRound();
   }
   char *p = (char *)batch + BATCH_BODY;
   for (int k = 0; k < batch->count; ++k) {
@@ -503,6 +605,9 @@ static void parseOptions(char **argv) {
   CmiGetArgIntDesc(argv, "+cldSeedWeight", &seedWeight,
                    "seed balancer: weight of the seed queue in the scheduler's "
                    "slot table");
+  CmiGetArgIntDesc(argv, "+cldAsk", &askWidth, "seed balancer: requests for seeds at a time");
+  CmiGetArgIntDesc(argv, "+cldAskBelow", &askBelow, "seed balancer: ask when the load is below this");
+  CmiGetArgIntDesc(argv, "+cldTellHalved", &tellHalved, "seed balancer: 0: no status at once for a halved load");
   seedStats = CmiGetArgFlagDesc(argv, "+cldSeedStats",
                                 "seed balancer: print counts per PE at exit");
   importTop = CmiGetArgFlagDesc(argv, "+cldImportTop",
@@ -560,6 +665,9 @@ static void findNeighbors() {
   nbrLoad.assign(nbrs.size(), Load{0, 0});
   lastSent.assign(nbrs.size(), Load{0, 0});
   nbrReported.assign(nbrs.size(), 0);
+  asked.assign(nbrs.size(), 0);
+  asksOut = 0;
+  nextAsk = CmiMyRank();
   lastNumber = 0; // the neighbors forget it too; pass tells old reports apart
   int nRemote = static_cast<int>(nbrs.size()) - nLocal;
   nextLocal = nLocal > 0 ? CmiMyRank() % nLocal : 0;
@@ -580,6 +688,8 @@ void CldModuleInit(char **argv) {
   CldSeedBatchHandlerIndex =
       CmiRegisterHandler((CmiHandler)CldSeedBatchHandler);
   CldStatusHandlerIndex = CmiRegisterHandler((CmiHandler)CldStatusHandler);
+  CldAskHandlerIndex = CmiRegisterHandler((CmiHandler)CldAskHandler);
+  CldRefusalHandlerIndex = CmiRegisterHandler((CmiHandler)CldRefusalHandler);
 
   parseOptions(argv);
   findNeighbors();
@@ -595,8 +705,8 @@ void CldModuleInit(char **argv) {
 void CldCallback() {
   if (seedStats)
     CmiPrintf("Seed balancer> PE %d: created %ld run %ld imported %ld "
-              "exported %ld remote %ld batches %ld status %ld longest %zu left %d\n",
+              "exported %ld remote %ld batches %ld status %ld asks %ld refused %ld longest %zu left %d\n",
               CmiMyPe(), statSeedsLocal, statSeedsExecuted, statSeedsImported,
-              statSeedsExported, statSeedsRemote, statBatches, statStatusMsgs, statMaxLoad,
+              statSeedsExported, statSeedsRemote, statBatches, statStatusMsgs, statAsks, statRefusals, statMaxLoad,
               mySeeds());
 }
