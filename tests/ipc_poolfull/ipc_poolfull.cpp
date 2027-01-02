@@ -19,10 +19,18 @@
  * Run with 2 processes, +ipc and a small ++ipcpoolsize; other PEs only wait.
  * If the two processes are on two hosts, it prints "ipc_poolfull SKIP" and
  * exits.
+ *
+ * At exit, process 0 also checks the pool's teardown (exitCheck below).
  */
 #include <converse.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32  // built on Windows too, where its tests are not run
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <vector>
 
@@ -54,6 +62,42 @@ static long poolSent1;
 static long full1;
 
 static int receiverPe(void) { return CmiNodeFirst(1); }
+
+#ifndef _WIN32
+// The pool's teardown, checked at exit on process 0 once the pool is up: the
+// runtime's exit function must have removed this process's segment name and
+// left the segment mapped, since other PEs may still poll it
+// (doc/internals/shared-memory-ipc.md, "Exit"). The runtime registers its
+// exit function during setup, after this object was constructed, so it runs
+// before this destructor in any build. A runtime static destructor (the form
+// the teardown had before) also runs before it in a static-library build, as
+// CI's is, because this file's statics are constructed first (link order);
+// in a shared-library build the runtime's statics are destroyed after the
+// program's, and this check sees nothing of such a destructor. It does not
+// catch a manager freed at exit: reading freed memory does not crash.
+static struct ExitCheck {
+  bool armed = false;
+  char name[64];  // as CMI_SHARED_FMT in src/cmishm.cpp
+  ~ExitCheck() {
+    if (!armed) return;
+    // reads this process's segment: faults if the teardown unmapped it
+    const size_t used = CmiIpcPoolBytesUsed();
+    const int fd = shm_open(name, O_RDWR, 0);
+    if (fd >= 0) {
+      close(fd);
+      shm_unlink(name);  // so that a failed run leaves nothing behind
+      printf("ipc_poolfull: at exit, segment %s still has its name\n", name);
+    } else if (errno == ENOENT) {
+      printf("ipc_poolfull: at exit, the segment is mapped (%zu bytes in "
+             "blocks) and its name is removed\n", used);
+    } else {
+      printf("ipc_poolfull: at exit, shm_open %s: %s\n", name,
+             strerror(errno));
+    }
+    fflush(stdout);
+  }
+} exitCheck;
+#endif
 
 static char fill(int round, int seq, int i) {
   return (char)((round * 131 + seq * 31 + i) & 0xff);
@@ -170,6 +214,12 @@ static void mymain(int argc, char** argv) {
   if (sizeof(DataMsg) > CmiRecommendedIpcBlockCutoff())
     CmiAbort("ipc_poolfull: messages of %zu bytes exceed the cutoff %zu",
              sizeof(DataMsg), CmiRecommendedIpcBlockCutoff());
+#ifndef _WIN32
+  // process 0 is its host's first process, whose pid names every segment
+  snprintf(exitCheck.name, sizeof(exitCheck.name), "cmi_pid%lu_node%d_shared_",
+           (unsigned long)getpid(), CmiMyNode());
+  exitCheck.armed = true;
+#endif
   sendBurst(1, &poolSent1, &full1);
 }
 

@@ -13,11 +13,12 @@ if(RECONVERSE_ENABLE_XPMEM)
 endif()
 
 # A run whose two processes are not on one host skips. Any other run passes
-# only on the line printed after both bursts, so a run without the pool fails.
+# only on the line printed after both bursts, followed by process 0's line at
+# exit on the pool's teardown, so a run without the pool fails.
 get_property(_ipc_poolfull_tests DIRECTORY PROPERTY TESTS)
 set_tests_properties(${_ipc_poolfull_tests} PROPERTIES
   SKIP_REGULAR_EXPRESSION "ipc_poolfull SKIP"
-  PASS_REGULAR_EXPRESSION "ipc_poolfull: passed")
+  PASS_REGULAR_EXPRESSION "ipc_poolfull: passed.*ipc_poolfull: at exit, the segment is mapped")
 
 # The skip itself: +skip_cpu_topology makes each process a host of its own.
 # Registered after the property above, so that it passes on the SKIP line.
