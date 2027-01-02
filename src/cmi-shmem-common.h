@@ -164,7 +164,7 @@ struct CmiIpcManager {
         hostProc(CmiNumNodes(), -1),
         nPeers(1),
         pe(CmiMyNodeSize()) {}
-  // virtual destructor may be needed
+  // never runs: a manager is never deleted (managers_, below)
   virtual ~CmiIpcManager() {}
 };
 
