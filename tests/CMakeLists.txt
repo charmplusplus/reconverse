@@ -1,3 +1,38 @@
+# Without a network backend (LCI or LCW) each process a launcher starts runs
+# as a separate job of one process, and a test that needs several waits for
+# peers that never join. In such a build a test that runs the launcher (an
+# argument that is RECONVERSE_TEST_LAUNCHER's first word, or a shell line or
+# -D value with the launcher followed by -n) is registered disabled.
+if(NOT RECONVERSE_ENABLE_COMM_LCI2 AND NOT RECONVERSE_ENABLE_COMM_LCW
+   AND RECONVERSE_TEST_LAUNCHER AND NOT CMAKE_VERSION VERSION_LESS 3.18)
+  list(GET RECONVERSE_TEST_LAUNCHER 0 _reconverse_launcher_word)
+  string(JOIN " " _reconverse_launcher_line ${RECONVERSE_TEST_LAUNCHER})
+  function(add_test)
+    # each argument as it was given, semicolons included
+    set(_call "_add_test(")
+    set(_several FALSE)
+    math(EXPR _last "${ARGC} - 1")
+    foreach(_i RANGE ${_last})
+      set(_arg "${ARGV${_i}}")
+      string(APPEND _call " [==[${_arg}]==]")
+      string(FIND "${_arg}" "${_reconverse_launcher_line} -n " _at)
+      if(DEFINED _reconverse_launcher_word AND
+         ("${_arg}" STREQUAL "${_reconverse_launcher_word}" OR _at GREATER -1))
+        set(_several TRUE)
+      endif()
+    endforeach()
+    cmake_language(EVAL CODE "${_call})")
+    if(_several)
+      if("${ARGV0}" STREQUAL "NAME")
+        set(_name "${ARGV1}")
+      else()
+        set(_name "${ARGV0}")
+      endif()
+      set_tests_properties("${_name}" PROPERTIES DISABLED TRUE)
+    endif()
+  endfunction()
+endif()
+
 add_subdirectory(broadcast)
 add_subdirectory(group)
 add_subdirectory(within-node-bcast)
