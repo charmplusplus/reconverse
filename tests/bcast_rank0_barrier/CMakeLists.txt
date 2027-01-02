@@ -16,3 +16,13 @@ add_test(NAME bcast_rank0_barrier-6proc COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 6
 set_tests_properties(bcast_rank0_barrier bcast_rank0_barrier-ipc
   bcast_rank0_barrier-6proc PROPERTIES TIMEOUT 60
   PASS_REGULAR_EXPRESSION "every PE received the broadcast PASS")
+
+# The skip itself: +skip_cpu_topology makes each process a host of its own.
+# No SKIP property on this row, so that it passes on the SKIP line.
+add_test(NAME bcast_rank0_barrier-ipc-otherhost
+         COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
+         $<TARGET_FILE:bcast_rank0_barrier> +pe 4 +ipc +expect-ipc
+         +skip_cpu_topology)
+set_tests_properties(bcast_rank0_barrier-ipc-otherhost PROPERTIES TIMEOUT 60
+  PASS_REGULAR_EXPRESSION "bcast_rank0_barrier SKIP"
+  FAIL_REGULAR_EXPRESSION "PASS|passed")

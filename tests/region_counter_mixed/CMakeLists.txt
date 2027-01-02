@@ -568,3 +568,11 @@ add_test(NAME region_counter_mixed_ipc_otherhost
 set_tests_properties(region_counter_mixed_ipc_otherhost PROPERTIES TIMEOUT 120
   PASS_REGULAR_EXPRESSION "region_counter_mixed mixed SKIP"
   FAIL_REGULAR_EXPRESSION "PASS")
+if(NOT WIN32)
+  add_test(NAME region_put_bench_samehost_otherhost
+    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
+            fixed iters=5 min=8 max=8 +pe 2 +ipc samehost +skip_cpu_topology)
+  set_tests_properties(region_put_bench_samehost_otherhost PROPERTIES
+    TIMEOUT 60 PASS_REGULAR_EXPRESSION "region_put_bench fixed SKIP"
+    FAIL_REGULAR_EXPRESSION "PASS|passed")
+endif()
