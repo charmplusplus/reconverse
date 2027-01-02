@@ -2,9 +2,16 @@
 # as a separate job of one process, and a test that needs several waits for
 # peers that never join. In such a build a test that runs the launcher (an
 # argument that is RECONVERSE_TEST_LAUNCHER's first word, or a shell line or
-# -D value with the launcher followed by -n) is registered disabled.
+# -D value with the launcher followed by -n) is registered disabled. That
+# includes launcher rows with -n 1, on purpose: one rule, no list of
+# exceptions.
 if(NOT RECONVERSE_ENABLE_COMM_LCI2 AND NOT RECONVERSE_ENABLE_COMM_LCW
-   AND RECONVERSE_TEST_LAUNCHER AND NOT CMAKE_VERSION VERSION_LESS 3.18)
+   AND RECONVERSE_TEST_LAUNCHER AND CMAKE_VERSION VERSION_LESS 3.18)
+  message(WARNING "No network backend, and CMake ${CMAKE_VERSION} is older "
+    "than 3.18: the multi-process tests are still registered, and those that "
+    "wait for their peers hang under ctest.")
+elseif(NOT RECONVERSE_ENABLE_COMM_LCI2 AND NOT RECONVERSE_ENABLE_COMM_LCW
+   AND RECONVERSE_TEST_LAUNCHER)
   list(GET RECONVERSE_TEST_LAUNCHER 0 _reconverse_launcher_word)
   string(JOIN " " _reconverse_launcher_line ${RECONVERSE_TEST_LAUNCHER})
   function(add_test)
