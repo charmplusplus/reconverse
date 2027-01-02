@@ -100,10 +100,9 @@ struct ipcManagerShm_ : public CmiIpcManager {
     this->node_pid_val = 0;
   }
 
-  // Runs at static teardown. Nothing is unmapped, as in the region arena's
-  // atExit (conv-region-shm.cpp): another PE may still poll the pool, and the
-  // kernel unmaps at process end.
-  virtual ~ipcManagerShm_() {
+  // Runs at static teardown (ipc_manager_at_exit_). Nothing is unmapped, as
+  // in the region arena's atExit (conv-region-shm.cpp).
+  void atExit() override {
     // for each rank/descriptor pair
     for (auto& pair : this->fds) {
       auto proc = pair.first;

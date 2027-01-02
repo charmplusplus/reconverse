@@ -67,10 +67,11 @@ asks the backend to end every process of the job (`LCT_pmi_abort`,
 with `exit()` instead: `PMI2_Abort` in LCI's own PMI-2 client does, and so
 may an `MPI_Abort` in a hook. `exit()` runs the static destructors while the
 process's other PE threads still run. On Frontier the IPC pool's destructor
-unmapped the pool, and a PE polling it then faulted in `refillInbox_`; that
-destructor no longer unmaps (shared-memory-ipc.md, "Exit"), but the other
-static destructors still tear down state. So the first step of both functions
-registers, once per process, an `atexit` handler that calls `abort()`: a
+unmapped the pool, and a PE polling it then faulted in `refillInbox_`; the
+pool is no longer freed or unmapped at teardown (shared-memory-ipc.md,
+"Exit"), but the other static destructors still tear down state. So the
+first step of both functions registers, once per process, an `atexit`
+handler that calls `abort()`: a
 handler registered after a static object was constructed runs before its
 destructor, so such an `exit()` ends the process as `CmiAbort` does, with
 SIGABRT. A hook that ends the process itself should call `_Exit(code)` or

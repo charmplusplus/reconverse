@@ -164,6 +164,8 @@ struct CmiIpcManager {
         hostProc(CmiNumNodes(), -1),
         nPeers(1),
         pe(CmiMyNodeSize()) {}
+  // closes what this process opened; frees and unmaps nothing
+  virtual void atExit() {}
   // virtual destructor may be needed
   virtual ~CmiIpcManager() {}
 };
@@ -278,7 +280,14 @@ static void awakenSleepers_(void);
 // records which peer processes share this host, and marks the pool usable
 static void finishSetup_(CmiIpcManager* meta);
 
-using ipc_manager_ptr_ = std::unique_ptr<CmiIpcManager>;
+// At static teardown a manager is closed, and never freed or unmapped: an
+// exit() called on one PE runs it while other PEs still use the manager, as
+// in the region arena's atExit (conv-region-shm.cpp). The kernel unmaps at
+// process end.
+struct ipc_manager_at_exit_ {
+  void operator()(CmiIpcManager* m) const { m->atExit(); }
+};
+using ipc_manager_ptr_ = std::unique_ptr<CmiIpcManager, ipc_manager_at_exit_>;
 using ipc_manager_map_ = std::vector<ipc_manager_ptr_>;
 CsvStaticDeclare(ipc_manager_map_, managers_);
 

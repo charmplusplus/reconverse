@@ -236,15 +236,15 @@ every peer segment on the host is mapped; until then sends use the network.
 
 ## Exit
 
-The pool's destructor (`~ipcManagerShm_`, `src/cmishm.cpp`) runs at static
-teardown. It closes the segment files and removes this process's segment
-name, but unmaps nothing: an `exit()` called on one PE while the others run
-(a program's own `exit()`, the CCS socket abort's `exit(1)`) runs it while
-other PEs still poll the pool, and they would fault in a mapping removed
-under them. The kernel unmaps at process end. The region arena's `atExit`
-(`src/conv-region-shm.cpp`) follows the same rule. The manager objects
-(`managers_`) are still freed then, so such an `exit()` can still fault in
-the pool's code (`refillInbox_`, `CmiAllocIpcBlock`).
+At static teardown `managers_` runs `ipc_manager_at_exit_`
+(`src/cmi-shmem-common.h`) on each manager. It calls the manager's
+`atExit`, which for shm closes the segment files and removes this process's
+segment name. Nothing is freed or unmapped: an `exit()` called on one PE
+while the others run (a program's own `exit()`, the CCS socket abort's
+`exit(1)`) runs it while other PEs still read the manager and poll the
+pool, and they would fault in memory freed or unmapped under them. The
+kernel frees and unmaps at process end. The region arena's `atExit`
+(`src/conv-region-shm.cpp`) follows the same rule.
 
 ## Regions and counters
 
