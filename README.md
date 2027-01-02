@@ -256,7 +256,7 @@ first, setting it here may have no effect. See
 `samehost` check the shared-memory path between processes (`+ipc`) and need
 all of a test's processes on one host. On a site whose launcher may place
 them on several hosts, run `ctest -LE samehost`: a `samehost` test run across
-hosts aborts with that advice.
+hosts aborts or fails, and most of them print that advice.
 
 ### Runtime Options
 - **`+pe <num>`**: specify the total number of PEs across all processes. **`+ppn <num>`** (or `++ppn <num>`, the classic spelling) and **`+p <num>`** give the number of PEs per process instead; give at most one of the three (default: one PE per process).

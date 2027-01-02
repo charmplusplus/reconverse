@@ -567,5 +567,5 @@ add_test(NAME region_counter_mixed_ipc_otherhost
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
           mixed +pe 4 +ipc +skip_cpu_topology)
 set_tests_properties(region_counter_mixed_ipc_otherhost PROPERTIES TIMEOUT 120
-  PASS_REGULAR_EXPRESSION "region_counter_mixed mixed: this test needs all its processes on one host \\(shared memory\\); run them on one node, or exclude such tests with ctest -LE samehost"
+  PASS_REGULAR_EXPRESSION "region_counter_mixed mixed: this test needs all its processes on one host \\(shared memory\\). run them on one node, or exclude such tests with ctest -LE samehost"
   FAIL_REGULAR_EXPRESSION "PASS")

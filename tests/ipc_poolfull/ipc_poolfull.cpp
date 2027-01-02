@@ -68,12 +68,8 @@ static int receiverPe(void) { return CmiNodeFirst(1); }
 // left the segment mapped, since other PEs may still poll it
 // (doc/internals/shared-memory-ipc.md, "Exit"). The runtime registers its
 // exit function during setup, after this object was constructed, so it runs
-// before this destructor in any build. A runtime static destructor (the form
-// the teardown had before) also runs before it in a static-library build, as
-// CI's is, because this file's statics are constructed first (link order);
-// in a shared-library build the runtime's statics are destroyed after the
-// program's, and this check sees nothing of such a destructor. It does not
-// catch a manager freed at exit: reading freed memory does not crash.
+// before this destructor in any build, static or shared. It does not catch a
+// manager freed at exit: reading freed memory does not crash.
 static struct ExitCheck {
   bool armed = false;
   char name[64];  // as CMI_SHARED_FMT in src/cmishm.cpp
