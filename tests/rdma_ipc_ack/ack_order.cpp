@@ -32,8 +32,8 @@
  *
  * Needs two processes on one host: +ipc only carries messages between peer
  * processes that share memory, and a put within one process short-circuits to
- * a memcpy. With +expect-ipc, a run whose processes are on two hosts prints
- * "rdma_ipc_ack SKIP" and exits.
+ * a memcpy. With +expect-ipc, a run whose processes are on two hosts aborts
+ * (ctest label samehost).
  */
 #include "conv-rdma.h"
 #include <converse.h>
@@ -338,12 +338,11 @@ void ackOrderInit(int argc, char **argv) {
              "with and this test proves nothing.\n",
              CmiMyPe());
   if (expectIpc && CmiIpcNumPeers() < CmiNumNodes()) {
-    if (CmiMyPe() == 0) {
-      CmiPrintf("rdma_ipc_ack SKIP: +expect-ipc, and the 2 processes are not "
-                "on one host\n");
-      CmiSyncBroadcastAllAndFree(sizeof(PlainMsg),
-                                 newMsg<PlainMsg>(CpvAccess(exitHIdx)));
-    }
+    if (CmiMyPe() == 0)
+      CmiAbort("rdma_ipc_ack +expect-ipc: "
+               "this test needs all its processes on one host (shared memory); "
+               "run them on one node, or exclude such tests with ctest -LE "
+               "samehost");
     return;
   }
 

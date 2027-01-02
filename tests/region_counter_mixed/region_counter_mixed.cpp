@@ -94,7 +94,7 @@
   contributions from its own PE, from another PE of its process, through
   shared memory and through the network. A run given +ipc whose processes
   are not all on one host (a launcher that puts them on different nodes)
-  prints "<case> SKIP" and exits: such a case needs a host peer.
+  aborts: such a case needs a host peer (ctest label samehost).
     contribute  owner-side contributions (CmiCounterContribute) in rounds
               that also take a signal from every PE; a partly filled round
               at the destroy, whose unconsumed contribution QD counts
@@ -2303,13 +2303,11 @@ CmiStartFn mymain(int argc, char **argv) {
   CpvAccess(pd) = new PeData();
   CmiNodeBarrier();
   if (CmiMyPe() != owner()) return 0;
-  if (CmiIpcEnabled() && CmiIpcNumPeers() < CmiNumNodes()) {
-    CmiPrintf("region_counter_mixed %s SKIP: +ipc, and only %d of the %d "
-              "processes are on the owner's host\n",
-              g_mode, CmiIpcNumPeers(), CmiNumNodes());
-    CmiExit(0);
-    return 0;
-  }
+  if (CmiIpcEnabled() && CmiIpcNumPeers() < CmiNumNodes())
+    CmiAbort("region_counter_mixed %s: "
+             "this test needs all its processes on one host (shared memory); "
+             "run them on one node, or exclude such tests with ctest -LE "
+             "samehost", g_mode);
   g_start();
   return 0;
 }

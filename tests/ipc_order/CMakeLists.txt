@@ -19,16 +19,3 @@ if(RECONVERSE_ENABLE_XPMEM)
   add_test(NAME ipc_order-xpmem COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
            $<TARGET_FILE:ipc_order> +pe 8 +ipcmode xpmem +expect-ipc)
 endif()
-
-# A +expect-ipc run skips when the two processes are not on one host.
-get_property(_ipc_order_tests DIRECTORY PROPERTY TESTS)
-set_tests_properties(${_ipc_order_tests} PROPERTIES
-  SKIP_REGULAR_EXPRESSION "ipc_order SKIP")
-
-# The skip itself: +skip_cpu_topology makes each process a host of its own.
-# Registered after the property above, so that it passes on the SKIP line.
-add_test(NAME ipc_order-otherhost COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
-         $<TARGET_FILE:ipc_order> +pe 2 +ipc +expect-ipc +skip_cpu_topology)
-set_tests_properties(ipc_order-otherhost PROPERTIES TIMEOUT 60
-  PASS_REGULAR_EXPRESSION "ipc_order SKIP"
-  FAIL_REGULAR_EXPRESSION "PASS|passed|ipc_order: [0-9]+ messages")

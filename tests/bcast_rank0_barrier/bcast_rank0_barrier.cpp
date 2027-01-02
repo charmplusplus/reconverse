@@ -15,8 +15,7 @@
 //
 // With +ipc +expect-ipc, PE 0 must have sent the copy for process 1 through
 // the shared-memory pool, so that path is the one tested. If the processes
-// are not all on one host, such a run prints "bcast_rank0_barrier SKIP" and
-// exits.
+// are not all on one host, such a run aborts (ctest label samehost).
 //
 // Usage: <launcher> -n P ./bcast_rank0_barrier +pe P*R [+ipc +expect-ipc]
 //        [timeout s]   (R >= 2 PEs per process)
@@ -83,12 +82,11 @@ static void mymain(int argc, char **argv) {
     CmiAbort("bcast_rank0_barrier: +expect-ipc, but the shared-memory pool is "
              "not up\n");
   if (expectIpc && CmiIpcNumPeers() < CmiNumNodes()) {
-    if (CmiMyPe() == 0) {
-      CmiPrintf("bcast_rank0_barrier SKIP: +expect-ipc, and only %d of the %d "
-                "processes are on PE 0's host\n",
-                CmiIpcNumPeers(), CmiNumNodes());
-      CmiExit(0);
-    }
+    if (CmiMyPe() == 0)
+      CmiAbort("bcast_rank0_barrier +expect-ipc: "
+               "this test needs all its processes on one host (shared memory); "
+               "run them on one node, or exclude such tests with ctest -LE "
+               "samehost");
     return;
   }
 

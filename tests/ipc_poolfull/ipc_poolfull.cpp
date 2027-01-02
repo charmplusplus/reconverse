@@ -17,8 +17,7 @@
  *     as full-segment sends again.
  *
  * Run with 2 processes, +ipc and a small ++ipcpoolsize; other PEs only wait.
- * If the two processes are on two hosts, it prints "ipc_poolfull SKIP" and
- * exits.
+ * If the two processes are on two hosts, it aborts (ctest label samehost).
  *
  * At exit, process 0 also checks the pool's teardown (exitCheck below).
  */
@@ -205,12 +204,12 @@ static void mymain(int argc, char** argv) {
     exitAll();
     return;
   }
-  if (CmiIpcNumPeers() < CmiNumNodes()) {
-    // the pool is up, but process 1 is on another host and never uses it
-    CmiPrintf("ipc_poolfull SKIP: the 2 processes are not on one host\n");
-    exitAll();
-    return;
-  }
+  // the pool is up, but process 1 is on another host and never uses it
+  if (CmiIpcNumPeers() < CmiNumNodes())
+    CmiAbort("ipc_poolfull +ipc: "
+             "this test needs all its processes on one host (shared memory); "
+             "run them on one node, or exclude such tests with ctest -LE "
+             "samehost");
   if (sizeof(DataMsg) > CmiRecommendedIpcBlockCutoff())
     CmiAbort("ipc_poolfull: messages of %zu bytes exceed the cutoff %zu",
              sizeof(DataMsg), CmiRecommendedIpcBlockCutoff());

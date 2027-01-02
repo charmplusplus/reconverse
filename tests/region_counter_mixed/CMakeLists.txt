@@ -506,7 +506,8 @@ if(NOT WIN32)
     PASS_REGULAR_EXPRESSION "mmap 262144 B: .*fill.*region_put_bench PASS")
   # The same-host ping-pong (development numbers only on this kind of run):
   # a CmiPut through the region arena, and the same bytes in a message
-  # through the IPC pool. samehost: skip when the processes are on two hosts.
+  # through the IPC pool. samehost: abort when the processes are on two
+  # hosts.
   add_test(NAME region_put_bench_samehost
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
             fixed iters=5 min=8 max=65536 factor=8 +pe 2 +ipc +region_verbose
@@ -553,26 +554,14 @@ if(RECONVERSE_REGION_CHECKS AND RECONVERSE_ENABLE_COMM_LCI2)
     PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
 endif()
 
-# A region_counter_mixed case run with +ipc, and a region_put_bench run with
-# +ipc and samehost, skip themselves when the processes are not all on one
-# host.
-get_property(_region_tests DIRECTORY PROPERTY TESTS)
-set_tests_properties(${_region_tests} PROPERTIES
-  SKIP_REGULAR_EXPRESSION "region_(counter_mixed|put_bench) [a-z0-9_]+ SKIP")
-
-# The skip itself: +skip_cpu_topology makes each process a host of its own.
-# Registered after the property above, so that it passes on the SKIP line.
+# A test that needs its processes on one host (a region_counter_mixed case
+# with +ipc, a region_put_bench run with +ipc and samehost, and those of
+# bcast_rank0_barrier, ipc_order, ipc_poolfull and rdma_ipc_ack) aborts when
+# they are not, and has the label samehost. This row takes that branch:
+# +skip_cpu_topology makes each process a host of its own.
 add_test(NAME region_counter_mixed_ipc_otherhost
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
           mixed +pe 4 +ipc +skip_cpu_topology)
 set_tests_properties(region_counter_mixed_ipc_otherhost PROPERTIES TIMEOUT 120
-  PASS_REGULAR_EXPRESSION "region_counter_mixed mixed SKIP"
+  PASS_REGULAR_EXPRESSION "region_counter_mixed mixed: this test needs all its processes on one host \\(shared memory\\); run them on one node, or exclude such tests with ctest -LE samehost"
   FAIL_REGULAR_EXPRESSION "PASS")
-if(NOT WIN32)
-  add_test(NAME region_put_bench_samehost_otherhost
-    COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
-            fixed iters=5 min=8 max=8 +pe 2 +ipc samehost +skip_cpu_topology)
-  set_tests_properties(region_put_bench_samehost_otherhost PROPERTIES
-    TIMEOUT 60 PASS_REGULAR_EXPRESSION "region_put_bench fixed SKIP"
-    FAIL_REGULAR_EXPRESSION "PASS|passed")
-endif()

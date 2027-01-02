@@ -41,8 +41,8 @@
   then goes through the IPC pool (up to ++ipccutoff, 32 KiB by default);
   with +noipc both go through the network. For example:
     lcrun -n 2 region_put_bench fixed min=8 max=65536 factor=8 +pe 2 +ipc
-  With samehost, a +ipc run whose processes are not all on one host prints
-  "region_put_bench <mode> SKIP" and exits (the tests of the same-host path).
+  With samehost, a +ipc run whose processes are not all on one host aborts
+  (the tests of the same-host path, ctest label samehost).
 
   usage: region_put_bench <fixed|fresh|rotate|mmap|msg|signal> [count=K]
          [iters=N] [min=BYTES] [max=BYTES] [factor=F] [samehost]
@@ -315,12 +315,11 @@ CmiStartFn mymain(int argc, char **argv) {
   PeState *s = CpvAccess(st) = new PeState();
   if (CmiNumPes() < 2) CmiAbort("region_put_bench: needs two PEs\n");
   if (g_sameHost && CmiIpcEnabled() && CmiIpcNumPeers() < CmiNumNodes()) {
-    if (CmiMyPe() == 0) {
-      CmiPrintf("region_put_bench %s SKIP: samehost, and only %d of the %d "
-                "processes are on PE 0's host\n",
-                g_name, CmiIpcNumPeers(), CmiNumNodes());
-      CmiExit(0);
-    }
+    if (CmiMyPe() == 0)
+      CmiAbort("region_put_bench %s: "
+               "this test needs all its processes on one host (shared memory); "
+               "run them on one node, or exclude such tests with ctest -LE "
+               "samehost", g_name);
     return 0;
   }
   if (CmiMyPe() != 0 && CmiMyPe() != second()) return 0;
