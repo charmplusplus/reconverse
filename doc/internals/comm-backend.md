@@ -1,7 +1,7 @@
 # The communication backend
 
-Only startup, locked memory, the layout of message memory and the completion
-of a put are written so far.
+Only startup, abort, locked memory, the layout of message memory and the
+completion of a put are written so far.
 
 ## Startup
 
@@ -57,6 +57,21 @@ launcher's first process (`SLURM_STEP_NUM_TASKS`, `OMPI_COMM_WORLD_SIZE` or
 file bootstrap counts the step's tasks (`SLURM_STEP_NUM_TASKS`) and joins them
 through files in `~/.tmp`. It is a warning, not an error, because running one
 copy per task of a job step on purpose is a valid use.
+
+## Abort
+
+`CmiAbort` and `CmiAbortWithJob` (`src/convcore.cpp`) call
+`comm_backend::abortAll`, which asks the backend to end every process of the
+job (`LCT_pmi_abort`, `MPI_Abort`), and then `abort()`. A PMI library may end
+this process inside that call with `exit()`, as `PMI2_Abort` in LCI's own
+PMI-2 client does. `exit()` runs the static destructors, among them the one
+that unmaps the shared-memory IPC pool (`managers_`), while the process's
+other PE threads still poll the pool, and one of them then faults in
+`refillInbox_` (seen on Frontier). So `abortAll` first registers, once per
+process, an `atexit` handler that calls `abort()`: a handler registered after
+a static object was constructed runs before its destructor, so such an
+`exit()` ends the process as `CmiAbort` does, with SIGABRT and the pool still
+mapped.
 
 ## Locked memory
 
