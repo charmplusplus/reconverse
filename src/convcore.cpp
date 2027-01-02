@@ -2534,7 +2534,6 @@ static void registerAbortAtExit() {
 }
 
 void CmiAbort(const char *format, ...) {
-  registerAbortAtExit(); // first: anything below may call exit()
   char stackmsg[1024];
   char *newmsg; // not freed: abort() below ends the process
   va_list args;
@@ -2542,6 +2541,9 @@ void CmiAbort(const char *format, ...) {
   formatMessage(stackmsg, sizeof(stackmsg), &newmsg, format, args);
   va_end(args);
   CmiAbortHelper("Called CmiAbort", newmsg, NULL, 1, 0);
+  /* After the reason line, which then prints even if this waits; before
+     every step below, any of which may call exit(). */
+  registerAbortAtExit();
 #if CMK_SHRINK_EXPAND
   /* First, as the steps below can block: other launches of this job. */
   rescale_join::reportAbort(CmiMyPe(), newmsg);
@@ -2562,10 +2564,10 @@ void CmiAbort(const char *format, ...) {
 }
 
 void CmiAbortWithJob(const char *reason) {
-  registerAbortAtExit();
   CmiError("------- Process %d Exiting: another process of the job, of another "
            "launch, has ended ------\nReason: %s\n",
            Cmi_mynode, reason);
+  registerAbortAtExit(); // as in CmiAbort
   runAbortFlush();
   comm_backend::abortAll(1, reason);
   std::signal(SIGABRT, SIG_DFL);

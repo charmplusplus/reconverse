@@ -69,9 +69,9 @@ may an `MPI_Abort` in a hook. `exit()` runs the static destructors while the
 process's other PE threads still run. On Frontier the IPC pool's destructor
 unmapped the pool, and a PE polling it then faulted in `refillInbox_`; the
 pool is no longer freed or unmapped at teardown (shared-memory-ipc.md,
-"Exit"), but the other static destructors still tear down state. So the
-first step of both functions registers, once per process, an `atexit`
-handler that calls `abort()`: a
+"Exit"), but the other static destructors still tear down state. So both
+functions, right after printing the reason, register once per process an
+`atexit` handler that calls `abort()`: a
 handler registered after a static object was constructed runs before its
 destructor, so such an `exit()` ends the process as `CmiAbort` does, with
 SIGABRT. A hook that ends the process itself should call `_Exit(code)` or
