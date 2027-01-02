@@ -406,25 +406,20 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build --target all
 
-      # Every test that runs in one process. A multi-process test goes through
-      # RECONVERSE_TEST_LAUNCHER (mpirun), which this runner does not have:
-      # either CTest could not resolve its command, or the launcher is among
-      # its arguments. Those are listed and left out, so a new test is picked
-      # up or skipped by the same rule without editing this file.
+      # Every test that runs in one process. This build has no network
+      # backend, so tests/CMakeLists.txt registers every test that runs the
+      # launcher disabled, and CTest lists those as not run.
       #
-      # The CCS tests are left out too. Their server listens on a TCP port,
+      # The CCS tests are left out. Their server listens on a TCP port,
       # which on a Windows desktop raises a firewall prompt that only an
       # administrator can answer; this job should run what Windows developers
       # without one can run themselves.
       - name: Test (single process)
         if: ${{ matrix.test }}
         run: |
-          $launcher = 'mpirun'
           $tests = (ctest --test-dir build --show-only=json-v1 | ConvertFrom-Json).tests
-          $skip = @($tests | Where-Object { -not $_.command -or ($_.command -contains $launcher) -or
-                                            $_.name -like 'ccs*' } |
-                    ForEach-Object { $_.name })
-          Write-Host "Skipped: multi-process or CCS ($($skip.Count)): $($skip -join ', ')"
+          $skip = @($tests | Where-Object { $_.name -like 'ccs*' } | ForEach-Object { $_.name })
+          Write-Host "Skipped: CCS ($($skip.Count)): $($skip -join ', ')"
           $exclude = '^(' + (($skip | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
           ctest --test-dir build --output-on-failure --timeout 120 -E $exclude
 

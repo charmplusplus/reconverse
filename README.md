@@ -249,6 +249,15 @@ reads it once, so with MPI interoperation, where MPI may start libfabric
 first, setting it here may have no effect. See
 [doc/internals/comm-backend.md](doc/internals/comm-backend.md), "Locked memory".
 
+### Running the tests
+
+`ctest --test-dir build` runs the tests; the multi-process ones go through
+`RECONVERSE_TEST_LAUNCHER` (`mpirun` by default). Tests with the label
+`samehost` check the shared-memory path between processes (`+ipc`) and need
+all of a test's processes on one host. On a site whose launcher may place
+them on several hosts, run `ctest -LE samehost`: a `samehost` test run across
+hosts aborts or fails, and most of them print that advice.
+
 ### Runtime Options
 - **`+pe <num>`**: specify the total number of PEs across all processes. **`+ppn <num>`** (or `++ppn <num>`, the classic spelling) and **`+p <num>`** give the number of PEs per process instead; give at most one of the three (default: one PE per process).
 
@@ -956,7 +965,11 @@ from `main` uses it to call `MPI_Finalize` on the thread that initialized MPI.
 A program that owns the job can end it its own way: `CmiSetAbortHook(fn)`
 registers a function that `CmiAbort` calls once per process, with code 1 and
 the formatted reason, after printing and before the process-manager step.
-If the hook returns, `CmiAbort` goes on as usual. Another PE that aborts
+If the hook returns, `CmiAbort` goes on as usual. A hook that ends the
+process itself should call `_Exit(code)` or `MPI_Abort`: an `exit()` from the
+hook, or from anything else during the abort, ends in `abort()`, because
+`exit()` would run the static destructors while the other PEs run. Another PE
+that aborts
 meanwhile waits for the hook, so that its `abort()` does not end the process
 before the hook has ended the job, but for at most 10 s; the hook must not
 take Converse locks, which an aborting PE may hold. Reconverse registers no

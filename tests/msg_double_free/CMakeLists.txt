@@ -74,9 +74,11 @@ msg_double_free_abort_test(persistent_pe2 "${_dup} ${_here}"
 msg_double_free_abort_test_2proc(persistent_2proc
   "CmiFree: duplicate free of a persistent receive buffer [0-9a-fA-Fx]+"
   persistent +pe 2)
-# The receiver checks that the message is a pool block.
+# The receiver checks that the message is a pool block, so the two processes
+# must share a host.
 msg_double_free_abort_test_2proc(ipc "${_dup} \\(freed earlier\\)"
                                  ipc +pe 2 +ipc)
+set_tests_properties(msg_double_free_ipc PROPERTIES LABELS samehost)
 # The user's free and the send's own free, in either order.
 msg_double_free_abort_test_2proc(send_remote_free
   "${_dup} \\(freed earlier( on this PE)?\\)" send_remote_free +pe 2)

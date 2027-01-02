@@ -41,9 +41,11 @@
   then goes through the IPC pool (up to ++ipccutoff, 32 KiB by default);
   with +noipc both go through the network. For example:
     lcrun -n 2 region_put_bench fixed min=8 max=65536 factor=8 +pe 2 +ipc
+  With samehost, a +ipc run whose processes are not all on one host aborts
+  (the tests of the same-host path, ctest label samehost).
 
   usage: region_put_bench <fixed|fresh|rotate|mmap|msg|signal> [count=K]
-         [iters=N] [min=BYTES] [max=BYTES] [factor=F]
+         [iters=N] [min=BYTES] [max=BYTES] [factor=F] [samehost]
   sizes from min (16384) by factor (4) to max (4 MiB), and max itself;
   prints one line per size: "region_put_bench <mode> <bytes> B: <us> us
   per round trip (min <us>)", the mode as rotate<K> for rotate; fresh and
@@ -73,6 +75,7 @@ static size_t g_max = 4u << 20;
 static size_t g_factor = 4;
 static const int kWarmup = 20;
 static int g_warmup = kWarmup; // rotate: max(kWarmup, g_count)
+static bool g_sameHost = false; // samehost
 static char g_name[32];
 
 struct TargetMsg {
@@ -311,6 +314,14 @@ CmiStartFn mymain(int argc, char **argv) {
   CpvInitialize(PeState *, st);
   PeState *s = CpvAccess(st) = new PeState();
   if (CmiNumPes() < 2) CmiAbort("region_put_bench: needs two PEs\n");
+  if (g_sameHost && CmiIpcEnabled() && CmiIpcNumPeers() < CmiNumNodes()) {
+    if (CmiMyPe() == 0)
+      CmiAbort("region_put_bench %s: "
+               "this test needs all its processes on one host (shared memory); "
+               "run them on one node, or exclude such tests with ctest -LE "
+               "samehost", g_name);
+    return 0;
+  }
   if (CmiMyPe() != 0 && CmiMyPe() != second()) return 0;
   for (size_t n = g_min; n <= g_max; n *= g_factor) s->sizes.push_back(n);
   if (s->sizes.empty() || s->sizes.back() != g_max) s->sizes.push_back(g_max);
@@ -345,6 +356,7 @@ int main(int argc, char **argv) {
     else if (strncmp(argv[i], "count=", 6) == 0) g_count = atoi(argv[i] + 6);
     else if (strcmp(argv[i], "msg") == 0) g_mode = kMsg;
     else if (strcmp(argv[i], "signal") == 0) g_mode = kSignal;
+    else if (strcmp(argv[i], "samehost") == 0) g_sameHost = true;
     else if (strncmp(argv[i], "iters=", 6) == 0) g_iters = atoi(argv[i] + 6);
     else if (strncmp(argv[i], "min=", 4) == 0) g_min = (size_t)atoll(argv[i] + 4);
     else if (strncmp(argv[i], "max=", 4) == 0) g_max = (size_t)atoll(argv[i] + 4);

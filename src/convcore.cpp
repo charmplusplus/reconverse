@@ -13,6 +13,7 @@
 #include <conv-rdma.h>
 #include <csignal>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdio.h>
@@ -2517,6 +2518,21 @@ static void runAbortHook(int code, const char *msg) {
   waitForAbortStep(abortHookState);
 }
 
+/* Ends the process as CmiAbort does when something calls exit() during an
+   abort, before the static destructors run (doc/internals/comm-backend.md,
+   "Abort"). */
+static void abortAtExit() {
+  std::signal(SIGABRT, SIG_DFL);
+  abort();
+}
+
+/* Registers abortAtExit once per process; another aborting thread waits
+   until it is registered. */
+static void registerAbortAtExit() {
+  static const int registered = std::atexit(abortAtExit);
+  (void)registered;
+}
+
 void CmiAbort(const char *format, ...) {
   char stackmsg[1024];
   char *newmsg; // not freed: abort() below ends the process
@@ -2525,6 +2541,9 @@ void CmiAbort(const char *format, ...) {
   formatMessage(stackmsg, sizeof(stackmsg), &newmsg, format, args);
   va_end(args);
   CmiAbortHelper("Called CmiAbort", newmsg, NULL, 1, 0);
+  /* After the reason line, which then prints even if this waits; before
+     every step below, any of which may call exit(). */
+  registerAbortAtExit();
 #if CMK_SHRINK_EXPAND
   /* First, as the steps below can block: other launches of this job. */
   rescale_join::reportAbort(CmiMyPe(), newmsg);
@@ -2548,6 +2567,7 @@ void CmiAbortWithJob(const char *reason) {
   CmiError("------- Process %d Exiting: another process of the job, of another "
            "launch, has ended ------\nReason: %s\n",
            Cmi_mynode, reason);
+  registerAbortAtExit(); // as in CmiAbort
   runAbortFlush();
   comm_backend::abortAll(1, reason);
   std::signal(SIGABRT, SIG_DFL);

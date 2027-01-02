@@ -169,7 +169,7 @@ add_test(NAME region_counter_mixed_ipc
   COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
           mixed +pe 4 +ipc)
 set_tests_properties(region_counter_mixed_ipc PROPERTIES TIMEOUT 120
-  PASS_REGULAR_EXPRESSION
+  LABELS samehost PASS_REGULAR_EXPRESSION
   "mixed PASS: .*; [1-9][0-9]* messages through the IPC pool")
 # Regions of both kinds sharing one counter (mem=both), in one process and
 # between two processes without +ipc, where CmiRegionAlloc's memory is
@@ -229,7 +229,7 @@ function(region_counter_samehost_test name case lines)
             +region_verbose ${ARGN})
   region_any_order(_pass ${lines} "${case} PASS")
   set_tests_properties(region_counter_mixed_${name} PROPERTIES TIMEOUT 120
-    PASS_REGULAR_EXPRESSION "${_pass}")
+    LABELS samehost PASS_REGULAR_EXPRESSION "${_pass}")
 endfunction()
 if(NOT WIN32)
   region_counter_samehost_test(mixed_samehost mixed "${_arena};${_net}"
@@ -305,7 +305,7 @@ if(NOT WIN32)
             detach_stress +pe 8 +ipc +region_verbose ${_delay})
   region_any_order(_pass "${_arena}" "detach_stress PASS")
   set_tests_properties(region_counter_mixed_detach_stress_samehost PROPERTIES
-    TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
+    TIMEOUT 120 LABELS samehost PASS_REGULAR_EXPRESSION "${_pass}")
   # An arena too small for the case's regions: CmiRegionAlloc gives
   # ordinary memory, the host peer's puts go through the network, and the
   # notice says so once, without +region_verbose.
@@ -314,7 +314,7 @@ if(NOT WIN32)
             mixed mem=alloc +pe 4 +ipc +region_arena_bytes 65536)
   region_any_order(_pass "does not fit in the region arena" "mixed PASS")
   set_tests_properties(region_counter_mixed_mixed_arena_full PROPERTIES
-    TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
+    TIMEOUT 120 LABELS samehost PASS_REGULAR_EXPRESSION "${_pass}")
   if(RECONVERSE_REGION_CHECKS)
     # A destroy while the round a host peer completed is still on the owner
     # PE's fired list: the owner's take of the list is held 1 s
@@ -442,6 +442,10 @@ function(region_counter_early_args_test name case pattern)
   set_tests_properties(region_counter_early_${name} PROPERTIES
     PASS_REGULAR_EXPRESSION "${pattern}"
     FAIL_REGULAR_EXPRESSION "region_counter_mixed [a-z_]+ FAIL" TIMEOUT 60)
+  if("+ipc" IN_LIST ARGN)
+    set_tests_properties(region_counter_early_${name} PROPERTIES
+      LABELS samehost)
+  endif()
 endfunction()
 if(NOT WIN32)
   # a signal through a target of a destroyed counter, from another process:
@@ -506,25 +510,27 @@ if(NOT WIN32)
     PASS_REGULAR_EXPRESSION "mmap 262144 B: .*fill.*region_put_bench PASS")
   # The same-host ping-pong (development numbers only on this kind of run):
   # a CmiPut through the region arena, and the same bytes in a message
-  # through the IPC pool.
+  # through the IPC pool. samehost: abort when the processes are on two
+  # hosts.
   add_test(NAME region_put_bench_samehost
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
-            fixed iters=5 min=8 max=65536 factor=8 +pe 2 +ipc +region_verbose)
+            fixed iters=5 min=8 max=65536 factor=8 +pe 2 +ipc +region_verbose
+            samehost)
   set_tests_properties(region_put_bench_samehost PROPERTIES TIMEOUT 60
-    PASS_REGULAR_EXPRESSION
+    LABELS samehost PASS_REGULAR_EXPRESSION
     "travels through shared memory \\(region arena\\).*65536 B: .*region_put_bench PASS")
   add_test(NAME region_put_bench_msg
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
-            msg iters=5 min=8 max=65536 factor=8 +pe 2 +ipc)
+            msg iters=5 min=8 max=65536 factor=8 +pe 2 +ipc samehost)
   set_tests_properties(region_put_bench_msg PROPERTIES TIMEOUT 60
-    PASS_REGULAR_EXPRESSION "msg 65536 B: .*region_put_bench PASS")
+    LABELS samehost PASS_REGULAR_EXPRESSION "msg 65536 B: .*region_put_bench PASS")
   # A CmiSignal-only round trip: a host peer's decrement of the owner's
   # counter in shared memory, and its firing through the fired list.
   add_test(NAME region_put_bench_signal
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_put_bench>
-            signal iters=5 min=8 max=8 +pe 2 +ipc)
+            signal iters=5 min=8 max=8 +pe 2 +ipc samehost)
   set_tests_properties(region_put_bench_signal PROPERTIES TIMEOUT 60
-    PASS_REGULAR_EXPRESSION "signal 8 B: .*region_put_bench PASS")
+    LABELS samehost PASS_REGULAR_EXPRESSION "signal 8 B: .*region_put_bench PASS")
 endif()
 
 # The network refuses to register the regions' host memory (error-checking
@@ -551,3 +557,15 @@ if(RECONVERSE_REGION_CHECKS AND RECONVERSE_ENABLE_COMM_LCI2)
   set_tests_properties(region_counter_mixed_get_refuse_region_2proc
     PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
 endif()
+
+# A test that needs its processes on one host (a region_counter_mixed case
+# with +ipc, a region_put_bench run with +ipc and samehost, and those of
+# bcast_rank0_barrier, ipc_order, ipc_poolfull and rdma_ipc_ack) aborts when
+# they are not, and has the label samehost. This row takes that branch:
+# +skip_cpu_topology makes each process a host of its own.
+add_test(NAME region_counter_mixed_ipc_otherhost
+  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+          mixed +pe 4 +ipc +skip_cpu_topology)
+set_tests_properties(region_counter_mixed_ipc_otherhost PROPERTIES TIMEOUT 120
+  PASS_REGULAR_EXPRESSION "region_counter_mixed mixed: this test needs all its processes on one host \\(shared memory\\). run them on one node, or exclude such tests with ctest -LE samehost"
+  FAIL_REGULAR_EXPRESSION "PASS")

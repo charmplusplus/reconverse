@@ -92,7 +92,9 @@
   and CmiRegionCreate's are reached through the network in shm mode (through
   xpmem in xpmem mode), so one counter then receives, in one round,
   contributions from its own PE, from another PE of its process, through
-  shared memory and through the network.
+  shared memory and through the network. A run given +ipc whose processes
+  are not all on one host (a launcher that puts them on different nodes)
+  aborts: such a case needs a host peer (ctest label samehost).
     contribute  owner-side contributions (CmiCounterContribute) in rounds
               that also take a signal from every PE; a partly filled round
               at the destroy, whose unconsumed contribution QD counts
@@ -2300,7 +2302,13 @@ CmiStartFn mymain(int argc, char **argv) {
   CpvInitialize(PeData *, pd);
   CpvAccess(pd) = new PeData();
   CmiNodeBarrier();
-  if (CmiMyPe() == owner()) g_start();
+  if (CmiMyPe() != owner()) return 0;
+  if (CmiIpcEnabled() && CmiIpcNumPeers() < CmiNumNodes())
+    CmiAbort("region_counter_mixed %s: "
+             "this test needs all its processes on one host (shared memory); "
+             "run them on one node, or exclude such tests with ctest -LE "
+             "samehost", g_mode);
+  g_start();
   return 0;
 }
 

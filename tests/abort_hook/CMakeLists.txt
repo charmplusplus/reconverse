@@ -23,6 +23,17 @@ set_tests_properties(abort_hook-exit PROPERTIES
   FAIL_REGULAR_EXPRESSION "hook entered, call [2-9]"
   TIMEOUT 30)
 
+# The hook calls exit(5): CmiAbort's exit handler ends the process with
+# abort() before any static destructor runs ("3" is abort()'s status on
+# Windows).
+add_test(NAME abort_hook-exitfn
+  COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:abort_hook> "-DARGS=+pe 4 exitfn"
+          -P ${PROJECT_SOURCE_DIR}/tests/run_and_capture.cmake)
+set_tests_properties(abort_hook-exitfn PROPERTIES
+  PASS_REGULAR_EXPRESSION "hook calls exit\\(5\\): calls 1, code 1, reason \\[abort_hook: PE [0-9]+ aborts\\], 4 of 4 PEs aborting.*exit status: ([A-Za-z ]*aborted|3)"
+  FAIL_REGULAR_EXPRESSION "static destructor ran;exit status: 5;hook entered, call [2-9]"
+  TIMEOUT 30)
+
 # The hook never returns: the waiting PEs give up after 10 s and abort, so the
 # process ends anyway (a timeout here means they waited forever).
 add_test(NAME abort_hook-block

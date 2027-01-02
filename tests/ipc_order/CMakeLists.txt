@@ -19,3 +19,10 @@ if(RECONVERSE_ENABLE_XPMEM)
   add_test(NAME ipc_order-xpmem COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
            $<TARGET_FILE:ipc_order> +pe 8 +ipcmode xpmem +expect-ipc)
 endif()
+
+# The +expect-ipc rows need their processes on one host.
+set_tests_properties(ipc_order ipc_order-multi ipc_order-old-scheduler
+  PROPERTIES LABELS samehost)
+if(RECONVERSE_ENABLE_XPMEM)
+  set_tests_properties(ipc_order-xpmem PROPERTIES LABELS samehost)
+endif()

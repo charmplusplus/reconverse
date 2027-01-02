@@ -11,4 +11,4 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND RECONVERSE_ENABLE_CPU_AFFINITY)
 endif()
 add_test(NAME runtime_modes
          COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:runtime_modes> ${RUNTIME_MODES_ARGS})
-set_tests_properties(runtime_modes PROPERTIES TIMEOUT 120)
+set_tests_properties(runtime_modes PROPERTIES TIMEOUT 120 LABELS samehost)

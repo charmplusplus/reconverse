@@ -40,7 +40,7 @@ foreach(_case ${_cases} detach_all)
     COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2
             $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 +ipc expect=ipc)
   set_tests_properties(region_device_mixed_${_case}_ipc_2proc PROPERTIES
-    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+    PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120 LABELS samehost)
 endforeach()
 if(RECONVERSE_ENABLE_COMM_LCI2)
   foreach(_case ${_cases} detach_all)
@@ -71,7 +71,8 @@ foreach(_case mixed refcount)
             $<TARGET_FILE:region_device_mixed> ${_case} +pe 4 +ipc expect=ipc
             +randomized_msgq)
   set_tests_properties(region_device_mixed_${_case}_randomized_ipc_2proc
-    PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120)
+    PROPERTIES PASS_REGULAR_EXPRESSION "${_case} PASS" TIMEOUT 120
+    LABELS samehost)
 endforeach()
 if(RECONVERSE_ENABLE_COMM_LCI2)
   foreach(_case mixed refcount)
@@ -108,7 +109,7 @@ if(RECONVERSE_ENABLE_COMM_LCI2)
               $<TARGET_FILE:region_device_mixed> mixed +pe 6 +ipc open_fail=2
               expect=mixed_paths)
     set_tests_properties(region_device_mixed_mixed_paths_3proc PROPERTIES
-      PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120)
+      PASS_REGULAR_EXPRESSION "mixed PASS" TIMEOUT 120 LABELS samehost)
 
     # A device source freed, and allocated again over its address, while its
     # put through the network is in flight: the next put from that address
@@ -141,6 +142,11 @@ function(region_device_notice_test name case notice expect)
   region_any_order(_pass "${notice}" "${case} PASS")
   set_tests_properties(region_device_mixed_${name} PROPERTIES TIMEOUT 120
     PASS_REGULAR_EXPRESSION "${_pass}")
+  # with +ipc, the notice comes only from a host peer
+  if("+ipc" IN_LIST ARGN)
+    set_tests_properties(region_device_mixed_${name} PROPERTIES
+      LABELS samehost)
+  endif()
 endfunction()
 if(NOT WIN32 AND RECONVERSE_ENABLE_COMM_LCI2)
   region_device_notice_test(mixed_noipc_2proc mixed

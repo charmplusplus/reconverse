@@ -486,9 +486,8 @@ static int hostProcs_(int* index) {
 // Every setup message for key k follows "start k", which is sent only after
 // every process on the host has registered k.
 static CmiIpcManager* registeredManager_(std::size_t key) {
-  auto& managers = CsvAccess(managers_);
-  CmiAssert(key >= 1 && key <= managers.size());
-  return managers[key - 1].get();
+  CmiAssert(key >= 1 && key <= managers_->size());
+  return (*managers_)[key - 1];
 }
 
 static void bootstrapManager_(CmiIpcManager* manager, pid_t leaderPid) {
@@ -509,7 +508,7 @@ static void bootstrapManager_(CmiIpcManager* manager, pid_t leaderPid) {
 static void startIfAllRegistered_(std::size_t key) {
   int nProcs = hostProcs_(nullptr);
   auto& registered = CsvAccess(ipcRegistered_);
-  if (CsvAccess(managers_).size() < key) return;
+  if (managers_->size() < key) return;
   if (registered[key] < nProcs - 1) return;
   registered.erase(key);
 
@@ -568,8 +567,6 @@ void CmiIpcInit(char** argv) {
   CpvInitialize(long, ipcRecvd_);
   CpvInitialize(long, ipcPoolFull_);
   CpvInitialize(int, ipcNetworkOnly_);
-
-  CsvInitialize(ipc_manager_map_, managers_);
 
   initSleepers_();
   initSegmentSize_(argv);
@@ -810,7 +807,7 @@ CmiIpcManager* CmiMakeIpcManager(CthThread th) {
 
   CmiIpcManager* manager = nullptr;
   if (CmiMyRank() == 0) {
-    auto key = CsvAccess(managers_).size() + 1;
+    auto key = managers_->size() + 1;
     switch (CsvAccess(ipcMode_)) {
 #if CMK_HAS_XPMEM
       case CMI_IPC_MODE_XPMEM:
@@ -823,7 +820,7 @@ CmiIpcManager* CmiMakeIpcManager(CthThread th) {
     }
     // a peer's setup message is looked up by key; the bootstrap starts when
     // every process on this host has registered this key
-    CsvAccess(managers_).emplace_back(manager);
+    managers_->push_back(manager);
     announceRegistered_(key);
     // signal the metadata is ready
     CmiNodeAllBarrier();
@@ -831,7 +828,7 @@ CmiIpcManager* CmiMakeIpcManager(CthThread th) {
   } else {
     // pause until the metadata is ready
     CmiNodeAllBarrier();
-    return CsvAccess(managers_).back().get();
+    return managers_->back();
   }
 #endif
 }
