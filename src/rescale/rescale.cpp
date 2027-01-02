@@ -11,7 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dlfcn.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#elif defined(__linux__)
+#include <link.h>
+#endif
 
 #include <algorithm>
 #include <string>
@@ -74,6 +81,8 @@ int g_keptNodes = 0;
 
 // The value of +coordinator, empty without it, and whether +newcomer is given.
 std::string g_coordinator;
+std::string g_arguments; // the command line, if there is a coordinator
+std::string g_identity;  // CmiRescaleSetIdentity
 bool g_newcomer = false;
 // The survivor pass on which this process joined, 0 if it was there at the
 // start.
@@ -462,9 +471,60 @@ static void shareState(int node) {
   g_keptNodes = (int)v[kKept];
 }
 
-// Before the backend starts: reads the options of processes that join.
-void CmiRescaleJoinOptions(char **argv) {
-  if (!_Cmi_rescalable) return;
+// Removes from argv the options that a process that joins does not share with
+// the job, its size and its CPUs, and returns them.
+static std::vector<std::string> takeOwnOptions(char **argv) {
+  std::vector<std::string> own;
+  int n = 0;
+  char *map = nullptr;
+  for (const char *size : {"+pe", "+p", "+ppn"})
+    while (CmiGetArgInt(argv, size, &n))
+      own.insert(own.end(), {size, std::to_string(n)});
+  while (CmiGetArgString(argv, "+pemap", &map))
+    own.insert(own.end(), {"+pemap", map});
+  return own;
+}
+
+// The arguments after the program's name, each with a null character at its end
+static std::string packArguments(char **argv) {
+  std::string all;
+  for (int i = 1; argv[i] != nullptr; i++) all.append(argv[i]).push_back('\0');
+  return all;
+}
+
+// A process that joins: waits until the job has registered, and returns the
+// job's arguments with this process's own size and CPUs, or null if it cannot join.
+static char **jobArgv(char **argv) {
+  std::string arguments, why;
+  if (!rescale_join::jobArguments(g_coordinator, &arguments, &why)) {
+    CmiPrintf("Reconverse> +newcomer: this process did not join: %s\n",
+              why.c_str());
+    return nullptr;
+  }
+  std::vector<char *> job = {argv[0]};
+  for (size_t i = 0; i < arguments.size(); i += strlen(&arguments[i]) + 1)
+    job.push_back(&arguments[i]);
+  job.push_back(nullptr);
+  takeOwnOptions(job.data());
+  const std::vector<std::string> own = takeOwnOptions(argv);
+  if (packArguments(argv) != packArguments(job.data())) {
+    std::string text;
+    for (int i = 1; job[i] != nullptr; i++) text.append(" ").append(job[i]);
+    CmiPrintf("Reconverse> +newcomer: this process was started with other "
+              "arguments than the job, and uses the job's:%s\n", text.c_str());
+  }
+  job.resize(CmiGetArgc(job.data()));
+  for (const std::string &o : own) job.push_back(const_cast<char *>(o.c_str()));
+  job.push_back(nullptr);
+  char **mine = CmiCopyArgs(job.data());
+  for (int i = 0; mine[i] != nullptr; i++) mine[i] = strdup(mine[i]);
+  return mine;
+}
+
+// First in ConverseInit: reads the options of processes that join, and returns
+// the arguments that this process runs with.
+char **CmiRescaleJoinOptions(char **argv) {
+  if (!_Cmi_rescalable) return argv;
   char *where = nullptr;
   if (CmiGetArgStringDesc(argv, "+coordinator", &where,
                           "host:port of the job's charm_coordinator, so that "
@@ -475,8 +535,101 @@ void CmiRescaleJoinOptions(char **argv) {
   if (g_newcomer && g_coordinator.empty())
     CmiAbort("+newcomer needs +coordinator host:port\n");
   _Cmi_rescaleKeepNetwork = !g_coordinator.empty();
+  if (!g_newcomer) {
+    if (!g_coordinator.empty()) g_arguments = packArguments(argv);
+    return argv;
+  }
+  argv = jobArgv(argv);
+  if (argv == nullptr) longjmp(g_landing, 2);
   // it is process 0 of its own job until it joins
-  if (g_newcomer) quietMode = 1;
+  quietMode = 1;
+  return argv;
+}
+
+void CmiRescaleSetIdentity(const char *text) { g_identity = text; }
+
+static std::string hex(const void *bytes, size_t n) {
+  std::string s;
+  char two[3];
+  for (size_t i = 0; i < n; i++) {
+    snprintf(two, sizeof(two), "%02x", ((const unsigned char *)bytes)[i]);
+    s += two;
+  }
+  return s;
+}
+
+// The ids that the linker gave the program and, if it is another file, the
+// library with this function. "none" for a file linked without an id.
+#if defined(__APPLE__)
+static std::string buildId() {
+  Dl_info self = {};
+  dladdr((void *)&buildId, &self);
+  std::string ids;
+  for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    const auto *h = (const mach_header_64 *)_dyld_get_image_header(i);
+    if (h->filetype != MH_EXECUTE && (const void *)h != self.dli_fbase) continue;
+    std::string id = " none";
+    const char *p = (const char *)(h + 1);
+    for (uint32_t c = 0; c < h->ncmds; c++, p += ((const load_command *)p)->cmdsize)
+      if (((const load_command *)p)->cmd == LC_UUID)
+        id = " " + hex(((const uuid_command *)p)->uuid, 16);
+    ids += id;
+  }
+  return ids;
+}
+#elif defined(__linux__)
+static std::string buildId() {
+  struct Found {
+    std::string ids;
+    bool first = true; // the program comes first
+  } found;
+  dl_iterate_phdr([](dl_phdr_info *file, size_t, void *arg) {
+    Found &f = *(Found *)arg;
+    bool wanted = f.first;
+    f.first = false;
+    for (int i = 0; i < file->dlpi_phnum; i++) {
+      const ElfW(Phdr) &h = file->dlpi_phdr[i];
+      const size_t at = (size_t)&buildId - file->dlpi_addr - h.p_vaddr;
+      if (h.p_type == PT_LOAD && at < h.p_memsz) wanted = true;
+    }
+    if (!wanted) return 0;
+    std::string id = " none";
+    for (int i = 0; i < file->dlpi_phnum; i++) {
+      const ElfW(Phdr) &h = file->dlpi_phdr[i];
+      const char *p = (const char *)(file->dlpi_addr + h.p_vaddr);
+      const char *end = p + h.p_memsz;
+      const size_t align = h.p_align == 8 ? 8 : 4;
+      while (h.p_type == PT_NOTE && p + sizeof(ElfW(Nhdr)) <= end) {
+        const auto *n = (const ElfW(Nhdr) *)p;
+        const size_t desc = CMIALIGN(sizeof(*n) + n->n_namesz, align);
+        if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 &&
+            memcmp(n + 1, "GNU", 4) == 0)
+          id = " " + hex(p + desc, n->n_descsz);
+        p += CMIALIGN(desc + n->n_descsz, align);
+      }
+    }
+    f.ids += id;
+    return 0;
+  }, &found);
+  return found.ids;
+}
+#else
+static std::string buildId() { return " none"; }
+#endif
+
+// What a process that joins must have in common with the job, one item a line.
+static std::string identity(int handlers) {
+  return std::to_string(handlers) +
+         " Converse handlers at its start (register none in a mainchare)\n" +
+         "network provider " + comm_backend::networkProvider() +
+         " (LCI_ATTR_OFI_PROVIDER_NAME, FI_PROVIDER)\n" +
+         "network addresses of " +
+         std::to_string(comm_backend::networkAddress().size()) +
+         " bytes (network and number of devices)\n" +
+         "eager messages of up to " +
+         std::to_string(comm_backend::getMaxEagerBytes()) +
+         " bytes (LCI_ATTR_PACKET_SIZE)\n" +
+         g_identity + "build id" + buildId() + "\n";
 }
 
 // A process that joins, when its start function has returned: it is a job of
@@ -489,7 +642,6 @@ static void joinJob() {
     CmiAbort("+newcomer: start each process that joins on its own (this one "
              "is of %d)\n", CmiNumNodes());
   std::vector<char> table;
-  std::string why;
   int node = -1, numNodes = 0, got = -1;
   // a handler that runs here can register others, which the job does not have
   while (CmiRescaleNonemptyQueues() != 0) CsdSchedulePoll();
@@ -497,15 +649,15 @@ static void joinJob() {
     return CmiRescaleStartupHandlerCount() + CmiRescaleLateHandlerCount();
   };
   const int handlers = countHandlers();
-  if (rescale_join::registerNewcomer(g_coordinator, handlers,
-                                     comm_backend::networkAddress(), &why)) {
-    why = "the job has ended, or the coordinator has gone";
+  std::string refused = rescale_join::whyRefused(identity(handlers));
+  if (refused.empty() &&
+      rescale_join::registerNewcomer(comm_backend::networkAddress())) {
     while ((got = rescale_join::pollAdmitted(&node, &numNodes, &table)) == 0) {
       CsdSchedulePoll();
       usleep(1000);
       if (countHandlers() != handlers) {
-        why = "a Converse handler was registered while it waited; the job "
-              "does not have it";
+        refused = "a Converse handler was registered while it waited; the job "
+                  "does not have it";
         got = -1;
         break;
       }
@@ -513,9 +665,11 @@ static void joinJob() {
   }
   quietMode = quietModeRequested;
   if (got < 0) {
-    CmiPrintf("Reconverse> +newcomer: this process did not join: %s\n",
-              why.c_str());
+    CmiError("Reconverse> +newcomer: this process did not join: %s\n",
+             refused.empty() ? "the job has ended, or the coordinator has gone"
+                             : refused.c_str());
     CmiRescaleLeave();
+    if (!refused.empty()) exit(EXIT_FAILURE);
     longjmp(g_landing, 2);
   }
   while (CmiRescaleNonemptyQueues() != 0) CsdSchedulePoll();
@@ -537,8 +691,9 @@ void CmiRescaleStarted(void) {
   const char *why = CmiRescaleMembershipRefusal();
   if (why != nullptr) CmiAbort("+coordinator: %s\n", why);
   if (CmiMyNode() == 0)
-    rescale_join::registerJob(g_coordinator, CmiRescaleStartupHandlerCount(),
-                              comm_backend::networkAddress());
+    rescale_join::registerJob(g_coordinator,
+                              identity(CmiRescaleStartupHandlerCount()),
+                              comm_backend::networkAddress(), g_arguments);
 }
 
 int ConverseCleanup(void) {
@@ -733,6 +888,7 @@ int CmiRescaleKeptNodes(void) { return CmiNumNodes(); }
 int CmiRescaleFirstPass(void) { return 0; }
 
 int CmiRescaleJoining(void) { return 0; }
+void CmiRescaleSetIdentity(const char *) {}
 
 int CmiRescaleWaiting(void) { return 0; }
 

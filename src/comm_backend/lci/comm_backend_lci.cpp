@@ -1499,6 +1499,10 @@ std::vector<char> CommBackendLCI::networkAddress(void) {
   return r;
 }
 
+std::string CommBackendLCI::networkProvider(void) {
+  return lci::get_default_net_context().get_attr_ofi_provider_name();
+}
+
 void CommBackendLCI::join(const std::vector<char> &table, int numNodes,
                           int nodeId) {
   setPeers(table, numNodes, nodeId);

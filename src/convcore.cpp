@@ -993,6 +993,7 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
     ConverseInitSurvivor(fn);
     return;
   }
+  argv = CmiRescaleJoinOptions(argv);
 #endif
   // glibc malloc tuning, applied below once the number of PEs per process is
   // known. The flags are parsed on every platform so they never reach the
@@ -1033,9 +1034,6 @@ void ConverseInit(int argc, char **argv, CmiStartFn fn, int usched,
   Cmi_argvcopy = CmiCopyArgs(argv); // init for tracing
 
   CmiSaveInitThreadMask();
-#if CMK_SHRINK_EXPAND
-  CmiRescaleJoinOptions(argv);
-#endif
   comm_backend::init(argv);
   CmiRestoreInitThreadMask();
   Cmi_mynode = comm_backend::getMyNodeId();

@@ -95,7 +95,7 @@ set(CMK_SHRINK_EXPAND ${RECONVERSE_SHRINK_EXPAND})
 # RECONVERSE_AUTOFETCH_LCI2_TAG was set to another commit. Any build that sets
 # RECONVERSE_AUTOFETCH_LCI2_TAG to this commit fetches it from there too.
 set(RECONVERSE_RESCALE_LCI2_TAG
-    "2f1023c3ddd92de1d2a176c4ee0c9d09423f6dad"
+    "0c3fc4949b9d793268f690cb825036aec7401fb9"
     CACHE STRING "The LCIv2 commit of charmplusplus/lci that a RECONVERSE_SHRINK_EXPAND build fetches; empty: RECONVERSE_AUTOFETCH_LCI2_TAG")
 set(RECONVERSE_LCI2_REPOSITORY https://github.com/uiuc-hpc/lci.git)
 if(RECONVERSE_SHRINK_EXPAND AND RECONVERSE_RESCALE_LCI2_TAG
@@ -283,6 +283,11 @@ endif()
 # its symbols are exported; on Linux that takes -rdynamic at the final link.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(reconverse INTERFACE -rdynamic)
+  # some compilers write no build id unless asked; a process that joins a job
+  # compares it (buildId, rescale.cpp)
+  if(RECONVERSE_SHRINK_EXPAND)
+    target_link_options(reconverse PUBLIC -Wl,--build-id)
+  endif()
 endif()
 # backtrace.cpp calls dladdr, which lives in libdl before glibc 2.34. Not on
 # Windows, where it uses DbgHelp instead: Charm++ builds for Windows from

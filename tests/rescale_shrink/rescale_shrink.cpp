@@ -22,6 +22,9 @@
 // -waitonly: the first step waits for one process more than it takes in, which
 // is refused when the job ends.
 // -morehandlers: registers one handler more, so that the process cannot join.
+// -otherbuild, -otherpackets, -otherprovider: another identity, another size of
+// LCI's packets or another libfabric provider, with the same effect.
+// -providerhint: names the tcp provider to LCI, which must not count as another.
 // -waitexit=<pid>: PE 0 waits for the end of that process before the first step.
 // -latehandler=handler|start|point: every PE registers a handler that a process
 // that joins lacks: before the first request, in the start function of pass 1, or
@@ -39,6 +42,9 @@
 // -stopjoin=<pid>: PE 0 stops that process, which waits to join, before the first
 // step takes it in; expand.sh kills it once the coordinator has admitted it.
 // -waithandler: a process that joins registers a handler while it waits.
+// -notopology: the start function does not call CmiInitCPUTopology itself.
+// -checkoptions: every start function must get the argument -joboption, and not
+// -ownoption (expand.sh gives them to the job and to those that join).
 // -oncore: with +pemap 0-<n>, in each pass every PE must be bound to the CPU of
 // its number (Linux; for steps that renumber no process).
 // -distinct: in each pass every PE must be bound to one CPU, and no two to the
@@ -57,6 +63,12 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+
+#ifndef RESCALE_SHRINK_VARIANT
+#define RESCALE_SHRINK_VARIANT 1
+#endif
+// Gives the two programs built from this file different build ids.
+extern const int rescaleShrinkVariant = RESCALE_SHRINK_VARIANT;
 
 namespace {
 const int kSizes[] = {64, 4000, 300000};
@@ -96,8 +108,11 @@ std::string g_lateHandler;             // -latehandler=
 bool g_startRequest = false;           // -startrequest
 bool g_joinHandler = false;            // -joinhandler
 bool g_waitHandler = false;            // -waithandler
+bool g_checkOptions = false;           // -checkoptions
+bool g_noTopology = false;             // -notopology
 int g_stopJoin = 0;                    // -stopjoin=<pid of the one that waits>
 bool g_moreHandlers = false;           // -morehandlers
+bool g_otherBuild = false;             // -otherbuild
 int g_waitExit = 0;                    // -waitexit=<pid>
 bool g_askAnyway = false;              // -askanyway
 int g_dies = -1;                       // -die=...:<rank>
@@ -382,9 +397,17 @@ void registerHandler(void *v) {
 
 void start(int, char **argv) {
   CmiInitCPUAffinity(argv);
-  CmiInitCPUTopology(argv);
+  if (!g_noTopology) CmiInitCPUTopology(argv);
   if (g_onCore && !CmiRescaleJoining() && boundCpu() != CmiMyPe())
     die("not bound to the CPU of its number", boundCpu(), CmiMyPe());
+  if (g_checkOptions) {
+    int job = 0, own = 0;
+    for (int i = 1; argv[i] != nullptr; i++) {
+      job += strcmp(argv[i], "-joboption") == 0;
+      own += strcmp(argv[i], "-ownoption") == 0;
+    }
+    if (job != 1 || own != 0) die("-joboption, -ownoption", job, own);
+  }
   dataH = CmiRegisterHandler(dataHandler);
   bcastH = CmiRegisterHandler(bcastHandler);
   reportH = CmiRegisterHandler(reportHandler);
@@ -397,6 +420,8 @@ void start(int, char **argv) {
   seedInfoH = CldRegisterInfoFn(seedInfo);
   const int registerH = CmiRegisterHandler(registerHandler);
   if (g_moreHandlers) CmiRegisterHandler(queuedHandler);
+  CmiRescaleSetIdentity(g_otherBuild ? "program rescale_shrink\nbuild 2\n"
+                                     : "program rescale_shrink\nbuild 1\n");
   if (CmiRescaleJoining()) {
     if (g_joinHandler) sendEmpty(CmiMyPe(), registerH);
     // at the first scheduler poll, which comes after the registration
@@ -444,8 +469,9 @@ void start(int, char **argv) {
       CmiMyPartitionSize() != CmiNumNodes())
     die("PE count", (int)g_launchOf.size(), CmiNumPes());
   if (g_launchOf[CmiMyPe()] != g_launchPe) die("my PE", g_launchPe, 0);
-  if (!CmiCpuTopologyEnabled() || CmiNumPhysicalNodes() != 1 ||
-      !CmiPeOnSamePhysicalNode(0, CmiNumPes() - 1))
+  if (!g_noTopology &&
+      (!CmiCpuTopologyEnabled() || CmiNumPhysicalNodes() != 1 ||
+       !CmiPeOnSamePhysicalNode(0, CmiNumPes() - 1)))
     die("topology: hosts, PEs of host 0", CmiNumPhysicalNodes(),
         CmiNumPesOnPhysicalNode(0));
   if (g_dies >= 0 && pass == (int)g_steps.size()) {
@@ -519,6 +545,16 @@ int main(int argc, char **argv) {
       g_waitExit = atoi(argv[i] + 10);
     else if (strcmp(argv[i], "-waitonly") == 0)
       g_waitOnly = true;
+    else if (strcmp(argv[i], "-otherbuild") == 0)
+      g_otherBuild = true;
+    else if (strcmp(argv[i], "-otherpackets") == 0) {
+      const char *job = getenv("LCI_ATTR_PACKET_SIZE"); // LCI's default is 8192
+      setenv("LCI_ATTR_PACKET_SIZE",
+             std::to_string(2 * (job ? atoi(job) : 8192)).c_str(), 1);
+    } else if (strcmp(argv[i], "-otherprovider") == 0)
+      setenv("FI_PROVIDER", "sockets", 1);
+    else if (strcmp(argv[i], "-providerhint") == 0)
+      setenv("LCI_ATTR_OFI_PROVIDER_NAME", "tcp", 1);
     else if (strcmp(argv[i], "-morehandlers") == 0)
       g_moreHandlers = true;
     else if (strcmp(argv[i], "-nowait") == 0)
@@ -531,6 +567,10 @@ int main(int argc, char **argv) {
       g_joinHandler = true;
     else if (strcmp(argv[i], "-waithandler") == 0)
       g_waitHandler = true;
+    else if (strcmp(argv[i], "-notopology") == 0)
+      g_noTopology = true;
+    else if (strcmp(argv[i], "-checkoptions") == 0)
+      g_checkOptions = true;
     else if (strncmp(argv[i], "-stopjoin=", 10) == 0)
       g_stopJoin = atoi(argv[i] + 10);
     else if (strcmp(argv[i], "-askanyway") == 0)

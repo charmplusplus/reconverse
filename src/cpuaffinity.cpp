@@ -850,6 +850,9 @@ void CmiInitCPUAffinity(char **argv) {
     #if defined(CPU_OR)
     // check for flags
     int affinity_flag = CmiGetArgFlagDesc(argv,"+setcpuaffinity", "set cpu affinity");
+    // Not without the flag, nor depending on +pemap, which a process that joins
+    // a job has of its own: the call registers handlers.
+    const bool needsTopology = affinity_flag;
     int pemap_logical_flag = 0;
     int show_affinity_flag = 0;
     char *pemap = NULL;
@@ -907,8 +910,7 @@ void CmiInitCPUAffinity(char **argv) {
        CmiPrintf("Charm++> cpuaffinity PE-core map (%s): %s\n",
            pemap_logical_flag ? "logical indices" : "OS indices", pemap);
     }
-    // If no pemap provided (+setcpuaffinity) make sure topology is ready
-    if (pemap == NULL) {
+    if (needsTopology) {
       CmiInitCPUTopology(argv);
       gatheredTopology.store(true, std::memory_order_relaxed);
     }
@@ -917,8 +919,8 @@ void CmiInitCPUAffinity(char **argv) {
       if (pemap != NULL)
         joinBinding = {pemap, pemap_logical_flag, show_affinity_flag};
       else
-        CmiError("Reconverse> +newcomer: +setcpuaffinity is not applied; a "
-                 "process that joins runs unbound (+pemap binds it)\n");
+        CmiError("Reconverse> +newcomer: the job's +setcpuaffinity does not bind "
+                 "this process, which runs unbound (its own +pemap binds it)\n");
       CmiNodeAllBarrier();
       return;
     }

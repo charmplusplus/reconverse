@@ -33,7 +33,7 @@ A rescale keeps the first pass's binding; see [Topology on a no-op rescale](resc
 `set_process_affinity` and `set_thread_affinity` act on the caller through `hwloc_set_cpubind`, which needs no `pid_t` or `pthread_t` and so builds on Windows too.
 
 - `+pemap <list>`: PE k takes the k-th entry of the list, an OS index, or a logical index if the list starts with `L`.
-- `+setcpuaffinity` alone: `set_auto_affinity` gathers the CPU topology and spreads the PEs over packages, cores and hardware threads (`getPUListForAutoAffinity`).
+- `+setcpuaffinity`: `CmiInitCPUAffinity` gathers the CPU topology, also if `+pemap` is given, so that the handlers it registers depend on this option alone. Without `+pemap`, `set_auto_affinity` spreads the PEs over packages, cores and hardware threads (`getPUListForAutoAffinity`).
 - `+showcpuaffinity`: each PE prints where it was bound. Without the other two, PE 0 prints its mask and that affinity is not enabled.
 
 ## The oversubscription check

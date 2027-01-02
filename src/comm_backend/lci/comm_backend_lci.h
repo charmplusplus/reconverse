@@ -120,6 +120,7 @@ public:
                    const std::vector<std::vector<char>> &newcomers,
                    QuietFn quiet) override;
   std::vector<char> networkAddress(void) override;
+  std::string networkProvider(void) override;
   void join(const std::vector<char> &table, int numNodes, int nodeId) override;
 #endif
   mr_t registerMemory(void *addr, size_t size) override;

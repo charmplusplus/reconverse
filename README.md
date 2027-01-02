@@ -95,7 +95,7 @@ Currently, Reconverse has two communication backends:
   The LCI commit, tag, or branch to fetch. The pin is the commit this reconverse is tested with. In a build with `RECONVERSE_SHRINK_EXPAND=ON` the next variable chooses the LCI, unless this one is set to another commit than the pin.
 
 * **`RECONVERSE_RESCALE_LCI2_TAG`** (defaults to a commit of charmplusplus/lci)
-  Only with `RECONVERSE_SHRINK_EXPAND=ON`: the commit fetched from https://github.com/charmplusplus/lci instead of the pin, because removing and adding processes needs LCI functions (`reconfigure_peers`) that uiuc-hpc/lci does not have. It is not used when `RECONVERSE_AUTOFETCH_LCI2_TAG` is set to another commit than the pin. Set it to the empty string to fetch the pin itself. With an LCI without these functions a rescale can keep every process, and a request to change them is refused.
+  Only with `RECONVERSE_SHRINK_EXPAND=ON`: the commit fetched from https://github.com/charmplusplus/lci instead of the pin, because removing and adding processes needs LCI functions (`reconfigure_peers`) that uiuc-hpc/lci does not have, and because its attribute `ofi_provider_name` names the provider in use, by which a process that joins is compared with the job. It is not used when `RECONVERSE_AUTOFETCH_LCI2_TAG` is set to another commit than the pin. Set it to the empty string to fetch the pin itself. With an LCI without these functions a rescale can keep every process, and a request to change them is refused.
 
 * **`FETCHCONTENT_SOURCE_DIR_LCI`** (not set by default)
   Path to a local LCI source tree, built in place of the fetched one (for working on LCI itself).
@@ -1126,7 +1126,10 @@ handled.
 Processes can also be added. Start `charm_coordinator --port P`
 (it is built with Reconverse), the job with
 `+coordinator <host>:P`, and later, on any host that can reach both, the same
-program with the same options, `+pe 1` and `+newcomer`. The coordinator serves
+program with the same `+coordinator`, `+pe 1` and `+newcomer`. Its start function gets
+the job's arguments, which the coordinator has; only `+pe`, `+p`, `+ppn` and `+pemap`
+are taken from its own command line. A program that reads its
+arguments before `ConverseInitRescalable` sees its own. The coordinator serves
 one job and keeps running after it ends, so the script that started it must stop
 it then, and not earlier: without it, an abort ends only the processes started
 with the one that aborts. The coordinator and
@@ -1140,7 +1143,7 @@ the number of processes that were in the job before. A process that joins
 applies `+pemap` when it has its PE number. The others keep their CPUs, so
 that CPU can be one that another process holds. With `+setcpuaffinity` alone it
 runs unbound. It ignores `++server` and
-`++server-port`, with a warning: process 0 has the CCS server.
+`++server-port`: process 0 has the CCS server.
 
 `CmiRescaleMembershipRefusal()` returns `NULL` when the run can remove
 processes, and otherwise the reason: one of `CmiRescaleRefusal()` (below), a

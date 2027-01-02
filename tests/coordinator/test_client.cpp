@@ -100,18 +100,22 @@ bool refused(uint32_t type, const std::vector<uint8_t> &p) {
   return r;
 }
 
-// REGISTER_JOB and REGISTER_NEWCOMER; without addr, QUERY_WAITING.
+// REGISTER_JOB (with arguments) and REGISTER_NEWCOMER; without addr,
+// QUERY_WAITING and QUERY_JOB.
 std::vector<uint8_t> payload(const std::string &token,
-                             const char *addr = nullptr) {
+                             const char *addr = nullptr,
+                             const char *arguments = nullptr) {
   std::vector<uint8_t> p;
   put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
-  if (addr) put_bytes(p, addr, static_cast<uint32_t>(strlen(addr)));
+  for (const char *bytes : {addr, arguments})
+    if (bytes) put_bytes(p, bytes, static_cast<uint32_t>(strlen(bytes)));
   return p;
 }
 
 int job(const char *addr) {
   int fd = connectOne();
-  CHECK(register_job(fd, g_token, addr, static_cast<uint32_t>(strlen(addr))));
+  CHECK(register_job(fd, g_token, addr, static_cast<uint32_t>(strlen(addr)),
+                     std::string("-a\0+b", 5)));
   return fd;
 }
 
@@ -146,7 +150,7 @@ int fdExhaustion() {
   CHECK(closed > 0 && closed < static_cast<int>(idle.size()));
   // Still serving, with the refused connections' descriptors free again.
   for (int x : idle) close(x);
-  CHECK(query_waiting(j, g_token, &w) && w.started && w.address0 == "only");
+  CHECK(query_waiting(j, g_token, &w) && w.waiting.empty());
   close(newcomer("new"));
   close(j);
   printf("coordinator_test: PASS\n");
@@ -163,8 +167,9 @@ int jobEnded() {
   CHECK(closedByPeer(nc));
   close(nc);
   CHECK(refused(QUERY_WAITING, payload(g_token)));
+  CHECK(refused(QUERY_JOB, payload(g_token)));
   CHECK(refused(REGISTER_NEWCOMER, payload(g_token, "late")));
-  CHECK(refused(REGISTER_JOB, payload(g_token, "again")));
+  CHECK(refused(REGISTER_JOB, payload(g_token, "again", "")));
   printf("coordinator_test: PASS\n");
   return 0;
 }
@@ -231,16 +236,19 @@ int main(int argc, char **argv) {
   // lock the job out) or joining, without the token, and an address over
   // kMaxAddressBytes.
   const std::string big(kMaxAddressBytes + 1, 'a');
-  CHECK(refused(REGISTER_JOB, payload(g_token + "x", "stranger")));
+  CHECK(refused(REGISTER_JOB, payload(g_token + "x", "stranger", "")));
   CHECK(refused(REGISTER_NEWCOMER, payload("", "stranger")));
   CHECK(refused(QUERY_WAITING, payload(g_token + "x")));
-  CHECK(refused(REGISTER_JOB, payload(g_token, big.c_str())));
+  CHECK(refused(REGISTER_JOB, payload(g_token, big.c_str(), "")));
+  CHECK(refused(REGISTER_JOB, payload(g_token, "no arguments")));
   CHECK(refused(REGISTER_NEWCOMER, payload(g_token, big.c_str())));
+  CHECK(refused(QUERY_JOB, payload(g_token + "x")));
   WaitingView w;
+  JobView v;
   {
     int x = connectOne();
-    CHECK(query_waiting(x, g_token, &w));
-    CHECK(!w.started && w.address0.empty() && w.waiting.empty());
+    CHECK(query_job(x, g_token, &v));
+    CHECK(!v.started && v.address.empty() && v.arguments.empty());
     close(x);
   }
 
@@ -297,7 +305,7 @@ int main(int argc, char **argv) {
     CHECK(closedByPeer(junk));
     close(junk);
   }
-  CHECK(refused(REGISTER_JOB, payload(g_token, "second")));
+  CHECK(refused(REGISTER_JOB, payload(g_token, "second", "")));
   CHECK(refused(QUERY_WAITING ^ ((kProtocolVersion ^ (kProtocolVersion + 1))
                                  << 16), payload(g_token)));
   {
@@ -318,7 +326,9 @@ int main(int argc, char **argv) {
   const uint32_t goneId = w.waiting[1].id;
   close(gone);
   CHECK(query_waiting(j, g_token, &w));
-  CHECK(w.started && w.address0 == "proc-0" && w.waiting.size() == 2);
+  CHECK(w.waiting.size() == 2);
+  CHECK(query_job(c, g_token, &v) && v.started && v.address == "proc-0" &&
+        v.arguments == std::string("-a\0+b", 5));
   CHECK(w.waiting[0].address == "new-a" && w.waiting[1].address == "new-c");
   const uint32_t ida = w.waiting[0].id, idc = w.waiting[1].id;
 

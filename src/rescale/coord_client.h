@@ -73,13 +73,38 @@ inline int connect_blocking(const char *host, int port, int retries = 50,
 
 // Process 0 of the job registers.
 inline bool register_job(int fd, const std::string &token, const void *addr,
-                         uint32_t addrLen) {
+                         uint32_t addrLen, const std::string &arguments) {
   std::vector<uint8_t> p;
   put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
   put_bytes(p, addr, addrLen);
+  put_bytes(p, arguments.data(), static_cast<uint32_t>(arguments.size()));
   if (!send_frame(fd, REGISTER_JOB, p)) return false;
   Frame f = read_frame(fd);
   return f.type == REGISTER_JOB_REPLY && f.payload.empty();
+}
+
+// What QUERY_JOB returns: process 0's address and the job's arguments, once it
+// has registered.
+struct JobView {
+  bool started = false;
+  std::string address;
+  std::string arguments;
+};
+
+inline bool query_job(int fd, const std::string &token, JobView *out) {
+  std::vector<uint8_t> p;
+  put_bytes(p, token.data(), static_cast<uint32_t>(token.size()));
+  if (!send_frame(fd, QUERY_JOB, p)) return false;
+  Frame f = read_frame(fd);
+  if (f.type != QUERY_JOB_REPLY) return false;
+  Reader r(f.payload);
+  JobView v;
+  v.started = r.u32() != 0;
+  v.address = r.bytes();
+  v.arguments = r.bytes();
+  if (!r.done()) return false;
+  *out = std::move(v);
+  return true;
 }
 
 // A newcomer registers in two steps. register_newcomer returns once the
@@ -112,8 +137,6 @@ struct Waiting {
   std::string address;
 };
 struct WaitingView {
-  bool started = false;  // process 0 has registered
-  std::string address0;  // its address
   std::vector<Waiting> waiting;  // first to register first
 };
 
@@ -125,8 +148,6 @@ inline bool query_waiting(int fd, const std::string &token, WaitingView *out) {
   if (f.type != QUERY_WAITING_REPLY) return false;
   Reader r(f.payload);
   WaitingView v;
-  v.started = r.u32() != 0;
-  v.address0 = r.bytes();
   const uint32_t n = r.u32();
   for (uint32_t i = 0; i < n && r.ok(); ++i) {
     const uint32_t id = r.u32();
