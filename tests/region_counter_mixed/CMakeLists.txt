@@ -559,3 +559,12 @@ endif()
 get_property(_region_tests DIRECTORY PROPERTY TESTS)
 set_tests_properties(${_region_tests} PROPERTIES
   SKIP_REGULAR_EXPRESSION "region_(counter_mixed|put_bench) [a-z0-9_]+ SKIP")
+
+# The skip itself: +skip_cpu_topology makes each process a host of its own.
+# Registered after the property above, so that it passes on the SKIP line.
+add_test(NAME region_counter_mixed_ipc_otherhost
+  COMMAND ${RECONVERSE_TEST_LAUNCHER} -n 2 $<TARGET_FILE:region_counter_mixed>
+          mixed +pe 4 +ipc +skip_cpu_topology)
+set_tests_properties(region_counter_mixed_ipc_otherhost PROPERTIES TIMEOUT 120
+  PASS_REGULAR_EXPRESSION "region_counter_mixed mixed SKIP"
+  FAIL_REGULAR_EXPRESSION "PASS")
