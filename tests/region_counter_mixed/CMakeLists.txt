@@ -551,3 +551,8 @@ if(RECONVERSE_REGION_CHECKS AND RECONVERSE_ENABLE_COMM_LCI2)
   set_tests_properties(region_counter_mixed_get_refuse_region_2proc
     PROPERTIES TIMEOUT 120 PASS_REGULAR_EXPRESSION "${_pass}")
 endif()
+
+# A case run with +ipc skips itself when the processes are not all on one host.
+get_property(_region_tests DIRECTORY PROPERTY TESTS)
+set_tests_properties(${_region_tests} PROPERTIES
+  SKIP_REGULAR_EXPRESSION "region_counter_mixed [a-z_]+ SKIP")

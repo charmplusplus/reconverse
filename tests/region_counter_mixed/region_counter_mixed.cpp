@@ -92,7 +92,9 @@
   and CmiRegionCreate's are reached through the network in shm mode (through
   xpmem in xpmem mode), so one counter then receives, in one round,
   contributions from its own PE, from another PE of its process, through
-  shared memory and through the network.
+  shared memory and through the network. A run given +ipc whose processes
+  are not all on one host (a launcher that puts them on different nodes)
+  prints "<case> SKIP" and exits: such a case needs a host peer.
     contribute  owner-side contributions (CmiCounterContribute) in rounds
               that also take a signal from every PE; a partly filled round
               at the destroy, whose unconsumed contribution QD counts
@@ -162,6 +164,7 @@
 static const char *g_mode = "";
 static int g_rounds = 1000;
 static bool g_ownerLast = false; // owner=last
+static bool g_ipc = false;       // +ipc
 // +region_test_registration_delay, read here as well (the library reads it
 // too): detach_done checks its destroys against it
 static int g_regDelayMs = 0;
@@ -2300,7 +2303,15 @@ CmiStartFn mymain(int argc, char **argv) {
   CpvInitialize(PeData *, pd);
   CpvAccess(pd) = new PeData();
   CmiNodeBarrier();
-  if (CmiMyPe() == owner()) g_start();
+  if (CmiMyPe() != owner()) return 0;
+  if (g_ipc && CmiIpcNumPeers() < CmiNumNodes()) {
+    CmiPrintf("region_counter_mixed %s SKIP: +ipc, and only %d of the %d "
+              "processes are on the owner's host\n",
+              g_mode, CmiIpcNumPeers(), CmiNumNodes());
+    CmiExit(0);
+    return 0;
+  }
+  g_start();
   return 0;
 }
 
@@ -2342,6 +2353,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     if (strncmp(argv[i], "rounds=", 7) == 0) g_rounds = atoi(argv[i] + 7);
     if (strcmp(argv[i], "owner=last") == 0) g_ownerLast = true;
+    if (strcmp(argv[i], "+ipc") == 0) g_ipc = true;
     if (strcmp(argv[i], "+region_test_registration_delay") == 0 && i + 1 < argc)
       g_regDelayMs = atoi(argv[i + 1]);
     if (strcmp(argv[i], "+region_test_take_delay") == 0 && i + 1 < argc)
